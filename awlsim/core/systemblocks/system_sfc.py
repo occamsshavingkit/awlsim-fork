@@ -30,6 +30,7 @@ from awlsim.core.systemblocks.system_sfc_m1 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_0 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_1 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_4 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_20 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_21 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_22 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_23 import * #+cimport
@@ -37,6 +38,7 @@ from awlsim.core.systemblocks.system_sfc_24 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_46 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_47 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_64 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_81 import * #+cimport
 
 __all__ = [
 	"_SFC_table",
@@ -51,6 +53,7 @@ _SFC_table = { #+cdef-dict
 	0	: SFC0,		# SET_CLK
 	1	: SFC1,		# READ_CLK
 	4	: SFC4,		# READ_RTM
+	20	: SFC20,	# BLKMOV
 	21	: SFC21,	# FILL
 	22	: SFC22,	# CREAT_DB
 	23	: SFC23,	# DEL_DB
@@ -58,4 +61,5 @@ _SFC_table = { #+cdef-dict
 	46	: SFC46,	# STP
 	47	: SFC47,	# WAIT
 	64	: SFC64,	# TIME_TCK
+	81	: SFC81,	# UBLKMOV
 }

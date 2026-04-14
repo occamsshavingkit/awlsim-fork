@@ -1,0 +1,494 @@
+DATA_BLOCK DB 1
+STRUCT
+	VAR0	: WORD;
+	VAR1	: WORD;
+	VAR2	: WORD;
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+DATA_BLOCK DB 2
+STRUCT
+	VAR0	: WORD;
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+DATA_BLOCK DB 3
+STRUCT
+	VAR0	: WORD;
+	VAR1	: WORD;
+	VAR2	: WORD;
+	VAR3	: WORD;
+	VAR4	: WORD;
+	VAR5	: WORD;
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		SRC_TMP		: ANY;
+		DST_TMP		: ANY;
+		RET_TMP		: INT;
+		LOCALDW0	: DWORD;
+	END_VAR
+BEGIN
+	// Test SFC 20: BLKMOV (copy memory area)
+	// Per SFC_e ch 3.1:
+	//   RET_VAL = 0x0000 OK, 8xyy general error info.
+	// Destination size is capped to source size: if dest > src,
+	// only src bytes are copied and the trailing dest bytes are
+	// left untouched. If src > dest, only dest bytes are copied.
+
+
+	// Invalid SRCBLK ANY magic -> E_RAREA on param 1 (0x8124).
+	LAR1		P##SRC_TMP
+	L		B#16#01		// Magic (bad)
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 50.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8124
+	__ASSERT==	__STW BIE,	0
+	__ASSERT==	DBNO,		2
+	__ASSERT==	DINO,		2
+
+
+	// Invalid DSTBLK ANY magic -> E_WAREA on param 3 (0x8325).
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 50.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#01		// Magic (bad)
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8325
+	__ASSERT==	__STW BIE,	0
+	__ASSERT==	DBNO,		2
+	__ASSERT==	DINO,		2
+
+
+	// BOOL source with non-multiple-of-8 length -> E_RLEN (0x8122).
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#01		// Data type (BOOL)
+	T		B [AR1, P#1.0]
+	L		15		// Repetition (not div by 8)
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 50.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8122
+	__ASSERT==	__STW BIE,	0
+
+
+	// BOOL destination with non-multiple-of-8 length -> E_WLEN (0x8323).
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 50.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#01		// Data type (BOOL)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition (not div by 8)
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8323
+	__ASSERT==	__STW BIE,	0
+
+
+	// Invalid SRCBLK DB number -> E_DBNOTEXIST on param 1 (0x813A).
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		999		// DB (nonexistent)
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#813A
+	__ASSERT==	__STW BIE,	0
+
+
+	// Happy path: DB -> DB copy (6 bytes, exact fit).
+	L		W#16#ABCD
+	T		DB1.VAR0
+	L		W#16#1234
+	T		DB1.VAR1
+	L		W#16#9988
+	T		DB1.VAR2
+	// Zero destination first to verify the copy wrote.
+	L		0
+	T		DB3.VAR0
+	L		0
+	T		DB3.VAR1
+	L		0
+	T		DB3.VAR2
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		3		// Repetition
+	T		W [AR1, P#2.0]
+	L		1		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		3		// Repetition
+	T		W [AR1, P#2.0]
+	L		3		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	__ASSERT==	DBNO,		2
+	__ASSERT==	DINO,		2
+	L		DB3.VAR0
+	__ASSERT==	__ACCU 1,	W#16#ABCD
+	L		DB3.VAR1
+	__ASSERT==	__ACCU 1,	W#16#1234
+	L		DB3.VAR2
+	__ASSERT==	__ACCU 1,	W#16#9988
+
+
+	// Too-large destination: only copies source size.
+	// Source = 3 WORDs (6 B), dest = 6 WORDs (12 B). Only the first
+	// 6 bytes must be written; the trailing 6 bytes keep their
+	// previous values.
+	L		W#16#A1A1
+	T		DB1.VAR0
+	L		W#16#B2B2
+	T		DB1.VAR1
+	L		W#16#C3C3
+	T		DB1.VAR2
+	// Preload the trailing three words with a sentinel that must
+	// survive the copy.
+	L		W#16#DEAD
+	T		DB3.VAR3
+	L		W#16#BEEF
+	T		DB3.VAR4
+	L		W#16#CAFE
+	T		DB3.VAR5
+	// Clear the first three words.
+	L		0
+	T		DB3.VAR0
+	L		0
+	T		DB3.VAR1
+	L		0
+	T		DB3.VAR2
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		3		// Repetition (3 WORDs = 6 B)
+	T		W [AR1, P#2.0]
+	L		1		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		6		// Repetition (6 WORDs = 12 B)
+	T		W [AR1, P#2.0]
+	L		3		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	// First 3 words: freshly copied.
+	L		DB3.VAR0
+	__ASSERT==	__ACCU 1,	W#16#A1A1
+	L		DB3.VAR1
+	__ASSERT==	__ACCU 1,	W#16#B2B2
+	L		DB3.VAR2
+	__ASSERT==	__ACCU 1,	W#16#C3C3
+	// Trailing 3 words: untouched sentinels.
+	L		DB3.VAR3
+	__ASSERT==	__ACCU 1,	W#16#DEAD
+	L		DB3.VAR4
+	__ASSERT==	__ACCU 1,	W#16#BEEF
+	L		DB3.VAR5
+	__ASSERT==	__ACCU 1,	W#16#CAFE
+
+
+	// Happy path: M -> DB (4 bytes, MD 10 -> DB3 word 0..1).
+	L		DW#16#11223344
+	T		MD 10
+	L		0
+	T		DB3.VAR0
+	L		0
+	T		DB3.VAR1
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		4		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 10.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		4		// Repetition
+	T		W [AR1, P#2.0]
+	L		3		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	L		DB3.VAR0
+	__ASSERT==	__ACCU 1,	W#16#1122
+	L		DB3.VAR1
+	__ASSERT==	__ACCU 1,	W#16#3344
+
+
+	// Happy path: DB -> M (4 bytes, DB3 words 0..1 -> MD 20).
+	L		W#16#AAAA
+	T		DB3.VAR0
+	L		W#16#BBBB
+	T		DB3.VAR1
+	L		DW#16#00000000
+	T		MD 20
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		4		// Repetition
+	T		W [AR1, P#2.0]
+	L		3		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		4		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 20.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	L		MD 20
+	__ASSERT==	__ACCU 1,	DW#16#AAAABBBB
+
+
+	// Smaller destination than source: copies only dest size.
+	// Source = 8 bytes of M (MW 0..6), dest = 4 bytes of M.
+	L		W#16#1111
+	T		MW 0
+	L		W#16#2222
+	T		MW 2
+	L		W#16#3333
+	T		MW 4
+	L		W#16#4444
+	T		MW 6
+	L		DW#16#00000000
+	T		MD 30
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		8		// Repetition (8 B)
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 0.0		// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		4		// Repetition (4 B)
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 30.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 20 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	// Only the first 4 source bytes should land in MD 30.
+	L		MD 30
+	__ASSERT==	__ACCU 1,	DW#16#11112222
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK
