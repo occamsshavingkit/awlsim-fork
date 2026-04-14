@@ -13,6 +13,7 @@ from awlsim.core.systemblocks.system_sfc_23 cimport *
 from awlsim.core.systemblocks.system_sfc_24 cimport *
 from awlsim.core.systemblocks.system_sfc_46 cimport *
 from awlsim.core.systemblocks.system_sfc_47 cimport *
+from awlsim.core.systemblocks.system_sfc_51 cimport *
 from awlsim.core.systemblocks.system_sfc_52 cimport *
 from awlsim.core.systemblocks.system_sfc_64 cimport *
 from awlsim.core.systemblocks.system_sfc_81 cimport *

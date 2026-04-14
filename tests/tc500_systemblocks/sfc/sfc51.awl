@@ -1,0 +1,207 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		DR_TMP		: ANY;
+		RET_TMP		: INT;
+		BUSY_TMP	: BOOL;
+		LEN_TMP		: WORD;
+		NDR_TMP		: WORD;
+	END_VAR
+BEGIN
+	// Test SFC 51: RDSYSST
+	// MVP catalog only: SSL_IDs 0x0011, 0x001C, 0x0024, 0x0132 are wired.
+	// BUSY is always 0 (synchronous simplification for the MVP).
+
+
+	// Zero the target buffer first so we can assert on known bytes.
+	L		0
+	T		MD 0
+	T		MD 4
+	T		MD 8
+	T		MD 12
+	T		MD 16
+	T		MD 20
+	T		MD 24
+	T		MD 28
+	T		MD 32
+
+
+	// --- Case 1: SSL_ID=0x0011 INDEX=0x0001 (module identification) ---
+	// Build ANY pointer for 28 bytes at M 0.0.
+	LAR1		P##DR_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		28		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 0.0		// Pointer
+	T		D [AR1, P#6.0]
+	CALL		SFC 51 (
+		REQ		:= TRUE,
+		SSL_ID		:= W#16#0011,
+		INDEX		:= W#16#0001,
+		RET_VAL		:= #RET_TMP,
+		BUSY		:= #BUSY_TMP,
+		LENTHDR		:= #LEN_TMP,
+		N_DR		:= #NDR_TMP,
+		DR		:= #DR_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	L		#LEN_TMP
+	__ASSERT==	__ACCU 1,	W#16#001C	// 28 bytes per record
+	L		#NDR_TMP
+	__ASSERT==	__ACCU 1,	W#16#0001
+	U		#BUSY_TMP
+	__ASSERT==	__STW VKE,	0
+	// First two bytes of the record are the Index (0x0001).
+	L		MW 0
+	__ASSERT==	__ACCU 1,	W#16#0001
+
+
+	// --- Case 2: SSL_ID=0x0024 INDEX=0 (operating mode = RUN) ---
+	// Zero buffer and read a 4-byte record to M 0.0.
+	L		0
+	T		MD 0
+	LAR1		P##DR_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// BYTE
+	T		B [AR1, P#1.0]
+	L		4		// Count
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 0.0
+	T		D [AR1, P#6.0]
+	CALL		SFC 51 (
+		REQ		:= TRUE,
+		SSL_ID		:= W#16#0024,
+		INDEX		:= W#16#0000,
+		RET_VAL		:= #RET_TMP,
+		BUSY		:= #BUSY_TMP,
+		LENTHDR		:= #LEN_TMP,
+		N_DR		:= #NDR_TMP,
+		DR		:= #DR_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	L		#LEN_TMP
+	__ASSERT==	__ACCU 1,	W#16#0004
+	L		#NDR_TMP
+	__ASSERT==	__ACCU 1,	W#16#0001
+	// Record: index word 0x0000, state word 0x0008 (RUN).
+	L		MW 0
+	__ASSERT==	__ACCU 1,	W#16#0000
+	L		MW 2
+	__ASSERT==	__ACCU 1,	W#16#0008
+
+
+	// --- Case 3: SSL_ID=0x0132 INDEX=0x0005 (comm status / diagnostics) ---
+	L		0
+	T		MD 0
+	T		MD 4
+	T		MD 8
+	T		MD 12
+	T		MD 16
+	T		MD 20
+	T		MD 24
+	T		MD 28
+	T		MD 32
+	LAR1		P##DR_TMP
+	L		B#16#10
+	T		B [AR1, P#0.0]
+	L		B#16#02
+	T		B [AR1, P#1.0]
+	L		40
+	T		W [AR1, P#2.0]
+	L		0
+	T		W [AR1, P#4.0]
+	L		P#M 0.0
+	T		D [AR1, P#6.0]
+	CALL		SFC 51 (
+		REQ		:= TRUE,
+		SSL_ID		:= W#16#0132,
+		INDEX		:= W#16#0005,
+		RET_VAL		:= #RET_TMP,
+		BUSY		:= #BUSY_TMP,
+		LENTHDR		:= #LEN_TMP,
+		N_DR		:= #NDR_TMP,
+		DR		:= #DR_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	L		#LEN_TMP
+	__ASSERT==	__ACCU 1,	W#16#0028	// 40 bytes per record
+	L		#NDR_TMP
+	__ASSERT==	__ACCU 1,	W#16#0001
+	// Index = 0x0005, and Moeg (offset 6) = 0x0000 (no sending possible).
+	L		MW 0
+	__ASSERT==	__ACCU 1,	W#16#0005
+	L		MW 6
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	// --- Case 4: Unknown SSL_ID -> 0x8082 ---
+	LAR1		P##DR_TMP
+	L		B#16#10
+	T		B [AR1, P#0.0]
+	L		B#16#02
+	T		B [AR1, P#1.0]
+	L		4
+	T		W [AR1, P#2.0]
+	L		0
+	T		W [AR1, P#4.0]
+	L		P#M 0.0
+	T		D [AR1, P#6.0]
+	CALL		SFC 51 (
+		REQ		:= TRUE,
+		SSL_ID		:= W#16#9999,
+		INDEX		:= W#16#0000,
+		RET_VAL		:= #RET_TMP,
+		BUSY		:= #BUSY_TMP,
+		LENTHDR		:= #LEN_TMP,
+		N_DR		:= #NDR_TMP,
+		DR		:= #DR_TMP,
+	)
+	__ASSERT==	__STW BIE,	0
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8082
+	U		#BUSY_TMP
+	__ASSERT==	__STW VKE,	0
+
+
+	// --- Case 5: Known SSL_ID, bad INDEX -> 0x8083 ---
+	LAR1		P##DR_TMP
+	L		B#16#10
+	T		B [AR1, P#0.0]
+	L		B#16#02
+	T		B [AR1, P#1.0]
+	L		28
+	T		W [AR1, P#2.0]
+	L		0
+	T		W [AR1, P#4.0]
+	L		P#M 0.0
+	T		D [AR1, P#6.0]
+	CALL		SFC 51 (
+		REQ		:= TRUE,
+		SSL_ID		:= W#16#0011,
+		INDEX		:= W#16#00FF,		// not in {1,6,7}
+		RET_VAL		:= #RET_TMP,
+		BUSY		:= #BUSY_TMP,
+		LENTHDR		:= #LEN_TMP,
+		N_DR		:= #NDR_TMP,
+		DR		:= #DR_TMP,
+	)
+	__ASSERT==	__STW BIE,	0
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8083
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK
