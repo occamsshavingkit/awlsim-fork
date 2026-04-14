@@ -37,6 +37,7 @@ from awlsim.core.systemblocks.system_sfc_23 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_24 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_46 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_47 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_52 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_64 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_81 import * #+cimport
 
@@ -60,6 +61,7 @@ _SFC_table = { #+cdef-dict
 	24	: SFC24,	# TEST_DB
 	46	: SFC46,	# STP
 	47	: SFC47,	# WAIT
+	52	: SFC52,	# WR_USMSG
 	64	: SFC64,	# TIME_TCK
 	81	: SFC81,	# UBLKMOV
 }
