@@ -115,6 +115,10 @@ cdef class S7CPU(object):
 	cdef public InsnMeas __insnMeas
 	cdef public object __sleep
 
+	cdef public object intCtrl
+	cdef public object lstackMulti
+	cdef public uint32_t __preemptCheckMask
+
 	cdef UDT getUDT(self, uint16_t index)
 	cdef DB getDB(self, uint16_t index)
 	cdef CodeBlock getOB(self, uint16_t index)

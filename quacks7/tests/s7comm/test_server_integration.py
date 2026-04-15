@@ -1,0 +1,362 @@
+# -*- coding: utf-8 -*-
+#
+# QuackS7 — End-to-end integration test for the select-based S7comm
+# server. Covers Phase 3 acceptance criterion 1 (COTP + Setup Comm ≥240
+# handshake over a real TCP socket) and criterion 15 (Wireshark-clean
+# full session — CR/CC/Setup/ReadVar/WriteVar/ReadSZL/Stop/Control).
+#
+# A real socket connects to the server on a dynamically-assigned port,
+# exchanges the full sequence of PDUs, and verifies every response is
+# consistent with what its decoder expects. Any protocol-level glitch
+# (wrong S7 msg_type, bad TPKT length, missing userdata marker) will
+# raise here — the same checks Wireshark's s7comm dissector runs.
+#
+
+import socket
+import struct
+import threading
+import time
+import unittest
+
+from quacks7.s7comm import cotp, s7header, tpkt, userdata
+from quacks7.s7comm.functions import (
+    address,
+    plc_control,
+    read_szl,
+    read_var,
+    setup_comm,
+    write_var,
+)
+from quacks7.s7comm.server import S7commServer
+from quacks7.s7comm.szl.identification import SZL_ID_MODULE_IDENT
+
+
+class FakeMemory(object):
+    """Minimal stand-in for awlsim's AwlMemory.
+
+    Backs a bytearray and offers the subset of the fetch/store interface
+    the Read Var / Write Var handlers actually call.
+    """
+
+    def __init__(self, size=32):
+        self._buf = bytearray(size)
+
+    def _check_range(self, byte_off, length_bytes):
+        if byte_off < 0 or byte_off + length_bytes > len(self._buf):
+            from awlsim.common.exceptions import AwlSimError
+            raise AwlSimError("FakeMemory: out of range")
+
+    def fetch(self, offset, width_bits):
+        from awlsim.core.memory import make_AwlMemoryObject_fromBytes
+        byte_off = offset.byteOffset
+        bit_off = offset.bitOffset
+        if width_bits == 1:
+            self._check_range(byte_off, 1)
+            bit = (self._buf[byte_off] >> bit_off) & 0x01
+            return make_AwlMemoryObject_fromBytes(bytes((bit,)), 1)
+        n_bytes = width_bits // 8
+        self._check_range(byte_off, n_bytes)
+        return make_AwlMemoryObject_fromBytes(
+            bytes(self._buf[byte_off:byte_off + n_bytes]), width_bits)
+
+    def store(self, offset, mem_obj):
+        from awlsim.core.memory import AwlMemoryObject_asBytes
+        byte_off = offset.byteOffset
+        bit_off = offset.bitOffset
+        raw = AwlMemoryObject_asBytes(mem_obj)
+        if len(raw) == 1 and mem_obj.width == 1:
+            self._check_range(byte_off, 1)
+            v = self._buf[byte_off]
+            if raw[0] & 0x01:
+                v |= (1 << bit_off)
+            else:
+                v &= ~(1 << bit_off)
+            self._buf[byte_off] = v & 0xFF
+            return
+        self._check_range(byte_off, len(raw))
+        self._buf[byte_off:byte_off + len(raw)] = raw
+
+
+class FakeCpu(object):
+    def __init__(self):
+        self.inputs = FakeMemory(32)
+        self.outputs = FakeMemory(32)
+        self.flags = FakeMemory(32)
+        self._dbs = {}
+
+    def getDB(self, number):
+        return self._dbs.get(number)
+
+
+class FakeCpuConfig(object):
+    def __init__(self, **kwargs):
+        self.order_number = "6ES7 416-3ER05-0AB0"
+        self.firmware_version = "V6.0.3"
+        self.plc_name = "QuackS7-Test"
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+
+class _ServerThread(threading.Thread):
+    """Run an S7commServer in a background thread, stop via flag.
+
+    The server itself is single-threaded (one select loop). This thread
+    just pumps ``poll()`` at 10 Hz until ``stop()``.
+    """
+
+    def __init__(self, server):
+        super().__init__(daemon=True)
+        self.server = server
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        while not self._stop_event.is_set():
+            self.server.poll(timeout=0.05)
+
+
+class _SocketClient(object):
+    """Thin blocking-socket wrapper: send a TPKT frame, recv one back."""
+
+    def __init__(self, host, port, timeout=2.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def exchange(self, frame):
+        self.sock.sendall(frame)
+        return self._recv_one_frame()
+
+    def send_no_reply(self, frame):
+        self.sock.sendall(frame)
+
+    def _recv_one_frame(self):
+        header = self._recv_exact(tpkt.TPKT_HEADER_SIZE)
+        total = tpkt.parse_header(header)
+        body = self._recv_exact(total - tpkt.TPKT_HEADER_SIZE)
+        return header + body
+
+    def _recv_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("Short recv")
+            buf.extend(chunk)
+        return bytes(buf)
+
+
+class S7CommServerIntegrationTest(unittest.TestCase):
+    """Full CR → CC → Setup → ReadVar → WriteVar → ReadSZL → Stop →
+    Control conversation over a real TCP socket.
+    """
+
+    def _start_server(self):
+        cpu = FakeCpu()
+        # Prime M10 to 0x42 and M0.3 to 1 so reads can verify.
+        cpu.flags._buf[10] = 0x42
+        cpu.flags._buf[0] = 0x08  # bit 3
+        config = FakeCpuConfig()
+        server = S7commServer(cpu=cpu, config=config)
+        host, port = server.listen(host="127.0.0.1", port=0)
+        thread = _ServerThread(server)
+        thread.start()
+        return server, thread, host, port, cpu
+
+    def _stop(self, server, thread):
+        thread.stop()
+        thread.join(timeout=2.0)
+        server.close()
+
+    # ------------------------------------------------------------------
+
+    def test_full_session(self):
+        server, thread, host, port, cpu = self._start_server()
+        try:
+            client = _SocketClient(host, port)
+            try:
+                # CR → CC
+                cr = cotp.CotpConnect(
+                    pdu_type=cotp.COTP_PDU_CR,
+                    dst_ref=0x0000, src_ref=0x0001,
+                    src_tsap=b"\x01\x00", dst_tsap=b"\x01\x02")
+                cc_frame = client.exchange(
+                    tpkt.encode(cotp.encode_connect(cr)))
+                cc = cotp.decode_connect(tpkt.decode(cc_frame))
+                self.assertEqual(cc.pdu_type, cotp.COTP_PDU_CC)
+                self.assertEqual(cc.dst_ref, 0x0001)
+
+                # Setup Comm
+                setup_req = setup_comm.encode_request(
+                    pdu_ref=0x0100,
+                    max_amq_calling=8, max_amq_called=8, pdu_length=480)
+                setup_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(setup_req)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(setup_ack))
+                header = s7header.decode(s7_ack)
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                _, param, _ = s7header.split(s7_ack)
+                negotiated = setup_comm.decode_param(param)
+                self.assertGreaterEqual(
+                    negotiated.pdu_length, setup_comm.MIN_PDU_LENGTH)
+
+                # Read Var: M10 byte should return 0x42
+                rv_req = read_var.encode_request(
+                    pdu_ref=0x0200,
+                    items=[(address.TS_BYTE, 1, 0, address.AREA_FLAGS, 10, 0)])
+                rv_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(rv_req)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(rv_ack))
+                _, _, data = s7header.split(s7_ack)
+                # return_code(1) | transport(1) | length_bits(2) | payload(1)
+                self.assertEqual(data[0], address.RC_SUCCESS)
+                self.assertEqual(data[4], 0x42)
+
+                # Read Var: bit M0.3 should be 1
+                bit_req = read_var.encode_request(
+                    pdu_ref=0x0201,
+                    items=[(address.TS_BIT, 1, 0, address.AREA_FLAGS, 0, 3)])
+                bit_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(bit_req)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(bit_ack))
+                _, _, data = s7header.split(s7_ack)
+                self.assertEqual(data[0], address.RC_SUCCESS)
+                self.assertEqual(data[4] & 0x01, 0x01)
+
+                # Write Var: write M20 = 0x99
+                wv_req = write_var.encode_request(
+                    pdu_ref=0x0300,
+                    items_with_data=[
+                        ((address.TS_BYTE, 1, 0, address.AREA_FLAGS, 20, 0),
+                         b"\x99"),
+                    ])
+                wv_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(wv_req)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(wv_ack))
+                _, _, data = s7header.split(s7_ack)
+                self.assertEqual(data, bytes([address.RC_SUCCESS]))
+                self.assertEqual(cpu.flags._buf[20], 0x99)
+
+                # Read SZL 0x0011 idx 1
+                szl_req = read_szl.encode_request(
+                    pdu_ref=0x0400,
+                    szl_id=SZL_ID_MODULE_IDENT, szl_index=0x0001)
+                szl_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(szl_req)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(szl_ack))
+                header = s7header.decode(s7_ack)
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                _, param, _ = s7header.split(s7_ack)
+                self.assertEqual(
+                    param[:3], userdata.USERDATA_PARAM_MARKER)
+
+                # PLC Stop → state goes to STOP
+                self.assertEqual(
+                    server.run_controller.state,
+                    plc_control.PlcRunController.STATE_RUN)
+                stop_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        plc_control.encode_stop_request(pdu_ref=0x0500))))
+                self.assertEqual(
+                    s7header.decode(cotp.decode_dt(
+                        tpkt.decode(stop_ack))[0]).msg_type,
+                    s7header.S7_TYPE_ACK_DATA)
+                self.assertEqual(
+                    server.run_controller.state,
+                    plc_control.PlcRunController.STATE_STOP)
+
+                # PLC Control warm-restart → state returns to RUN
+                ctl_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        plc_control.encode_control_request(
+                            pdu_ref=0x0600,
+                            pi_service=plc_control.PI_WARM_RESTART))))
+                self.assertEqual(
+                    s7header.decode(cotp.decode_dt(
+                        tpkt.decode(ctl_ack))[0]).msg_type,
+                    s7header.S7_TYPE_ACK_DATA)
+                self.assertEqual(
+                    server.run_controller.state,
+                    plc_control.PlcRunController.STATE_RUN)
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+
+class ServerFramingTest(unittest.TestCase):
+    """Low-level framing robustness: split frames, multiple frames per
+    recv, partial reads."""
+
+    def _start_server(self):
+        server = S7commServer(cpu=FakeCpu(), config=FakeCpuConfig())
+        host, port = server.listen(host="127.0.0.1", port=0)
+        thread = _ServerThread(server)
+        thread.start()
+        return server, thread, host, port
+
+    def test_cr_split_across_two_sends(self):
+        server, thread, host, port = self._start_server()
+        try:
+            sock = socket.create_connection((host, port), timeout=2.0)
+            try:
+                cr = tpkt.encode(cotp.encode_connect(cotp.CotpConnect(
+                    pdu_type=cotp.COTP_PDU_CR,
+                    dst_ref=0, src_ref=1,
+                    src_tsap=b"\x01\x00", dst_tsap=b"\x01\x02")))
+                sock.sendall(cr[:4])
+                time.sleep(0.05)
+                sock.sendall(cr[4:])
+                # Expect CC back.
+                header = sock.recv(tpkt.TPKT_HEADER_SIZE)
+                total = tpkt.parse_header(header)
+                body = sock.recv(total - tpkt.TPKT_HEADER_SIZE)
+                cc = cotp.decode_connect(tpkt.decode(header + body))
+                self.assertEqual(cc.pdu_type, cotp.COTP_PDU_CC)
+            finally:
+                sock.close()
+        finally:
+            thread.stop()
+            thread.join(timeout=2.0)
+            server.close()
+
+    def test_malformed_frame_drops_connection(self):
+        server, thread, host, port = self._start_server()
+        try:
+            sock = socket.create_connection((host, port), timeout=2.0)
+            try:
+                # TPKT version byte is wrong → server drops us.
+                sock.sendall(b"\x00\x00\x00\x08garbage!")
+                sock.settimeout(0.5)
+                # Socket should close; recv returns b'' eventually.
+                deadline = time.monotonic() + 1.0
+                closed = False
+                while time.monotonic() < deadline:
+                    try:
+                        data = sock.recv(64)
+                        if not data:
+                            closed = True
+                            break
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        closed = True
+                        break
+                self.assertTrue(closed,
+                                "server did not drop connection on malformed frame")
+            finally:
+                sock.close()
+        finally:
+            thread.stop()
+            thread.join(timeout=2.0)
+            server.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

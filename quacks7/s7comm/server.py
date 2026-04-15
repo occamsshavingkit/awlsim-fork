@@ -1,5 +1,331 @@
-"""
-quacks7.s7comm.server — asyncio TCP server on port 102
+# -*- coding: utf-8 -*-
+#
+# QuackS7 — S7comm server (select-based, single-threaded)
+#
+# Runs in its own select loop or as an opt-in hook inside awlsim-server's
+# existing select loop (CONTRACT-0033 Q1 answer: no asyncio, no separate
+# thread). Each accepted connection owns an S7Session plus an inbound
+# TPKT-frame buffer; the server drains complete frames, dispatches to
+# the right per-function handler, and writes the response back on the
+# same FD.
+#
+# The context bag the server passes to handlers is itself:
+#   * cpu            — live S7CPU (for Read Var / Write Var)
+#   * config         — object with order_number / plc_name / ... attrs
+#                      (optional, falls back to defaults)
+#   * run_controller — PlcRunController (for PLC Stop / Control)
+#   * catalog        — SZL catalog (for Read SZL)
+#   * diag_buffer    — optional; handlers fall back to the module-global
+#
+# Per-connection reassembly: TPKT frames are length-prefixed. A socket
+# read may yield 0..N complete frames plus a partial tail; we buffer the
+# tail and retry on the next readable event. Malformed frames drop the
+# connection (no in-band error response — that's a Layer 3 / 4 reset).
+#
+# Reference: docs/architecture/05_S7COMM_SERVER.md §Threading-and-
+# isolation and §Per-connection state.
+#
 
-TODO: Implement per the design in docs/05-s7comm-server.md.
-"""
+import socket
+import select as select_mod
+
+from quacks7.s7comm import cotp, s7header, tpkt, userdata
+from quacks7.s7comm.functions import (
+    plc_control,
+    read_szl,
+    read_var,
+    setup_comm,
+    write_var,
+)
+from quacks7.s7comm.session import S7Session
+from quacks7.s7comm.szl.catalog import default_catalog
+
+
+DEFAULT_BACKLOG = 5
+DEFAULT_PORT = 1102
+MAX_TPKT_FRAME = 65535   # RFC 1006 header limit.
+MAX_BUFFER = 4 * MAX_TPKT_FRAME
+
+
+class S7commServerError(Exception):
+    """Startup / configuration failure. Per-connection frame errors
+    just drop the offending connection — they do not raise up here."""
+
+
+class _Connection(object):
+    """Per-FD buffering + session state."""
+    __slots__ = ("sock", "fileno", "peer", "session", "buffer", "pending_out")
+
+    def __init__(self, sock, peer):
+        self.sock = sock
+        self.fileno = sock.fileno()
+        self.peer = peer
+        self.session = S7Session(peer_address=peer)
+        self.buffer = bytearray()
+        self.pending_out = bytearray()
+
+
+class S7commServer(object):
+    """Select-based S7comm server. Single-threaded by design.
+
+    Two usage modes:
+      1. Standalone: call listen() then poll() or serve_forever().
+      2. Embedded in awlsim-server: call listen(), then each tick merge
+         ``fds()`` into the outer select rlist and hand readable FDs to
+         ``handle_readable(fds)``.
+    """
+
+    def __init__(self, cpu=None, config=None, run_controller=None,
+                 catalog=None, diag_buffer=None):
+        self.cpu = cpu
+        self.config = config
+        self.run_controller = (run_controller
+                               if run_controller is not None
+                               else plc_control.PlcRunController())
+        self.catalog = catalog if catalog is not None else default_catalog()
+        self.diag_buffer = diag_buffer
+        self.listen_sock = None
+        self.listen_addr = None
+        self._connections = {}  # fileno -> _Connection
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def listen(self, host="127.0.0.1", port=DEFAULT_PORT, backlog=DEFAULT_BACKLOG):
+        if self.listen_sock is not None:
+            raise S7commServerError("Already listening on %r" % (self.listen_addr,))
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setblocking(False)
+            sock.bind((host, port))
+            sock.listen(backlog)
+        except OSError as e:
+            sock.close()
+            raise S7commServerError("Listen %s:%d failed: %s" % (host, port, e))
+        self.listen_sock = sock
+        self.listen_addr = sock.getsockname()
+        return self.listen_addr
+
+    def close(self):
+        for conn in list(self._connections.values()):
+            self._drop(conn)
+        if self.listen_sock is not None:
+            try:
+                self.listen_sock.close()
+            except OSError:
+                pass
+            self.listen_sock = None
+
+    # ------------------------------------------------------------------
+    # Embedded integration — called by awlsim-server's outer select loop
+    # ------------------------------------------------------------------
+
+    def fds(self):
+        """Return all sockets this server wants watched for readability."""
+        fds = []
+        if self.listen_sock is not None:
+            fds.append(self.listen_sock)
+        for conn in self._connections.values():
+            fds.append(conn.sock)
+        return fds
+
+    def handle_readable(self, ready_sockets):
+        """Dispatch readable FDs. ``ready_sockets`` is the sockets subset
+        the outer select returned that belong to this server.
+        """
+        for sock in ready_sockets:
+            if sock is self.listen_sock:
+                self._accept()
+                continue
+            fileno = sock.fileno()
+            if fileno < 0:
+                continue
+            conn = self._connections.get(fileno)
+            if conn is None:
+                continue
+            self._drain(conn)
+
+    # ------------------------------------------------------------------
+    # Standalone loop
+    # ------------------------------------------------------------------
+
+    def poll(self, timeout=0.0):
+        """One tick of select+dispatch. Returns the number of FDs handled."""
+        rlist = self.fds()
+        if not rlist:
+            return 0
+        ready, _, _ = select_mod.select(rlist, [], [], timeout)
+        if not ready:
+            return 0
+        self.handle_readable(ready)
+        return len(ready)
+
+    def serve_forever(self, shutdown_predicate=None, tick=0.1):
+        """Block, polling until ``shutdown_predicate()`` returns True."""
+        while shutdown_predicate is None or not shutdown_predicate():
+            self.poll(timeout=tick)
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    def _accept(self):
+        try:
+            sock, peer = self.listen_sock.accept()
+        except OSError:
+            return
+        sock.setblocking(False)
+        conn = _Connection(sock, peer)
+        self._connections[conn.fileno] = conn
+
+    def _drop(self, conn):
+        self._connections.pop(conn.fileno, None)
+        try:
+            conn.sock.close()
+        except OSError:
+            pass
+
+    def _drain(self, conn):
+        try:
+            chunk = conn.sock.recv(4096)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            self._drop(conn)
+            return
+        if not chunk:
+            self._drop(conn)
+            return
+        conn.buffer.extend(chunk)
+        if len(conn.buffer) > MAX_BUFFER:
+            self._drop(conn)
+            return
+        try:
+            while True:
+                frame = self._peel_frame(conn.buffer)
+                if frame is None:
+                    break
+                response = self._dispatch(conn.session, frame)
+                if response:
+                    conn.sock.sendall(response)
+        except (tpkt.TPKTError, cotp.COTPError, OSError, ValueError, KeyError):
+            self._drop(conn)
+
+    @staticmethod
+    def _peel_frame(buffer):
+        """Remove one full TPKT frame from ``buffer`` and return it.
+
+        Returns ``None`` if the buffer does not yet hold a complete frame.
+        """
+        if len(buffer) < tpkt.TPKT_HEADER_SIZE:
+            return None
+        total = tpkt.parse_header(bytes(buffer[:tpkt.TPKT_HEADER_SIZE]))
+        if total < tpkt.TPKT_HEADER_SIZE or total > MAX_TPKT_FRAME:
+            raise tpkt.TPKTError("TPKT length out of range: %d" % total)
+        if len(buffer) < total:
+            return None
+        frame = bytes(buffer[:total])
+        del buffer[:total]
+        return frame
+
+    # ------------------------------------------------------------------
+    # Dispatch
+    # ------------------------------------------------------------------
+
+    def _dispatch(self, session, tpkt_frame):
+        """Turn one full TPKT frame into a response TPKT frame (or b'')."""
+        cotp_bytes = tpkt.decode(tpkt_frame)
+        cotp_type = cotp.pdu_type(cotp_bytes)
+
+        if cotp_type == cotp.COTP_PDU_CR:
+            cr = cotp.decode_connect(cotp_bytes)
+            cc = cotp.make_cc_from_cr(cr, server_src_ref=0x0100)
+            session.on_cotp_connected(
+                local_ref=cc.src_ref, remote_ref=cr.src_ref,
+                local_tsap=cr.dst_tsap, remote_tsap=cr.src_tsap)
+            return tpkt.encode(cotp.encode_connect(cc))
+
+        if cotp_type == cotp.COTP_PDU_DT:
+            s7_pdu, _last = cotp.decode_dt(cotp_bytes)
+            response_s7 = self._dispatch_s7(session, s7_pdu)
+            if response_s7 is None:
+                return b""
+            return tpkt.encode(cotp.encode_dt(response_s7, last_data_unit=True))
+
+        # CC from a client, DR/DC/ED — not accepted.
+        return b""
+
+    def _dispatch_s7(self, session, s7_pdu):
+        header = s7header.decode(s7_pdu)
+
+        if header.msg_type == s7header.S7_TYPE_JOB:
+            # Function byte sits at param_bytes[0] for Job/Ack-Data flows.
+            _, param, _ = s7header.split(s7_pdu)
+            if not param:
+                return None
+            function = param[0]
+            if function == setup_comm.SETUP_COMM_FUNCTION:
+                return setup_comm.handle(session, s7_pdu)
+            if not session.is_ready:
+                return None  # Reject until Setup-Comm completed.
+            if function == read_var.READ_VAR_FUNCTION:
+                return read_var.handle(session, s7_pdu, self.cpu)
+            if function == write_var.WRITE_VAR_FUNCTION:
+                return write_var.handle(session, s7_pdu, self.cpu)
+            if function == plc_control.STOP_FUNCTION:
+                return plc_control.handle_stop(
+                    session, s7_pdu, self.run_controller)
+            if function == plc_control.CONTROL_FUNCTION:
+                return plc_control.handle_control(
+                    session, s7_pdu, self.run_controller)
+            return None
+
+        if header.msg_type == s7header.S7_TYPE_USERDATA:
+            if not session.is_ready:
+                return None
+            _, param, _ = s7header.split(s7_pdu)
+            sub = userdata.decode(param)
+            if (sub.function_group == read_szl.READ_SZL_FG
+                    and sub.subfunction == read_szl.READ_SZL_SUBFUNC):
+                context = self._szl_context()
+                return read_szl.handle(session, s7_pdu, self.catalog, context)
+            return None
+
+        return None
+
+    def _szl_context(self):
+        """Build the context object SZL handlers receive.
+
+        Handlers that need dynamic state (PlcRunController, diag buffer)
+        read via getattr with fallback. We expose run_controller as
+        ``plc_run_state`` because that's the attribute name mode.py
+        looks for.
+        """
+        return _SzlContext(
+            config=self.config,
+            plc_run_state=self.run_controller,
+            diag_buffer=self.diag_buffer)
+
+
+class _SzlContext(object):
+    """Loose-coupled context bag for SZL handlers. Handlers that need
+    config fields (plc_name, order_number, ...) read them off the config
+    object via getattr; all other optional hooks hang off this wrapper.
+    """
+    __slots__ = ("_config", "plc_run_state", "diag_buffer")
+
+    def __init__(self, config, plc_run_state, diag_buffer):
+        self._config = config
+        self.plc_run_state = plc_run_state
+        self.diag_buffer = diag_buffer
+
+    def __getattr__(self, name):
+        # Delegate unknown attrs to the wrapped config. Anything still
+        # unset falls through to AttributeError, which handlers turn
+        # into their documented defaults via getattr(..., default).
+        cfg = object.__getattribute__(self, "_config")
+        if cfg is None:
+            raise AttributeError(name)
+        return getattr(cfg, name)
