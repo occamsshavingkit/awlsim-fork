@@ -152,17 +152,18 @@ class InterruptController(object):
             self._on_queue_overflow(event)
         return accepted
 
+    # Set by cpu.setupInterruptController so queue overflow can trigger
+    # OB 80 with error 0x07 and write a diag-buffer entry. Left as a
+    # no-op in pure unit-test contexts.
+    overflow_handler = None
+
     def _on_queue_overflow(self, event):
         """Called when a PendingEvent was discarded because the queue for
         its priority class was full. Real CPUs trigger OB 80 with error
-        code B#16#07 per §"Queue overflow". The cpu wiring in Phase 2
-        step 2 passes a reference through which this method can log.
+        code B#16#07 per §"Queue overflow" of 04_INTERRUPT_DISPATCHER.md.
         """
-        # Minimal behavior for the standalone package: expose the fact
-        # via the pending.total_overflow() counter. The cpu.py integration
-        # will wrap this to also trigger OB 80 and write a diag buffer
-        # entry.
-        pass
+        if self.overflow_handler is not None:
+            self.overflow_handler(event)
 
     # --- Runtime event egress -------------------------------------------
 
@@ -184,6 +185,13 @@ class InterruptController(object):
         eligible. The dispatcher calls this in a loop until it returns None.
         """
         return self.pending.pop_highest(min_priority=min_priority)
+
+    def peek_highest(self, min_priority=2):
+        """Return the highest-priority pending event without popping it.
+        The dispatcher uses this to check whether to preempt, without
+        committing to a dequeue if the priority is too low.
+        """
+        return self.pending.peek_highest(min_priority=min_priority)
 
     def preempt_check(self):
         """Fast "is anything at a higher priority than what we're running

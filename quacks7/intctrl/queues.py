@@ -116,6 +116,17 @@ class PriorityQueueSet(object):
         29 = background). Queues with priority < min_priority are skipped.
         Returns None if no eligible event is pending.
         """
+        q = self._find_highest(min_priority)
+        return None if q is None else q.pop()
+
+    def peek_highest(self, min_priority=2):
+        """Return the highest-priority pending event without popping it,
+        or None if nothing is eligible.
+        """
+        q = self._find_highest(min_priority)
+        return None if q is None else q.peek()
+
+    def _find_highest(self, min_priority):
         highest_prio = -1
         chosen = None
         for prio, q in self._queues.items():
@@ -126,9 +137,7 @@ class PriorityQueueSet(object):
             if prio > highest_prio:
                 highest_prio = prio
                 chosen = q
-        if chosen is None:
-            return None
-        return chosen.pop()
+        return chosen
 
     def has_pending(self, min_priority=2):
         for prio, q in self._queues.items():

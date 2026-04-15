@@ -46,6 +46,9 @@ class SavedCpuContext(object):
         "paren_stacks",
         "call_stack_top",
         "call_stack_depth",
+        "active_lstack",
+        "mcr_stack",
+        "mcr_active",
         "relative_jump",
         "suspended_priority",
         "suspended_ob_number",
@@ -56,6 +59,8 @@ class SavedCpuContext(object):
                  status_word_word=0, ar1_value=0, ar2_value=0,
                  db_register=None, di_register=None,
                  paren_stacks=None, call_stack_top=None, call_stack_depth=0,
+                 active_lstack=None,
+                 mcr_stack=None, mcr_active=False,
                  relative_jump=1,
                  suspended_priority=1, suspended_ob_number=1):
         self.accu1_value = accu1_value
@@ -70,6 +75,9 @@ class SavedCpuContext(object):
         self.paren_stacks = paren_stacks if paren_stacks is not None else []
         self.call_stack_top = call_stack_top
         self.call_stack_depth = call_stack_depth
+        self.active_lstack = active_lstack
+        self.mcr_stack = mcr_stack if mcr_stack is not None else []
+        self.mcr_active = mcr_active
         self.relative_jump = relative_jump
         self.suspended_priority = suspended_priority
         self.suspended_ob_number = suspended_ob_number
@@ -90,6 +98,14 @@ def snapshot_cpu(cpu, suspended_priority, suspended_ob_number):
         paren_stacks.append(list(ps) if ps is not None else None)
         cse = cse.prevCse
 
+    mcr_stack = getattr(cpu, "mcrStack", None)
+    mcr_active = False
+    get_mcr_active = getattr(cpu, "mcrIsActive", None)
+    if callable(get_mcr_active):
+        mcr_active = bool(get_mcr_active())
+    elif hasattr(cpu, "mcrActive"):
+        mcr_active = bool(cpu.mcrActive)
+
     return SavedCpuContext(
         accu1_value=cpu.accu1.get(),
         accu2_value=cpu.accu2.get(),
@@ -103,6 +119,9 @@ def snapshot_cpu(cpu, suspended_priority, suspended_ob_number):
         paren_stacks=paren_stacks,
         call_stack_top=cpu.callStackTop,
         call_stack_depth=cpu.callStackDepth,
+        active_lstack=getattr(cpu, "activeLStack", None),
+        mcr_stack=list(mcr_stack) if mcr_stack is not None else [],
+        mcr_active=mcr_active,
         relative_jump=cpu.relativeJump,
         suspended_priority=suspended_priority,
         suspended_ob_number=suspended_ob_number,
@@ -131,4 +150,11 @@ def restore_cpu(cpu, ctx):
 
     cpu.callStackTop = ctx.call_stack_top
     cpu.callStackDepth = ctx.call_stack_depth
+    if ctx.active_lstack is not None:
+        cpu.activeLStack = ctx.active_lstack
+    if hasattr(cpu, "mcrStack"):
+        cpu.mcrStack[:] = ctx.mcr_stack
+    set_mcr_active = getattr(cpu, "setMcrActive", None)
+    if callable(set_mcr_active):
+        set_mcr_active(ctx.mcr_active)
     cpu.relativeJump = ctx.relative_jump

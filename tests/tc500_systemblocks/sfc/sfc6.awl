@@ -1,0 +1,81 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		TOP_SI_ANY	: ANY;
+		STARTUP_SI_ANY	: ANY;
+		RET_TMP		: INT;
+	END_VAR
+BEGIN
+	// Test SFC 6: RD_SINFO (QuackS7 flattened interface).
+	// The caller builds two ANY pointers pointing at 12-byte buffers in M.
+	// Without an intCtrl the SFC reports TOP = OB1/priority 1 and
+	// STARTUP_SI = all zeros.
+
+
+	// Zero both 12-byte destination buffers (MB 0..11 and MB 12..23).
+	L		0
+	T		MD 0
+	T		MD 4
+	T		MD 8
+	T		MD 12
+	T		MD 16
+	T		MD 20
+
+
+	// Build TOP_SI_ANY pointing at M 0.0, 12 bytes.
+	LAR1		P##TOP_SI_ANY
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// BYTE
+	T		B [AR1, P#1.0]
+	L		12		// 12 bytes
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 0.0		// Pointer
+	T		D [AR1, P#6.0]
+
+
+	// Build STARTUP_SI_ANY pointing at M 12.0, 12 bytes.
+	LAR1		P##STARTUP_SI_ANY
+	L		B#16#10
+	T		B [AR1, P#0.0]
+	L		B#16#02
+	T		B [AR1, P#1.0]
+	L		12
+	T		W [AR1, P#2.0]
+	L		0
+	T		W [AR1, P#4.0]
+	L		P#M 12.0
+	T		D [AR1, P#6.0]
+
+
+	CALL		SFC 6 (
+		RET_VAL		:= #RET_TMP,
+		TOP_SI		:= #TOP_SI_ANY,
+		START_UP_SI	:= #STARTUP_SI_ANY,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	// TOP_SI byte 0 = EV_CLASS for OB 1 = 0x11.
+	L		MB 0
+	__ASSERT==	__ACCU 1,	B#16#11
+	// TOP_SI byte 2 = PRIORITY = 1.
+	L		MB 2
+	__ASSERT==	__ACCU 1,	B#16#01
+	// TOP_SI byte 3 = OB number = 1.
+	L		MB 3
+	__ASSERT==	__ACCU 1,	B#16#01
+
+
+	// STARTUP_SI is all-zero when nothing is suspended.
+	L		MB 12
+	__ASSERT==	__ACCU 1,	B#16#00
+	L		MB 15
+	__ASSERT==	__ACCU 1,	B#16#00
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK
