@@ -1,0 +1,45 @@
+QuackS7 GSD test fixtures
+=========================
+
+This directory holds GSD files used by the QuackS7 Phase 4 Track B
+Profibus-DP tests (see quacks7/tests/dp/).
+
+Sourcing
+--------
+
+The original plan (docs/architecture/00_PHASES.md §"DP test strategy"
+item 1) is to pull ET200S IM151 and ET200M IM153 GSD files from the
+Proview open-source DCS project:
+
+    https://github.com/siamect/proview
+    path: profibus/exp/gsd/src/
+
+Proview is distributed under the GNU General Public License, version 2
+or later. If the two files in this directory are later replaced with the
+upstream Proview copies, both the fixtures and any derivative work must
+preserve the GPLv2+ notice and attribute the Proview project.
+
+Fallback fixtures in this checkout
+----------------------------------
+
+The fixtures currently checked in are HAND-WRITTEN minimal subsets. They
+were written from scratch against the Profibus GSD v5 specification and
+the Siemens public datasheets for the listed article numbers. They are
+sufficient for the dummy-PHY round-trip tests but do not cover the full
+module catalog or diagnostic extensions documented in the real Siemens
+GSD files.
+
+If you have unrestricted network access and want to upgrade to the
+upstream Proview copies, clone that repo and drop the following files in
+place of these fixtures (same filenames):
+
+    siemens_et200s_im151.gsd
+    siemens_et200m_im153.gsd
+
+Licensing of the hand-written fixtures
+--------------------------------------
+
+Both hand-written fixtures in this directory are contributed under the
+same GPLv2+ license as the rest of QuackS7. No Siemens source material
+was used beyond the publicly-published ident-number and module-type
+strings listed on product datasheets.

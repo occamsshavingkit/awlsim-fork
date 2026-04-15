@@ -7,6 +7,9 @@ from awlsim.core.systemblocks.system_sfc_0 cimport *
 from awlsim.core.systemblocks.system_sfc_1 cimport *
 from awlsim.core.systemblocks.system_sfc_4 cimport *
 from awlsim.core.systemblocks.system_sfc_6 cimport *
+from awlsim.core.systemblocks.system_sfc_13 cimport *
+from awlsim.core.systemblocks.system_sfc_14 cimport *
+from awlsim.core.systemblocks.system_sfc_15 cimport *
 from awlsim.core.systemblocks.system_sfc_20 cimport *
 from awlsim.core.systemblocks.system_sfc_21 cimport *
 from awlsim.core.systemblocks.system_sfc_22 cimport *

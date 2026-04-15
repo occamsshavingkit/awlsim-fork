@@ -31,6 +31,9 @@ from awlsim.core.systemblocks.system_sfc_0 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_1 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_4 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_6 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_13 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_14 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_15 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_20 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_21 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_22 import * #+cimport
@@ -59,6 +62,9 @@ _SFC_table = { #+cdef-dict
 	1	: SFC1,		# READ_CLK
 	4	: SFC4,		# READ_RTM
 	6	: SFC6,		# RD_SINFO
+	13	: SFC13,	# DPNRM_DG (Tier 4 DP — read slave diag)
+	14	: SFC14,	# DPRD_DAT (Tier 4 DP — read consistent input data)
+	15	: SFC15,	# DPWR_DAT (Tier 4 DP — write consistent output data)
 	20	: SFC20,	# BLKMOV
 	21	: SFC21,	# FILL
 	22	: SFC22,	# CREAT_DB
