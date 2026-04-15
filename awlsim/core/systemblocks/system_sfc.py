@@ -30,17 +30,20 @@ from awlsim.core.systemblocks.system_sfc_m1 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_0 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_1 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_4 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_6 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_20 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_21 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_22 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_23 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_24 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_44 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_46 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_47 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_51 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_52 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_64 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_81 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_90 import * #+cimport
 
 __all__ = [
 	"_SFC_table",
@@ -55,15 +58,18 @@ _SFC_table = { #+cdef-dict
 	0	: SFC0,		# SET_CLK
 	1	: SFC1,		# READ_CLK
 	4	: SFC4,		# READ_RTM
+	6	: SFC6,		# RD_SINFO
 	20	: SFC20,	# BLKMOV
 	21	: SFC21,	# FILL
 	22	: SFC22,	# CREAT_DB
 	23	: SFC23,	# DEL_DB
 	24	: SFC24,	# TEST_DB
+	44	: SFC44,	# REPL_VAL
 	46	: SFC46,	# STP
 	47	: SFC47,	# WAIT
 	51	: SFC51,	# RDSYSST
 	52	: SFC52,	# WR_USMSG
 	64	: SFC64,	# TIME_TCK
 	81	: SFC81,	# UBLKMOV
+	90	: SFC90,	# H_CTRL (QuackS7 H-CPU degraded stub — CONTRACT-0011)
 }

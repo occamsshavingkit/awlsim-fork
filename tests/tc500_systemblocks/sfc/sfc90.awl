@@ -1,0 +1,37 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET_TMP		: INT;
+	END_VAR
+BEGIN
+	// Test SFC 90: H_CTRL (QuackS7 H-CPU degraded stub).
+	// Per CONTRACT-0011 and Phase 2 criterion 15, QuackS7 implements
+	// H_CTRL as always-succeed-as-master: RET_VAL=0, BIE=1.
+	// The H-sync protocol is not implemented.
+
+
+	// MODE = 0 - nominal "query" call.
+	CALL		SFC 90 (
+		MODE		:= B#16#00,
+		SUBMODE		:= W#16#0000,
+		INPUT		:= W#16#0000,
+		RET_VAL		:= #RET_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	0
+
+
+	// A non-zero MODE must also succeed - degraded stub ignores MODE.
+	CALL		SFC 90 (
+		MODE		:= B#16#0C,
+		SUBMODE		:= W#16#0001,
+		INPUT		:= W#16#00FF,
+		RET_VAL		:= #RET_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	0
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

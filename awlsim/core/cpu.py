@@ -1072,6 +1072,16 @@ class S7CPU(object): #+cdef
 
 		self.relativeJump = 1
 
+		# QuackS7 interrupt controller (lazy — see _initInterruptController).
+		# intCtrl coordinates multi-OB dispatch (OB 10-17 TOD, OB 20-23 time
+		# delay, OB 30-38 cyclic, OB 40-47 hardware, OB 80-87 async error).
+		# lstackMulti is the per-priority L-stack slot wrapper.
+		# Both are None until _initInterruptController() runs; in a pure
+		# OB1 program they stay None and the dispatcher path is skipped.
+		self.intCtrl = None
+		self.lstackMulti = None
+		self.__preemptCheckMask = 0xFF  # check every 256 instructions
+
 		# Stats
 		self.__insnCount = 0
 		self.__cycleCount = 0
@@ -1138,6 +1148,108 @@ class S7CPU(object): #+cdef
 		if self.cbScreenUpdate is not None:
 			self.cbScreenUpdate(self.cbScreenUpdateData)
 
+	# --- QuackS7 interrupt dispatcher integration -----------------------
+
+	def setupInterruptController(self):
+		"""Create the QuackS7 InterruptController and wire every loaded
+		OB's lstack into the MultiSlotLStackAllocator.
+
+		Safe to call more than once — subsequent calls rebuild the
+		wiring to pick up newly loaded OBs. Must be called after blocks
+		are loaded (build()) but before runCycle() if interrupt OBs
+		are expected to dispatch.
+
+		Pure OB1 programs can skip this entirely; runCycle() detects
+		intCtrl is None and uses the legacy single-OB path.
+		"""
+		from quacks7.intctrl import (
+			InterruptController,
+			MultiSlotLStackAllocator,
+			DEFAULT_PRIORITIES,
+		)
+		if self.intCtrl is None:
+			self.intCtrl = InterruptController(cpu=self)
+		if self.lstackMulti is None:
+			self.lstackMulti = MultiSlotLStackAllocator()
+		# Register every loaded OB's lstack under its default priority.
+		# Same priority overwrites — OBs that share a class (OB10-17 at
+		# priority 2, OB40-47 spans 16-23) get the last-registered slot;
+		# fine for the correctness tests since only one of a class is
+		# running at a time.
+		for ob in self.allOBs():
+			prio = DEFAULT_PRIORITIES.get(ob.index)
+			if prio is not None and ob.lstack is not None:
+				self.lstackMulti.register(priority=prio,
+							  allocator=ob.lstack)
+
+	def _checkPreemption(self): #@nocy
+		"""Cheap preemption check — called from __runOB's instruction
+		loop every ~256 instructions. Returns True if a
+		higher-priority OB was serviced (caller's world may have
+		changed — but snapshot/restore has already bracketed it).
+		"""
+		ic = self.intCtrl
+		if ic is None:
+			return False
+		if not ic.has_pending():
+			return False
+		if not ic.preempt_check():
+			return False
+		# Drain everything strictly higher than the current priority.
+		current = ic.current_priority
+		while True:
+			ev = ic.peek_highest()
+			if ev is None or ev.priority <= current:
+				break
+			ic.dequeue_highest()
+			ob = self.getOB(ev.ob_number)
+			if ob is None:
+				continue
+			self._runOBAtPriority(ob, ev.priority)
+		return True
+
+	def _runOBAtPriority(self, ob, priority): #@nocy
+		"""Run one OB at the given priority class, snapshotting and
+		restoring CPU state if this is a preemption (priority strictly
+		higher than the currently-running priority).
+		"""
+		from quacks7.intctrl.context import snapshot_cpu, restore_cpu
+
+		ic = self.intCtrl
+		if ic is None:
+			# No dispatcher wired — fall back to the legacy path.
+			self.__runOB(ob)
+			return
+
+		preempting = priority > ic.current_priority
+		ctx = None
+		if preempting:
+			ctx = snapshot_cpu(self,
+				suspended_priority=ic.current_priority,
+				suspended_ob_number=ic.current_ob_number)
+			ic.push_context(ctx)
+
+		prev_priority = ic.current_priority
+		prev_ob_number = ic.current_ob_number
+		ic.current_priority = priority
+		ic.current_ob_number = ob.index
+
+		slot_pushed = False
+		if self.lstackMulti is not None and self.lstackMulti.has_slot(priority):
+			self.lstackMulti.push_slot(priority)
+			slot_pushed = True
+
+		try:
+			self.__runOB(ob)
+		finally:
+			if slot_pushed:
+				self.lstackMulti.pop_slot()
+			ic.current_priority = prev_priority
+			ic.current_ob_number = prev_ob_number
+			if ctx is not None:
+				ic.pop_context()
+				restore_cpu(self, ctx)
+
 	def __runOB(self, block): #@nocy
 #@cy	@cython.boundscheck(False)
 #@cy	cdef __runOB(self, OB block):
@@ -1185,6 +1297,9 @@ class S7CPU(object): #+cdef
 		insnMeasEnabled = self.__insnMeas is not None
 		postInsnCbEnabled = self.cbPostInsn is not None
 		blockExitCbEnabled = self.cbBlockExit is not None
+		intCtrl = self.intCtrl
+		preemptCheckEnabled = intCtrl is not None
+		preemptCheckMask = self.__preemptCheckMask
 
 		# Run the user program cycle
 		while cse is not None:
@@ -1218,6 +1333,17 @@ class S7CPU(object): #+cdef
 					# Check if the runtime limit is enabled and exceeded.
 					if self.__runtimeLimit >= 0.0:
 						self.__checkRunTimeLimit()
+
+				# Preemption safe point — poll for higher-priority OB
+				# every ~preemptCheckMask+1 instructions. Serviced OBs
+				# snapshot+restore CPU state around themselves, so the
+				# currently-running OB resumes transparently.
+				if preemptCheckEnabled and not (insnCount & preemptCheckMask): #+unlikely
+					if self._checkPreemption():
+						# Control stack may have been refreshed.
+						cse = self.callStackTop
+						if cse is None:
+							break
 
 			if blockExitCbEnabled: #+unlikely
 				self.cbBlockExit(self.cbBlockExitData)
@@ -1298,8 +1424,27 @@ class S7CPU(object): #+cdef
 #@cy		cdef uint32_t insnCount
 #@cy		cdef double newTimestampUpdInter
 
+		# Drive the QuackS7 interrupt dispatcher.
+		# Pure OB1 programs leave intCtrl == None and fall through to the
+		# legacy single-OB path, preserving the upstream-awlsim behavior.
+		if self.intCtrl is not None:
+			self.updateTimestamp()
+			self.intCtrl.poll_event_sources(self.now)
+			# Drain every event at priority > OB 1 before starting OB 1,
+			# in strict highest-first order.
+			while self.intCtrl.has_pending():
+				ev = self.intCtrl.dequeue_highest()
+				if ev is None:
+					break
+				ob = self.getOB(ev.ob_number)
+				if ob is not None:
+					self._runOBAtPriority(ob, ev.priority)
+
 		# Run the actual OB1 code
-		self.__runOB(self.__ob1)
+		if self.intCtrl is not None:
+			self._runOBAtPriority(self.__ob1, 1)
+		else:
+			self.__runOB(self.__ob1)
 
 		# Update timekeeping and statistics
 		self.updateTimestamp()

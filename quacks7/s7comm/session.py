@@ -1,5 +1,80 @@
-"""
-quacks7.s7comm.session — per-connection state machine
+# -*- coding: utf-8 -*-
+#
+# QuackS7 — per-connection S7 session state
+#
+# Tracks the protocol phase a single TCP connection is in. The server
+# advances these fields as it processes CR, CC, Setup-Communication,
+# and subsequent jobs. See docs/architecture/05_S7COMM_SERVER.md
+# §"Per-connection state".
+#
 
-TODO: Implement per the design in docs/05-s7comm-server.md.
-"""
+import time
+
+
+# COTP lifecycle.
+COTP_DISCONNECTED = "disconnected"
+COTP_CONNECTED = "connected"
+
+# S7 lifecycle (inside an established COTP connection).
+S7_UNAUTHENTICATED = "unauthenticated"
+S7_READY = "ready"
+
+
+# Default advertised limits. PDU length 240 is the universally-compatible
+# default; increase once the rest of v1 is stable
+# (06_S7COMM_PROTOCOL_V1.md §Setup Communication).
+DEFAULT_PDU_LENGTH = 240
+DEFAULT_MAX_AMQ_CALLING = 1
+DEFAULT_MAX_AMQ_CALLED = 1
+
+
+class S7Session(object):
+    __slots__ = (
+        "peer_address",
+        "cotp_state",
+        "s7_state",
+        "negotiated_pdu_size",
+        "max_amq_calling",
+        "max_amq_called",
+        "tsap_local",
+        "tsap_remote",
+        "cotp_src_ref",
+        "cotp_dst_ref",
+        "last_activity",
+    )
+
+    def __init__(self, peer_address=None):
+        self.peer_address = peer_address
+        self.cotp_state = COTP_DISCONNECTED
+        self.s7_state = S7_UNAUTHENTICATED
+        self.negotiated_pdu_size = None
+        self.max_amq_calling = None
+        self.max_amq_called = None
+        self.tsap_local = None
+        self.tsap_remote = None
+        self.cotp_src_ref = None
+        self.cotp_dst_ref = None
+        self.last_activity = time.monotonic()
+
+    def touch(self):
+        self.last_activity = time.monotonic()
+
+    def on_cotp_connected(self, local_ref, remote_ref, local_tsap, remote_tsap):
+        self.cotp_state = COTP_CONNECTED
+        self.cotp_src_ref = local_ref
+        self.cotp_dst_ref = remote_ref
+        self.tsap_local = local_tsap
+        self.tsap_remote = remote_tsap
+        self.touch()
+
+    def on_setup_comm(self, pdu_size, max_amq_calling, max_amq_called):
+        self.negotiated_pdu_size = pdu_size
+        self.max_amq_calling = max_amq_calling
+        self.max_amq_called = max_amq_called
+        self.s7_state = S7_READY
+        self.touch()
+
+    @property
+    def is_ready(self):
+        return (self.cotp_state == COTP_CONNECTED
+                and self.s7_state == S7_READY)
