@@ -159,7 +159,7 @@ def handle(session, request_pdu, catalog, config):
     session.touch()
 
     try:
-        record = catalog.read(config, szl_id, szl_index)
+        result = catalog.read(config, szl_id, szl_index)
     except SzlNotSupportedError:
         return encode_response(
             pdu_ref=header.pdu_ref,
@@ -169,7 +169,12 @@ def handle(session, request_pdu, catalog, config):
             error_code=SZL_ERROR_NOT_AVAILABLE)
 
     lenthdr = catalog.record_length(szl_id)
-    records = [record] if record is not None else []
+    if result is None:
+        records = []
+    elif isinstance(result, list):
+        records = result
+    else:
+        records = [result]
     return encode_response(
         pdu_ref=header.pdu_ref,
         szl_id=szl_id, szl_index=szl_index,

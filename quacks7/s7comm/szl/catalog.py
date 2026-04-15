@@ -27,10 +27,19 @@ class SzlNotSupportedError(Exception):
 
 
 class SzlCatalog(object):
-    """A keyed registry: szl_id -> (record_length, handler(config, index)).
+    """A keyed registry: szl_id -> (record_length, handler(context, index)).
 
-    handler(config, index) returns either the record bytes for that
-    index or None if the index is unsupported.
+    handler(context, index) returns one of:
+      * bytes         — a single record
+      * list of bytes — multiple records (e.g. SZL 0x00A0 diag buffer)
+      * None          — "valid SZL_ID, unsupported INDEX" (N_DR = 0)
+
+    The ``context`` argument is a loose bag. Static handlers
+    (identification) read CpuConfig fields via ``getattr``; dynamic
+    handlers (mode, diagbuf) read extra attributes the server supplies
+    (``plc_run_state``, ``diag_buffer``). Handlers must use
+    ``getattr(context, name, default)`` so they stay decoupled from the
+    concrete context class.
     """
 
     def __init__(self):
@@ -49,8 +58,8 @@ class SzlCatalog(object):
             raise SzlNotSupportedError(szl_id, 0)
         return self._entries[szl_id][0]
 
-    def read(self, config, szl_id, szl_index):
-        """Return the record bytes for (szl_id, szl_index) or None.
+    def read(self, context, szl_id, szl_index):
+        """Return bytes, list-of-bytes, or None for (szl_id, szl_index).
 
         Raises SzlNotSupportedError if the SZL_ID itself is unknown.
         A None return means "valid SZL_ID, unsupported INDEX" — callers
@@ -60,12 +69,22 @@ class SzlCatalog(object):
         if entry is None:
             raise SzlNotSupportedError(szl_id, szl_index)
         record_length, handler = entry
-        record = handler(config, szl_index)
-        if record is not None and len(record) != record_length:
-            raise ValueError(
-                "SZL 0x%04X handler produced %d bytes, expected %d"
-                % (szl_id, len(record), record_length))
-        return record
+        result = handler(context, szl_index)
+        if result is None:
+            return None
+        if isinstance(result, (bytes, bytearray)):
+            if len(result) != record_length:
+                raise ValueError(
+                    "SZL 0x%04X handler produced %d bytes, expected %d"
+                    % (szl_id, len(result), record_length))
+            return bytes(result)
+        # List/tuple of records.
+        for i, rec in enumerate(result):
+            if len(rec) != record_length:
+                raise ValueError(
+                    "SZL 0x%04X record %d has %d bytes, expected %d"
+                    % (szl_id, i, len(rec), record_length))
+        return [bytes(r) for r in result]
 
 
 def default_catalog():
@@ -74,5 +93,11 @@ def default_catalog():
     """
     catalog = SzlCatalog()
     from quacks7.s7comm.szl.identification import register as reg_id
+    from quacks7.s7comm.szl.mode import register as reg_mode
+    from quacks7.s7comm.szl.diagbuf import register as reg_diag
+    from quacks7.s7comm.szl.cpu_features import register as reg_feat
     reg_id(catalog)
+    reg_mode(catalog)
+    reg_diag(catalog)
+    reg_feat(catalog)
     return catalog
