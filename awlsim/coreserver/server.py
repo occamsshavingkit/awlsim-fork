@@ -1463,18 +1463,34 @@ class AwlSimServer(object): #+cdef
 		# sockets (owned by __sock2client) and embedded-hook sockets
 		# (owned by the S7comm server etc.). Dispatch each subset to
 		# its owner without touching the other.
+		hook_touched = False
 		for hook in self.__embeddedHooks:
 			hook_fds = set(s.fileno() for s in hook.fds())
 			hook_ready = [s for s in sockList if s.fileno() in hook_fds]
 			if hook_ready:
 				hook.handle_readable(hook_ready)
+				hook_touched = True
 				# Remove hook-owned sockets so the awlsim-protocol
 				# loop below does not try to look them up in
 				# __sock2client (which would KeyError).
 				sockList = [s for s in sockList
 					    if s.fileno() not in hook_fds]
+		if hook_touched:
+			# A hook may have accepted a new connection or dropped an
+			# existing one; rebuild the rlist so the next select picks
+			# up the change.
+			self.__rebuildSelectReadList()
 		for sock in sockList:
-			self.__handleClientComm(self.__sock2client[sock.fileno()])
+			# A socket may have been closed (fd=-1) or removed from
+			# __sock2client between this select() and dispatch (for
+			# example, an embedded hook may share the select epoch
+			# with us). Skip strays — they will be cleaned up on the
+			# next rlist rebuild.
+			fd = sock.fileno()
+			client = self.__sock2client.get(fd)
+			if client is None:
+				continue
+			self.__handleClientComm(client)
 
 	def __selectException(self):
 		raise AwlSimError("AwlSimServer: Communication error. "

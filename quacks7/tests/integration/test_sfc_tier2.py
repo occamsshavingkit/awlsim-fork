@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 #
-# QuackS7 — Phase 4 Track A Tier 2 SFC integration tests
+# QuackS7 - Phase 4 Track A Tier 2 SFC integration tests
 #
 # Covers acceptance criteria 4, 6, 7 from 00_PHASES.md:
 #   4. SFC 32 SRT_DINT fires OB 20 after the configured delay (Python
 #      test with synthetic monotonic time).
-#   6. SFC 41 DIS_AIRT × 3 + SFC 42 EN_AIRT × 3 nesting per-priority.
+#   6. SFC 41 DIS_AIRT x 3 + SFC 42 EN_AIRT x 3 nesting per-priority.
 #   7. SFC 39 DIS_IRT MODE=0x00 loses events; SFC 40 EN_IRT re-enables.
 #
 # All tests drive `monotonic_time` with a FakeClock so they run in zero
@@ -131,12 +131,12 @@ def test_sfc32_fires_ob20_after_delay(patched_clock):
     sim.runCycle()
     assert _read_mw(cpu, 100) == 0, "OB 20 must not have fired yet"
 
-    # Jump 25 ms — still not due.
+    # Jump 25 ms - still not due.
     patched_clock.advance(0.025)
     sim.runCycle()
     assert _read_mw(cpu, 100) == 0
 
-    # Jump past 50 ms total — should fire.
+    # Jump past 50 ms total - should fire.
     patched_clock.advance(0.030)
     sim.runCycle()
     assert _read_mw(cpu, 100) == 1, \
@@ -149,7 +149,7 @@ def test_sfc32_fires_ob20_after_delay(patched_clock):
 
 
 # ----------------------------------------------------------------------
-# Criterion 6: SFC 41 DIS_AIRT × 3, SFC 42 EN_AIRT × 3 nesting.
+# Criterion 6: SFC 41 DIS_AIRT x 3, SFC 42 EN_AIRT x 3 nesting.
 # ----------------------------------------------------------------------
 
 PROGRAM_C6 = b"""
@@ -180,7 +180,7 @@ BEGIN
         L       #RET
         T       MW 14
 
-        // One extra EN_AIRT when counter is 0 — expect 0x8080.
+        // One extra EN_AIRT when counter is 0 - expect 0x8080.
         CALL    SFC 42 ( RET_VAL := #RET, )
         L       #RET
         T       MW 20
@@ -194,7 +194,7 @@ def test_sfc41_sfc42_nesting(patched_clock):
     sim = _build_sim(PROGRAM_C6)
     cpu = sim.getCPU()
 
-    # STOP will raise MaintenanceRequest — catch it.
+    # STOP will raise MaintenanceRequest - catch it.
     from awlsim.common.exceptions import MaintenanceRequest
     try:
         sim.runCycle()
@@ -209,7 +209,7 @@ def test_sfc41_sfc42_nesting(patched_clock):
     assert _read_mw(cpu, 10) == 2
     assert _read_mw(cpu, 12) == 1
     assert _read_mw(cpu, 14) == 0
-    # Extra EN_AIRT past zero returns 0x8080 → -32640 as signed INT.
+    # Extra EN_AIRT past zero returns 0x8080 -> -32640 as signed INT.
     assert (_read_mw(cpu, 20) & 0xFFFF) == 0x8080
 
 
@@ -297,7 +297,7 @@ def test_sfc39_loses_events_sfc40_reenables(patched_clock):
 
     # Cycles 1..4: advance past the 10 ms mark. OB 20 event arrives at
     # the source but is REJECTED by trigger_event() because
-    # global_irt_disabled is True. Event is lost — not queued.
+    # global_irt_disabled is True. Event is lost - not queued.
     for _ in range(4):
         patched_clock.advance(0.020)
         sim.runCycle()
@@ -313,7 +313,7 @@ def test_sfc39_loses_events_sfc40_reenables(patched_clock):
     assert cpu.intCtrl.global_irt_disabled is False
     assert _read_mw(cpu, 100) == 0  # second arm still pending
 
-    # Now advance 20 ms — OB 20 should fire.
+    # Now advance 20 ms - OB 20 should fire.
     patched_clock.advance(0.020)
     sim.runCycle()
     assert _read_mw(cpu, 100) == 1, \
