@@ -41,6 +41,7 @@ from awlsim.core.systemblocks.system_sfc_51 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_52 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_64 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_81 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_90 import * #+cimport
 
 __all__ = [
 	"_SFC_table",
@@ -66,4 +67,5 @@ _SFC_table = { #+cdef-dict
 	52	: SFC52,	# WR_USMSG
 	64	: SFC64,	# TIME_TCK
 	81	: SFC81,	# UBLKMOV
+	90	: SFC90,	# H_CTRL (QuackS7 H-CPU degraded stub — CONTRACT-0011)
 }

@@ -29,6 +29,20 @@ class CpuModel(str, Enum):
     CPU_414_3 = "CPU 414-3"
     CPU_416_3_PN_DP = "CPU 416-3 PN/DP"
     CPU_417_4 = "CPU 417-4"
+    # S7-400H family — load in single-CPU degraded mode per CONTRACT-0011.
+    # A startup warning fires on load (see quacks7.config.warnings).
+    CPU_414_5H = "CPU 414-5H"
+    CPU_417_5H = "CPU 417-5H"
+
+
+def is_hcpu(model: "CpuModel") -> bool:
+    """True if the CPU model is an S7-400H variant.
+
+    H-CPUs run in degraded single-CPU mode (CONTRACT-0011); the loader
+    prints a stderr warning on startup and SFC 90 H_CTRL is stubbed to
+    always report success-as-master.
+    """
+    return model in (CpuModel.CPU_414_5H, CpuModel.CPU_417_5H)
 
 
 class TodPeriod(str, Enum):
@@ -371,15 +385,20 @@ def load_config(path: str | Path) -> QuackS7Config:
 
 
 def load_config_with_defaults(path: str | Path) -> QuackS7Config:
-    """Load config and apply CPU-model-specific defaults.
+    """Load config, apply CPU-model-specific defaults, fire degraded-mode
+    warnings.
 
-    Defaults come from quacks7.config.defaults. This is the function
-    you usually want at startup.
+    Defaults come from quacks7.config.defaults. The degraded-mode warning
+    (INV-0009) goes to stderr for H-CPU / F-CPU models. This is the
+    function you usually want at startup.
     """
     from quacks7.config.defaults import apply_cpu_defaults
+    from quacks7.config.warnings import print_degraded_mode_warnings
 
     cfg = load_config(path)
-    return apply_cpu_defaults(cfg)
+    cfg = apply_cpu_defaults(cfg)
+    print_degraded_mode_warnings(cfg)
+    return cfg
 
 
 if __name__ == "__main__":
