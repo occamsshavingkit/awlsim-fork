@@ -96,31 +96,34 @@ def _build_start_info(ob_number, priority):
 	return bytes(rec)
 
 
-def _write_any_pointer_bytes(cpu, any_mem, record):
-	"""Decode an ANY pointer from ``any_mem`` (bytes) and copy ``record``
-	into the memory region it describes. Returns (ok, bytes_written).
+def _resolve_any_pointer(cpu, any_mem, record_len):
+	"""Decode an ANY pointer from ``any_mem`` (bytes) and resolve the
+	destination area. Does not touch any AwlMemoryObject — only computes
+	the addressing metadata. The actual per-byte cpu.store() happens in
+	SFC6.run() so AwlMemoryObject never crosses this def boundary (see
+	feedback_sfc_cython_helpers).
 
-	ok=False means the ANY pointer was malformed or the destination area
-	could not be written (caller reports a non-zero RET_VAL).
+	Returns (ok, operType, startByteOffset, writeLen). ok=False means
+	the ANY pointer is malformed or the destination is not writable.
 	"""
 	if any_mem[0] != ANYPointerConst.MAGIC:
-		return (False, 0)
+		return (False, 0, 0, 0)
 	try:
 		typeId = ANYPointerConst.typeCode2typeId[any_mem[1]]
 	except KeyError:
-		return (False, 0)
+		return (False, 0, 0, 0)
 	from awlsim.core.datatypes import AwlDataType
 	typeWidth = AwlDataType.typeWidths.get(typeId, 0)
 	if typeWidth <= 0:
-		return (False, 0)
+		return (False, 0, 0, 0)
 	repCount = WordPacker.fromBytes(any_mem, 16, 2)
 	totalBits = typeWidth * repCount
 	if totalBits % 8:
-		return (False, 0)
+		return (False, 0, 0, 0)
 	totalBytes = totalBits // 8
-	writeLen = min(totalBytes, len(record))
+	writeLen = min(totalBytes, record_len)
 	if writeLen <= 0:
-		return (True, 0)
+		return (True, 0, 0, 0)
 
 	ptr = Pointer(WordPacker.fromBytes(any_mem, 32, 6))
 	area = ptr.getArea()
@@ -131,34 +134,18 @@ def _write_any_pointer_bytes(cpu, any_mem, record):
 		try:
 			db = cpu.getDB(dbNr)
 			if not db:
-				return (False, 0)
+				return (False, 0, 0, 0)
 			if (db.permissions & db.PERM_WRITE) == 0:
-				return (False, 0)
+				return (False, 0, 0, 0)
 			cpu.openDB(dbNr, False)
 		except (AwlSimError, KeyError):
-			return (False, 0)
+			return (False, 0, 0, 0)
 	offset = make_AwlOffset_fromPointerValue(ptr.toPointerValue())
 	operType = AwlIndirectOpConst.area2optype(
 		(area << PointerConst.AREA_SHIFT), False)
 	if offset.bitOffset or operType < 0:
-		return (False, 0)
-	off = offset.dup()
-	written = 0
-	for i in range(writeLen):
-		storeOper = make_AwlOperator(
-			operType, 8,
-			make_AwlOffset(off.byteOffset, 0),
-			None)
-		try:
-			cpu.store(storeOper,
-				make_AwlMemoryObject_fromScalar(
-					record[i] & 0xFF, 8),
-				AwlOperatorWidths.WIDTH_MASK_ALL)
-		except AwlSimError:
-			return (False, written)
-		off.byteOffset += 1
-		written += 1
-	return (True, written)
+		return (False, 0, 0, 0)
+	return (True, operType, offset.byteOffset, writeLen)
 
 
 class SFC6(SFC): #+cdef
@@ -206,12 +193,42 @@ class SFC6(SFC): #+cdef
 		# Write TOP_SI.
 		top_any = AwlMemoryObject_asBytes(
 			self.fetchInterfaceFieldByName("TOP_SI"))
-		ok_top, _ = _write_any_pointer_bytes(cpu, top_any, top_rec)
+		ok_top, top_type, top_off, top_len = _resolve_any_pointer(
+			cpu, top_any, len(top_rec))
+		if ok_top:
+			for i in range(top_len):
+				storeOper = make_AwlOperator(
+					top_type, 8,
+					make_AwlOffset(top_off + i, 0),
+					None)
+				try:
+					cpu.store(storeOper,
+						make_AwlMemoryObject_fromScalar(
+							top_rec[i] & 0xFF, 8),
+						AwlOperatorWidths.WIDTH_MASK_ALL)
+				except AwlSimError:
+					ok_top = False
+					break
 
 		# Write START_UP_SI.
 		startup_any = AwlMemoryObject_asBytes(
 			self.fetchInterfaceFieldByName("START_UP_SI"))
-		ok_startup, _ = _write_any_pointer_bytes(cpu, startup_any, startup_rec)
+		ok_startup, su_type, su_off, su_len = _resolve_any_pointer(
+			cpu, startup_any, len(startup_rec))
+		if ok_startup:
+			for i in range(su_len):
+				storeOper = make_AwlOperator(
+					su_type, 8,
+					make_AwlOffset(su_off + i, 0),
+					None)
+				try:
+					cpu.store(storeOper,
+						make_AwlMemoryObject_fromScalar(
+							startup_rec[i] & 0xFF, 8),
+						AwlOperatorWidths.WIDTH_MASK_ALL)
+				except AwlSimError:
+					ok_startup = False
+					break
 
 		if not (ok_top and ok_startup):
 			# Malformed ANY pointer or destination not writable.

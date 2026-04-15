@@ -28,6 +28,7 @@ from awlsim.common.util import *
 
 from awlsim.core.cpu import * #+cimport
 
+import functools
 import math
 
 
@@ -117,13 +118,16 @@ class _InterruptOBTempPresets(OBTempPresets): #+cdef
 	class, priority, OB number, and current date/time — matching the
 	behavior SFC 6 RD_SINFO's TOP_SI reader expects.
 
-	Subclasses set OB_NUMBER, EV_CLASS, and PRIORITY_DEFAULT. Precise
-	per-OB error fields (OB80_FLT_ID, OB122_MEM_AREA, etc.) are left as
-	zeros until those dispatch paths are wired.
+	Per-OB constants (event class, priority) are passed to __init__ and
+	stored as instance fields. Precise per-OB error fields
+	(OB80_FLT_ID, OB122_MEM_AREA, etc.) are left as zeros until those
+	dispatch paths are wired.
 	"""
-	OB_NUMBER = 0
-	EV_CLASS = 0x11
-	PRIORITY_DEFAULT = 0
+
+	def __init__(self, obNumber, evClass, priority, cpu):
+		OBTempPresets.__init__(self, obNumber, cpu)
+		self.evClass = evClass
+		self.priorityDefault = priority
 
 	def generate(self, localdata): #@nocy
 #@cy	cdef generate(self, uint8_t *localdata):
@@ -131,10 +135,10 @@ class _InterruptOBTempPresets(OBTempPresets): #+cdef
 		cpu = self.cpu
 		try:
 			# Bytes 0-11: common start-info header.
-			localdata[0] = self.EV_CLASS & 0xFF
+			localdata[0] = self.evClass & 0xFF
 			localdata[1] = 0x00           # OB_SCAN_1 — not used for IRQ OBs
-			localdata[2] = self.PRIORITY_DEFAULT & 0xFF
-			localdata[3] = self.OB_NUMBER & 0xFF
+			localdata[2] = self.priorityDefault & 0xFF
+			localdata[3] = self.obNumber & 0xFF
 			localdata[4] = 0x00           # OB_RESERVED_1
 			localdata[5] = 0x00           # OB_RESERVED_2
 			for i in range(6, 12):
@@ -145,68 +149,65 @@ class _InterruptOBTempPresets(OBTempPresets): #+cdef
 			self.tempUnderflow()
 
 
-def _makeIrqOBTempPresetsClass(obNumber, evClass, priority): #@nocy
-	"""Factory: produce a concrete subclass of _InterruptOBTempPresets
-	with the OB-specific constants baked in."""
-	class _ConcreteIrqOBPresets(_InterruptOBTempPresets):
-		OB_NUMBER = obNumber
-		EV_CLASS = evClass
-		PRIORITY_DEFAULT = priority
-		def __init__(self, cpu):
-			OBTempPresets.__init__(self, obNumber, cpu)
-	_ConcreteIrqOBPresets.__name__ = "OB%dTempPresets" % obNumber
-	return _ConcreteIrqOBPresets
+def _irqPresets(obNumber, evClass, priority):
+	"""Return a callable(cpu) -> _InterruptOBTempPresets with per-OB
+	constants pre-bound. Used as the table value for each interrupt OB.
+	Avoids a nested-class factory because Cython does not allow local
+	class definitions inside functions.
+	"""
+	return functools.partial(
+		_InterruptOBTempPresets, obNumber, evClass, priority)
 
 
 OBTempPresets_table = { #+cdef-dict
 	1	: OB1TempPresets,
 	# Time-of-day OBs — all share priority 2 in default config.
-	10	: _makeIrqOBTempPresetsClass(10, 0x11, 2),
-	11	: _makeIrqOBTempPresetsClass(11, 0x11, 2),
-	12	: _makeIrqOBTempPresetsClass(12, 0x11, 2),
-	13	: _makeIrqOBTempPresetsClass(13, 0x11, 2),
-	14	: _makeIrqOBTempPresetsClass(14, 0x11, 2),
-	15	: _makeIrqOBTempPresetsClass(15, 0x11, 2),
-	16	: _makeIrqOBTempPresetsClass(16, 0x11, 2),
-	17	: _makeIrqOBTempPresetsClass(17, 0x11, 2),
+	10	: _irqPresets(10, 0x11, 2),
+	11	: _irqPresets(11, 0x11, 2),
+	12	: _irqPresets(12, 0x11, 2),
+	13	: _irqPresets(13, 0x11, 2),
+	14	: _irqPresets(14, 0x11, 2),
+	15	: _irqPresets(15, 0x11, 2),
+	16	: _irqPresets(16, 0x11, 2),
+	17	: _irqPresets(17, 0x11, 2),
 	# Time-delay OBs.
-	20	: _makeIrqOBTempPresetsClass(20, 0x11, 3),
-	21	: _makeIrqOBTempPresetsClass(21, 0x11, 4),
-	22	: _makeIrqOBTempPresetsClass(22, 0x11, 5),
-	23	: _makeIrqOBTempPresetsClass(23, 0x11, 6),
+	20	: _irqPresets(20, 0x11, 3),
+	21	: _irqPresets(21, 0x11, 4),
+	22	: _irqPresets(22, 0x11, 5),
+	23	: _irqPresets(23, 0x11, 6),
 	# Cyclic interrupts.
-	30	: _makeIrqOBTempPresetsClass(30, 0x11, 7),
-	31	: _makeIrqOBTempPresetsClass(31, 0x11, 8),
-	32	: _makeIrqOBTempPresetsClass(32, 0x11, 9),
-	33	: _makeIrqOBTempPresetsClass(33, 0x11, 10),
-	34	: _makeIrqOBTempPresetsClass(34, 0x11, 11),
-	35	: _makeIrqOBTempPresetsClass(35, 0x11, 12),
-	36	: _makeIrqOBTempPresetsClass(36, 0x11, 13),
-	37	: _makeIrqOBTempPresetsClass(37, 0x11, 14),
-	38	: _makeIrqOBTempPresetsClass(38, 0x11, 15),
+	30	: _irqPresets(30, 0x11, 7),
+	31	: _irqPresets(31, 0x11, 8),
+	32	: _irqPresets(32, 0x11, 9),
+	33	: _irqPresets(33, 0x11, 10),
+	34	: _irqPresets(34, 0x11, 11),
+	35	: _irqPresets(35, 0x11, 12),
+	36	: _irqPresets(36, 0x11, 13),
+	37	: _irqPresets(37, 0x11, 14),
+	38	: _irqPresets(38, 0x11, 15),
 	# Hardware interrupts.
-	40	: _makeIrqOBTempPresetsClass(40, 0x11, 16),
-	41	: _makeIrqOBTempPresetsClass(41, 0x11, 17),
-	42	: _makeIrqOBTempPresetsClass(42, 0x11, 18),
-	43	: _makeIrqOBTempPresetsClass(43, 0x11, 19),
-	44	: _makeIrqOBTempPresetsClass(44, 0x11, 20),
-	45	: _makeIrqOBTempPresetsClass(45, 0x11, 21),
-	46	: _makeIrqOBTempPresetsClass(46, 0x11, 22),
-	47	: _makeIrqOBTempPresetsClass(47, 0x11, 23),
+	40	: _irqPresets(40, 0x11, 16),
+	41	: _irqPresets(41, 0x11, 17),
+	42	: _irqPresets(42, 0x11, 18),
+	43	: _irqPresets(43, 0x11, 19),
+	44	: _irqPresets(44, 0x11, 20),
+	45	: _irqPresets(45, 0x11, 21),
+	46	: _irqPresets(46, 0x11, 22),
+	47	: _irqPresets(47, 0x11, 23),
 	# DPV1.
-	55	: _makeIrqOBTempPresetsClass(55, 0x11, 2),
-	56	: _makeIrqOBTempPresetsClass(56, 0x11, 2),
-	57	: _makeIrqOBTempPresetsClass(57, 0x11, 2),
+	55	: _irqPresets(55, 0x11, 2),
+	56	: _irqPresets(56, 0x11, 2),
+	57	: _irqPresets(57, 0x11, 2),
 	# Async error OBs.
-	80	: _makeIrqOBTempPresetsClass(80, 0x35, 26),
-	81	: _makeIrqOBTempPresetsClass(81, 0x39, 25),
-	82	: _makeIrqOBTempPresetsClass(82, 0x39, 25),
-	83	: _makeIrqOBTempPresetsClass(83, 0x39, 25),
-	84	: _makeIrqOBTempPresetsClass(84, 0x39, 25),
-	85	: _makeIrqOBTempPresetsClass(85, 0x39, 25),
-	86	: _makeIrqOBTempPresetsClass(86, 0x39, 25),
-	87	: _makeIrqOBTempPresetsClass(87, 0x39, 25),
+	80	: _irqPresets(80, 0x35, 26),
+	81	: _irqPresets(81, 0x39, 25),
+	82	: _irqPresets(82, 0x39, 25),
+	83	: _irqPresets(83, 0x39, 25),
+	84	: _irqPresets(84, 0x39, 25),
+	85	: _irqPresets(85, 0x39, 25),
+	86	: _irqPresets(86, 0x39, 25),
+	87	: _irqPresets(87, 0x39, 25),
 	# Sync error OBs — run at the priority of the offending block.
-	121	: _makeIrqOBTempPresetsClass(121, 0x25, 0),
-	122	: _makeIrqOBTempPresetsClass(122, 0x29, 0),
+	121	: _irqPresets(121, 0x25, 0),
+	122	: _irqPresets(122, 0x29, 0),
 }
