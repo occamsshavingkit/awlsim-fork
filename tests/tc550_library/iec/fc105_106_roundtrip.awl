@@ -1,0 +1,130 @@
+FUNCTION FC 1 : VOID
+TITLE = FC 105 SCALE / FC 106 UNSCALE roundtrip
+// ---------------------------------------------------------------------------
+// Phase 4 Track C criterion 14: scale a raw integer (0..27648) to a
+// floating-point engineering range [0.0 .. 100.0], then unscale back.
+// The raw input 13824 is exactly mid-range and must produce 50.0 as the
+// engineering value and 13824 (±1) round-trip.
+// ---------------------------------------------------------------------------
+VAR_TEMP
+	scaled		: REAL;
+	unscaled	: INT;
+	ret1		: WORD;
+	ret2		: WORD;
+	delta		: INT;
+	delta_abs	: INT;
+END_VAR
+BEGIN
+	// ----- Unipolar roundtrip at raw 13824 (mid-scale) --------------------
+	CALL "SCALE" (
+		IN		:= 13824,
+		HI_LIM		:= 1.000000e+002,
+		LO_LIM		:= 0.000000e+000,
+		BIPOLAR		:= FALSE,
+		RET_VAL		:= #ret1,
+		OUT		:= #scaled,
+	)
+
+	// Expect scaled == 50.0 exactly for this input.
+	L		#scaled
+	__ASSERT==	__ACCU 1,	5.000000e+001
+
+	// RET_VAL should be 0.
+	L		#ret1
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+	// ----- Now unscale 50.0 back to raw --------------------------------------
+	CALL "UNSCALE" (
+		IN		:= #scaled,
+		HI_LIM		:= 1.000000e+002,
+		LO_LIM		:= 0.000000e+000,
+		BIPOLAR		:= FALSE,
+		RET_VAL		:= #ret2,
+		OUT		:= #unscaled,
+	)
+
+	// unscaled should be 13824 ±1.
+	// Compute |unscaled - 13824| and assert <= 1.
+	L		#unscaled
+	L		13824
+	-I
+	T		#delta
+	L		#delta
+	L		0
+	<I
+	SPBN		POS
+	L		0
+	L		#delta
+	-I
+	T		#delta_abs
+	SPA		CHK
+POS:	L		#delta
+	T		#delta_abs
+CHK:	L		#delta_abs
+	L		1
+	<=I
+	__ASSERT==	__STW A1,	0    // A1 cleared on VKE check? just assert VKE
+	// Use VKE directly: the <=I leaves VKE in place; store into a flag.
+	=		M 100.0
+	U		M 100.0
+	__ASSERT==	__STW VKE,	1
+
+	// ret2 should be 0
+	L		#ret2
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	// ----- Endpoint: raw 0 -> 0.0 -> raw 0 ---------------------------------
+	CALL "SCALE" (
+		IN		:= 0,
+		HI_LIM		:= 1.000000e+002,
+		LO_LIM		:= 0.000000e+000,
+		BIPOLAR		:= FALSE,
+		RET_VAL		:= #ret1,
+		OUT		:= #scaled,
+	)
+	L		#scaled
+	__ASSERT==	__ACCU 1,	0.000000e+000
+
+	CALL "UNSCALE" (
+		IN		:= #scaled,
+		HI_LIM		:= 1.000000e+002,
+		LO_LIM		:= 0.000000e+000,
+		BIPOLAR		:= FALSE,
+		RET_VAL		:= #ret2,
+		OUT		:= #unscaled,
+	)
+	L		#unscaled
+	__ASSERT==	__ACCU 1,	0
+
+	// ----- Endpoint: raw 27648 -> 100.0 -> raw 27648 ------------------------
+	CALL "SCALE" (
+		IN		:= 27648,
+		HI_LIM		:= 1.000000e+002,
+		LO_LIM		:= 0.000000e+000,
+		BIPOLAR		:= FALSE,
+		RET_VAL		:= #ret1,
+		OUT		:= #scaled,
+	)
+	L		#scaled
+	__ASSERT==	__ACCU 1,	1.000000e+002
+
+	CALL "UNSCALE" (
+		IN		:= #scaled,
+		HI_LIM		:= 1.000000e+002,
+		LO_LIM		:= 0.000000e+000,
+		BIPOLAR		:= FALSE,
+		RET_VAL		:= #ret2,
+		OUT		:= #unscaled,
+	)
+	L		#unscaled
+	__ASSERT==	__ACCU 1,	27648
+
+END_FUNCTION
+
+
+ORGANIZATION_BLOCK OB 1
+BEGIN
+	CALL	FC 1
+	CALL	SFC 46			// Stop CPU
+END_ORGANIZATION_BLOCK

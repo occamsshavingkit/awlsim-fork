@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Awlsim project file — Phase 4 Track C FC 105/106 roundtrip -->
+<awlsim_project date_create="2026-04-15 00:00:00.000000"
+                date_modify="2026-04-15 00:00:00.000000"
+                format_version="1">
+	<cpu>
+		<specs call_stack_size="256"
+		       nr_accus="2"
+		       nr_counters="256"
+		       nr_flags="2048"
+		       nr_inputs="128"
+		       nr_localbytes="1024"
+		       nr_outputs="128"
+		       nr_timers="256"
+		       parenthesis_stack_size="7" />
+		<config clock_memory_byte="-1"
+		        cycle_time_limit_us="1000000"
+		        ext_insns_enable="1"
+		        mnemonics="0"
+		        ob_startinfo_enable="0"
+		        run_time_limit_us="-1" />
+	</cpu>
+
+	<language_awl>
+		<source enabled="1"
+		        file="fc105_106_roundtrip.awl"
+		        name="fc105_106_roundtrip.awl"
+		        type="0" />
+	</language_awl>
+
+	<symbols>
+		<source enabled="1"
+		        name="symbol table"
+		        type="3"><![CDATA[
+126,SCALE                   FC 105      FC 105    Scale raw PIW value to engineering units
+126,UNSCALE                 FC 106      FC 106    Unscale engineering-units value back to raw range
+
+]]></source>
+	</symbols>
+
+	<libraries>
+		<lib_selection effective_index="105"
+		               index="105"
+		               name="IEC"
+		               type="FC" />
+		<lib_selection effective_index="106"
+		               index="106"
+		               name="IEC"
+		               type="FC" />
+	</libraries>
+
+	<core_link>
+		<spawn_local enable="1"
+		             interpreters="$DEFAULT"
+		             port_range_begin="4183"
+		             port_range_end="8278" />
+		<connect host="localhost"
+		         port="4151"
+		         timeout_ms="3000" />
+		<tunnel local_port="-1"
+		        type="0">
+			<ssh executable="ssh"
+			     port="22"
+			     user="pi" />
+		</tunnel>
+	</core_link>
+
+	<gui>
+		<editor autoindent="1"
+		        paste_autoindent="1"
+		        validation="1" />
+	</gui>
+</awlsim_project>
