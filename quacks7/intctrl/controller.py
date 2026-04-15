@@ -21,12 +21,36 @@ from awlsim.common.compat import *
 
 from .queues import PendingEvent, PriorityQueueSet
 from .context import SavedCpuContext
+from .sfc_state import (
+    TodInterruptEntry,
+    TimeDelayInterruptEntry,
+    SyncErrorMaskState,
+    DisAirtState,
+)
 
 
 __all__ = [
     "InterruptController",
     "DEFAULT_PRIORITIES",
 ]
+
+
+# Lazy-imported wall clock accessor — keeps intctrl independent of
+# awlsim.core at module load time per the upstream-fork-lazy-import pattern.
+_WALL_CLOCK = [None]
+
+
+def _get_wall_clock():
+    if _WALL_CLOCK[0] is None:
+        from awlsim.core.systemblocks.system_clock_state import (
+            getCurrentDateTime,
+        )
+        _WALL_CLOCK[0] = getCurrentDateTime
+    return _WALL_CLOCK[0]
+
+
+def _now_wall():
+    return _get_wall_clock()()
 
 
 # Default OB-number → priority-class mapping, verified against
@@ -107,6 +131,30 @@ class InterruptController(object):
 
         # Queue sizes per priority class. Default 8. Overridable from config.
         self._default_queue_depth = 8
+
+        # SFC 28-34/36-38/41-42 state — one TodInterruptEntry per OB 10-17,
+        # one TimeDelayInterruptEntry per OB 20-23, one shared
+        # SyncErrorMaskState and DisAirtState. Each TOD/delay entry is
+        # also registered as an EventSource so poll_event_sources fires it.
+        self.tod_entries = {}
+        for ob_nr in range(10, 18):
+            entry = TodInterruptEntry(
+                ob_nr=ob_nr,
+                priority=self.ob_priority.get(ob_nr, 2),
+                now_wall_provider=_now_wall)
+            self.tod_entries[ob_nr] = entry
+            self.event_sources.append(entry)
+
+        self.delay_entries = {}
+        for ob_nr in range(20, 24):
+            entry = TimeDelayInterruptEntry(
+                ob_nr=ob_nr,
+                priority=self.ob_priority.get(ob_nr, 3))
+            self.delay_entries[ob_nr] = entry
+            self.event_sources.append(entry)
+
+        self.sync_mask = SyncErrorMaskState()
+        self.dis_airt = DisAirtState()
 
     # --- Configuration hooks --------------------------------------------
 
