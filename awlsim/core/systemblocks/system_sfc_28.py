@@ -36,6 +36,7 @@ from awlsim.core.memory import * #+cimport
 
 
 _TOD_PERIODS = [None]
+_ENSURE_CTRL = [None]
 
 
 def _get_tod_periods():
@@ -46,6 +47,13 @@ def _get_tod_periods():
 		)
 		_TOD_PERIODS[0] = (validate_tod_period, TOD_PERIOD_ONCE)
 	return _TOD_PERIODS[0]
+
+
+def _get_ensure_ctrl():
+	if _ENSURE_CTRL[0] is None:
+		from quacks7.intctrl.sfc_state import ensure_controller
+		_ENSURE_CTRL[0] = ensure_controller
+	return _ENSURE_CTRL[0]
 
 
 class SFC28(SFC): #+cdef
@@ -73,8 +81,9 @@ class SFC28(SFC): #+cdef
 		sdt_bytes = AwlMemoryObject_asBytes(
 			self.fetchInterfaceFieldByName("SDT"))
 
-		ic = getattr(cpu, "intCtrl", None)
-		if ic is None or ob_nr not in ic.tod_entries:
+		ensure = _get_ensure_ctrl()
+		ic = ensure(cpu)
+		if ob_nr not in ic.tod_entries:
 			self.storeInterfaceFieldByName("RET_VAL",
 				make_AwlMemoryObject_fromScalar(0x8090, 16))
 			s.BIE = 0

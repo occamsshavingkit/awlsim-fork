@@ -1,0 +1,83 @@
+DATA_BLOCK DB 1
+STRUCT
+	// SDT for SFC 28: fixed date in 2020 (safely in the past so the
+	// next MINUTELY fire evaluated against "now" is already due).
+	SDT	: DATE_AND_TIME := DT#2020-01-01-00:00:00.000;
+	// "Now" we SET_CLK to — same 2020 date + 5 s, so the MINUTELY
+	// interrupt scheduled at 2020-01-01 00:00:00 has passed and fires
+	// on the next poll.
+	NOW	: DATE_AND_TIME := DT#2020-01-01-00:00:05.000;
+END_STRUCT;
+BEGIN
+END_DATA_BLOCK
+
+
+ORGANIZATION_BLOCK OB 10
+	VAR_TEMP
+		dummy : INT;
+	END_VAR
+BEGIN
+	// Increment OB10 fire counter at MW 100.
+	L	MW	100
+	L	1
+	+I
+	T	MW	100
+END_ORGANIZATION_BLOCK
+
+
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET	: INT;
+	END_VAR
+BEGIN
+	// On first cycle (MW 0 == 0), arm the TOD interrupt.
+	L	MW	0
+	L	0
+	==I
+	SPBN	_skp
+
+	// Set the wall clock to a known time.
+	CALL	SFC 0 (
+		PDT	:= DB1.NOW,
+		RET_VAL	:= #RET,
+	)
+
+	// SFC 28: arm OB 10 with MINUTELY period at SDT.
+	CALL	SFC 28 (
+		OB_NR	:= 10,
+		SDT	:= DB1.SDT,
+		PERIOD	:= W#16#0201,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+
+	// SFC 30: activate OB 10.
+	CALL	SFC 30 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+
+_skp:	NOP	0
+
+	// Increment cycle counter.
+	L	MW	0
+	L	1
+	+I
+	T	MW	0
+
+	// After 5 cycles, assert OB 10 fired and stop.
+	L	MW	0
+	L	5
+	<I
+	SPB	_cnt
+
+	L	MW	100
+	__ASSERT>=	__ACCU 1, 1
+
+	CALL SFC 46 // STOP CPU
+
+_cnt:	NOP	0
+END_ORGANIZATION_BLOCK

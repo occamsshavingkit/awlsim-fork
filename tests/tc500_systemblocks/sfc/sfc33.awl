@@ -1,0 +1,69 @@
+ORGANIZATION_BLOCK OB 20
+	VAR_TEMP
+		dummy : INT;
+	END_VAR
+BEGIN
+	L	MW	100
+	L	1
+	+I
+	T	MW	100
+END_ORGANIZATION_BLOCK
+
+
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET	: INT;
+	END_VAR
+BEGIN
+	// Arm OB 20 with 10 ms delay, then cancel it.
+	L	MW	0
+	L	0
+	==I
+	SPBN	_skp
+
+	// SRT_DINT: arm OB 20 with DTIME = 10 ms.
+	CALL	SFC 32 (
+		OB_NR	:= 20,
+		DTIME	:= T#10MS,
+		SIGN	:= W#16#ABCD,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+
+	// Cancel before it fires.
+	CALL	SFC 33 (
+		OB_NR	:= 20,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+
+	// Invalid OB_NR -> 0x8090.
+	CALL	SFC 33 (
+		OB_NR	:= 99,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, W#16#8090
+
+_skp:	NOP	0
+
+	L	MW	0
+	L	1
+	+I
+	T	MW	0
+
+	// Let many cycles go — OB 20 must NOT fire.
+	L	MW	0
+	L	10
+	<I
+	SPB	_cnt
+
+	L	MW	100
+	__ASSERT==	__ACCU 1, 0
+
+	CALL SFC 46 // STOP CPU
+
+_cnt:	NOP	0
+END_ORGANIZATION_BLOCK
