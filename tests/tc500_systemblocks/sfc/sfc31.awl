@@ -1,0 +1,83 @@
+DATA_BLOCK DB 1
+STRUCT
+	SDT	: DATE_AND_TIME := DT#2030-01-01-00:00:00.000;
+	NOW	: DATE_AND_TIME := DT#2020-01-01-00:00:05.000;
+END_STRUCT;
+BEGIN
+END_DATA_BLOCK
+
+
+ORGANIZATION_BLOCK OB 10
+	VAR_TEMP
+		dummy : INT;
+	END_VAR
+BEGIN
+	NOP	0
+END_ORGANIZATION_BLOCK
+
+
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET	: INT;
+		STATUS	: WORD;
+	END_VAR
+BEGIN
+	// Case A: invalid OB_NR -> 0x8090.
+	CALL	SFC 31 (
+		OB_NR	:= 99,
+		RET_VAL	:= #RET,
+		STATUS	:= #STATUS,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, W#16#8090
+
+	// Case B: not-set OB 10. STATUS should show bit 4 (loaded) only.
+	CALL	SFC 31 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+		STATUS	:= #STATUS,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+	L	#STATUS
+	__ASSERT==	__ACCU 1, W#16#0010
+
+	// Case C: set but not activated. Set clock first.
+	CALL	SFC 0 (
+		PDT	:= DB1.NOW,
+		RET_VAL	:= #RET,
+	)
+	CALL	SFC 28 (
+		OB_NR	:= 10,
+		SDT	:= DB1.SDT,
+		PERIOD	:= W#16#0000,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+	CALL	SFC 31 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+		STATUS	:= #STATUS,
+	)
+	// Set but not activated: only bit 4 loaded set.
+	L	#STATUS
+	__ASSERT==	__ACCU 1, W#16#0010
+
+	// Case D: set and activated. bit 2 + bit 4 set.
+	CALL	SFC 30 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+	CALL	SFC 31 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+		STATUS	:= #STATUS,
+	)
+	L	#STATUS
+	__ASSERT==	__ACCU 1, W#16#0014
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

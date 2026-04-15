@@ -35,6 +35,32 @@ __all__ = [
 ]
 
 
+def _class_bucket_for_ob(ob_nr):
+    """Map OB number to its SFC 39/40 class bucket.
+
+    10-17 → 10, 20-23 → 20, 30-38 → 30, 40-47 → 40, 55-57 → 50,
+    60-64 → 60, 70-73 → 70, 80-87 → 80. Returns None for OB 1 and
+    other OBs not subject to class-scope disabling.
+    """
+    if 10 <= ob_nr <= 17:
+        return 10
+    if 20 <= ob_nr <= 23:
+        return 20
+    if 30 <= ob_nr <= 38:
+        return 30
+    if 40 <= ob_nr <= 47:
+        return 40
+    if 55 <= ob_nr <= 57:
+        return 50
+    if 60 <= ob_nr <= 64:
+        return 60
+    if 70 <= ob_nr <= 73:
+        return 70
+    if 80 <= ob_nr <= 87:
+        return 80
+    return None
+
+
 # Lazy-imported wall clock accessor — keeps intctrl independent of
 # awlsim.core at module load time per the upstream-fork-lazy-import pattern.
 _WALL_CLOCK = [None]
@@ -122,6 +148,10 @@ class InterruptController(object):
         self.async_irt_disabled = False
         # Per-class disable bitmap — populated via SFC 36/37 in Phase 3+.
         self.class_disabled = set()
+        # SFC 39/40 class-bucket disables (keyed by 10/20/30/40/50/60/70/80).
+        self.irt_class_disabled = set()
+        # SFC 39/40 MODE=0x02 single-OB disables.
+        self.irt_ob_disabled = set()
 
         # ob_number -> priority. Starts with the verified defaults; caller
         # overrides from config.
@@ -189,11 +219,22 @@ class InterruptController(object):
 
     def trigger_event(self, event):
         """Push a PendingEvent onto the right priority queue. Returns True
-        if accepted, False if the queue overflowed.
+        if accepted, False if rejected (global/class/OB disabled or queue
+        overflowed).
+
+        SFC 39 semantics: events arriving while disabled are *lost*, not
+        queued — matches the manual's "events are not entered in the queue,
+        they are lost" note. This is distinct from SFC 41's delay behavior.
         """
         if self.global_irt_disabled:
             return False
         if event.priority in self.class_disabled:
+            return False
+        if event.ob_number in self.irt_ob_disabled:
+            return False
+        # Class-bucket disable (SFC 39 MODE=0x01).
+        ob_bucket = _class_bucket_for_ob(event.ob_number)
+        if ob_bucket is not None and ob_bucket in self.irt_class_disabled:
             return False
         accepted = self.pending.push(event)
         if not accepted:

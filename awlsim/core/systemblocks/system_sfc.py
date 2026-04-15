@@ -36,6 +36,21 @@ from awlsim.core.systemblocks.system_sfc_21 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_22 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_23 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_24 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_28 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_29 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_30 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_31 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_32 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_33 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_34 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_36 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_37 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_38 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_39 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_40 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_41 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_42 import * #+cimport
+from awlsim.core.systemblocks.system_sfc_43 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_44 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_46 import * #+cimport
 from awlsim.core.systemblocks.system_sfc_47 import * #+cimport
@@ -64,6 +79,21 @@ _SFC_table = { #+cdef-dict
 	22	: SFC22,	# CREAT_DB
 	23	: SFC23,	# DEL_DB
 	24	: SFC24,	# TEST_DB
+	28	: SFC28,	# SET_TINT
+	29	: SFC29,	# CAN_TINT
+	30	: SFC30,	# ACT_TINT
+	31	: SFC31,	# QRY_TINT
+	32	: SFC32,	# SRT_DINT
+	33	: SFC33,	# CAN_DINT
+	34	: SFC34,	# QRY_DINT
+	36	: SFC36,	# MSK_FLT
+	37	: SFC37,	# DMSK_FLT
+	38	: SFC38,	# READ_ERR
+	39	: SFC39,	# DIS_IRT
+	40	: SFC40,	# EN_IRT
+	41	: SFC41,	# DIS_AIRT
+	42	: SFC42,	# EN_AIRT
+	43	: SFC43,	# RE_TRIGR
 	44	: SFC44,	# REPL_VAL
 	46	: SFC46,	# STP
 	47	: SFC47,	# WAIT

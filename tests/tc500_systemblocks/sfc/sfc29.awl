@@ -1,0 +1,96 @@
+DATA_BLOCK DB 1
+STRUCT
+	SDT	: DATE_AND_TIME := DT#2020-01-01-00:00:00.000;
+	NOW	: DATE_AND_TIME := DT#2020-01-01-00:00:05.000;
+END_STRUCT;
+BEGIN
+END_DATA_BLOCK
+
+
+ORGANIZATION_BLOCK OB 10
+	VAR_TEMP
+		dummy : INT;
+	END_VAR
+BEGIN
+	L	MW	100
+	L	1
+	+I
+	T	MW	100
+END_ORGANIZATION_BLOCK
+
+
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET	: INT;
+	END_VAR
+BEGIN
+	// First cycle: set clock, arm, activate, then CANCEL.
+	L	MW	0
+	L	0
+	==I
+	SPBN	_skp
+
+	CALL	SFC 0 (
+		PDT	:= DB1.NOW,
+		RET_VAL	:= #RET,
+	)
+	CALL	SFC 28 (
+		OB_NR	:= 10,
+		SDT	:= DB1.SDT,
+		PERIOD	:= W#16#0201,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+	CALL	SFC 30 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+
+	// Now cancel. RET_VAL must be 0, BIE=1.
+	CALL	SFC 29 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+	)
+	__ASSERT==	__STW BIE, 1
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+
+	// Cancel again with no SDT set — expect 0x80A0.
+	CALL	SFC 29 (
+		OB_NR	:= 10,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, W#16#80A0
+
+	// Invalid OB_NR — expect 0x8090.
+	CALL	SFC 29 (
+		OB_NR	:= 99,
+		RET_VAL	:= #RET,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, W#16#8090
+
+_skp:	NOP	0
+
+	L	MW	0
+	L	1
+	+I
+	T	MW	0
+
+	// Let 5 cycles go by — OB 10 must NOT fire.
+	L	MW	0
+	L	5
+	<I
+	SPB	_cnt
+
+	L	MW	100
+	__ASSERT==	__ACCU 1, 0
+
+	CALL SFC 46 // STOP CPU
+
+_cnt:	NOP	0
+END_ORGANIZATION_BLOCK

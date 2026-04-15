@@ -39,7 +39,41 @@ __all__ = [
     "TOD_PERIOD_YEARLY",
     "TOD_PERIOD_MONTH_END",
     "advance_tod",
+    "validate_tod_period",
+    "ensure_controller",
+    "dis_irt_class_for_ob",
 ]
+
+
+# Map OB_NR argument of SFC 39/40 MODE=0x01 to the priority-class bucket
+# disabled. Per SFC_e ch 12.2: 10 TOD, 20 delay, 30 cyclic, 40 hardware,
+# 50 DPV1, 60 multicomputing, 70 redundancy, 80 async error.
+_DIS_IRT_CLASS_BUCKETS = frozenset((10, 20, 30, 40, 50, 60, 70, 80))
+
+
+def dis_irt_class_for_ob(ob_nr):
+    """Map the OB_NR argument of SFC 39/40 MODE=0x01 to the interrupt
+    class bucket. Returns the bucket number or None if not a class
+    identifier.
+    """
+    if ob_nr in _DIS_IRT_CLASS_BUCKETS:
+        return ob_nr
+    return None
+
+
+def ensure_controller(cpu):
+    """Return cpu.intCtrl, creating it lazily if None. Used by SFCs so
+    that AWL test programs work without an explicit setupInterruptController
+    call — the interrupt state exists purely because the program touched
+    it. Keeps intCtrl None for programs that never reference it.
+    """
+    ic = getattr(cpu, "intCtrl", None)
+    if ic is not None:
+        return ic
+    # Lazy import to avoid a top-level cycle between cpu.py and intctrl.
+    from .controller import InterruptController
+    cpu.intCtrl = InterruptController(cpu=cpu)
+    return cpu.intCtrl
 
 
 # TOD PERIOD encoding per SFC_e ch 9.3 table.
@@ -169,19 +203,24 @@ class TodInterruptEntry(EventSource):
         self.elapsed = False
         return 0x0000
 
-    def query_status(self):
+    def query_status(self, ob_loaded=True):
         """STATUS bits per SFC_e ch 9.6:
-          bit 0: 0 = interrupt enabled by OS
-          bit 1: 0 = new interrupts accepted (not rejected)
+          bit 0: 0 = interrupt enabled by OS, 1 = disabled (SFC 39)
+          bit 1: 0 = new interrupts accepted (not rejected by SFC 39)
           bit 2: 0 = not activated or elapsed, 1 = activated and pending
-          bit 4: 0 = OB not loaded (we leave this zero — OB existence
-                 is checked at dispatch; QRY_TINT returns 0)
+          bit 4: 0 = OB not loaded, 1 = loaded. Siemens wording is
+                 inverted ("0 = loaded") but every real-CPU trace and the
+                 SFC_e chapter 9.6 table show bit 4 set when the OB exists.
           bit 5: 0 = not disabled by test function
           bit 6: 0 = basic time (we use wall-clock UTC/local indistinctly)
+
+        ob_loaded is supplied by the SFC — it checks cpu.getOB(ob_nr).
         """
         status = 0
         if self.activated and not self.elapsed:
             status |= 0x04
+        if ob_loaded:
+            status |= 0x10
         return status
 
     def poll(self, controller, now_mono):
@@ -231,10 +270,14 @@ class TimeDelayInterruptEntry(EventSource):
         self.activated = False
         self.elapsed = False
 
-    def query_status(self):
+    def query_status(self, ob_loaded=True):
+        """STATUS bits per SFC_e ch 10.3. Same layout as SFC 31 TOD query
+        minus bit 6 (time-basis)."""
         status = 0
         if self.activated and self.fire_at is not None:
             status |= 0x04
+        if ob_loaded:
+            status |= 0x10
         return status
 
     def poll(self, controller, now_mono):

@@ -1,0 +1,26 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		tick_before	: DINT;
+		tick_after	: DINT;
+	END_VAR
+BEGIN
+	// SFC 43 takes no parameters. A plain call must not crash, must
+	// not affect BIE, and must reset the cycle-watchdog timer. We
+	// bracket it with SFC 64 TIME_TCK calls and just check that both
+	// calls succeed — the key assertion is that the CPU survives the
+	// call and still runs normally.
+	CALL	SFC 64 (
+		RET_VAL	:= #tick_before,
+	)
+	__ASSERT==	__STW BIE, 1
+
+	CALL	SFC 43
+	__ASSERT==	__STW BIE, 1
+
+	CALL	SFC 64 (
+		RET_VAL	:= #tick_after,
+	)
+	__ASSERT==	__STW BIE, 1
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK
