@@ -31,6 +31,7 @@ import select as select_mod
 
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
 from quacks7.s7comm.functions import (
+    block_list,
     plc_control,
     read_szl,
     read_var,
@@ -291,6 +292,13 @@ class S7commServer(object):
                     and sub.subfunction == read_szl.READ_SZL_SUBFUNC):
                 context = self._szl_context()
                 return read_szl.handle(session, s7_pdu, self.catalog, context)
+            if sub.function_group == block_list.BLOCK_LIST_FG:
+                if sub.subfunction == block_list.BLOCK_LIST_SUBFUNC_LIST:
+                    return block_list.handle_list(
+                        session, s7_pdu, self.cpu)
+                if sub.subfunction == block_list.BLOCK_LIST_SUBFUNC_INFO:
+                    return block_list.handle_info(
+                        session, s7_pdu, self.cpu)
             return None
 
         return None
