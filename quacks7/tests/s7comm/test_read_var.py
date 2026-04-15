@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+#
+# QuackS7 — Tests for Read Var (S7 function 0x04).
+#
+# Cover all four Phase 3 acceptance criteria related to S1:
+#   - criterion 2: I, Q, M byte reads return correct values.
+#   - criterion 3: DB byte reads return correct values.
+#   - criterion 4: bit-addressed reads return the right single bit.
+# Plus per-item error handling for missing DB / unsupported areas.
+#
+
+import unittest
+
+from awlsim.core.memory import AwlMemory
+
+from quacks7.s7comm import s7header
+from quacks7.s7comm.functions import address, read_var
+from quacks7.s7comm.functions.address import (
+    AREA_DB,
+    AREA_FLAGS,
+    AREA_INPUTS,
+    AREA_OUTPUTS,
+    AREA_TIMER,
+    RC_DATA_TYPE_INCONSISTENT,
+    RC_INVALID_ADDRESS,
+    RC_OBJECT_DOES_NOT_EXIST,
+    RC_SUCCESS,
+    RC_DATA_TYPE_UNSUPPORTED,
+    RSP_TS_BIT,
+    RSP_TS_BYTE_WORD_DWORD,
+    TS_BIT,
+    TS_BYTE,
+    TS_DWORD,
+    TS_WORD,
+)
+from quacks7.s7comm.functions.read_var import (
+    READ_VAR_FUNCTION,
+    ReadVarError,
+    decode_request,
+    encode_request,
+    encode_response,
+    handle,
+)
+from quacks7.s7comm.session import S7Session
+
+
+class FakeStruct(object):
+    def __init__(self, byte_count):
+        self.memory = AwlMemory(byte_count)
+
+
+class FakeDB(object):
+    PERM_READ = 0x01
+    PERM_WRITE = 0x02
+
+    def __init__(self, byte_count, permissions=PERM_READ | PERM_WRITE):
+        self.permissions = permissions
+        self.structInstance = FakeStruct(byte_count)
+
+
+class FakeCPU(object):
+    """Minimal CPU stand-in. Provides only what read_var.handle() touches.
+
+    Real S7CPU offers many more attributes; the read path only needs
+    inputs / outputs / flags (AwlMemory) and getDB(n) (returning an
+    object with structInstance.memory and permissions).
+    """
+
+    def __init__(self, n_inputs=64, n_outputs=64, n_flags=256):
+        self.inputs = AwlMemory(n_inputs)
+        self.outputs = AwlMemory(n_outputs)
+        self.flags = AwlMemory(n_flags)
+        self._dbs = {}
+
+    def addDB(self, number, byte_count, **kwargs):
+        db = FakeDB(byte_count, **kwargs)
+        self._dbs[number] = db
+        return db
+
+    def getDB(self, index):
+        return self._dbs.get(index)
+
+    def writeFlagByte(self, byte_offset, value):
+        self.flags.getDataBytes()[byte_offset] = value & 0xFF
+
+    def writeInputByte(self, byte_offset, value):
+        self.inputs.getDataBytes()[byte_offset] = value & 0xFF
+
+
+class DecodeRequestTest(unittest.TestCase):
+
+    def test_single_M_byte_read_decodes(self):
+        pdu = encode_request(
+            pdu_ref=1, items=[(TS_BYTE, 1, 0, AREA_FLAGS, 10, 0)])
+        header, items = decode_request(pdu)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_JOB)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].area, AREA_FLAGS)
+        self.assertEqual(items[0].byte_offset, 10)
+
+    def test_three_item_request_decodes(self):
+        pdu = encode_request(pdu_ref=2, items=[
+            (TS_BYTE, 1, 0, AREA_INPUTS, 0, 0),
+            (TS_WORD, 1, 0, AREA_FLAGS, 4, 0),
+            (TS_DWORD, 1, 1, AREA_DB, 0, 0),
+        ])
+        header, items = decode_request(pdu)
+        self.assertEqual(len(items), 3)
+        self.assertEqual([it.area for it in items],
+                         [AREA_INPUTS, AREA_FLAGS, AREA_DB])
+
+    def test_zero_items_rejected(self):
+        # Hand-build: param = function + count(0)
+        param = bytes((READ_VAR_FUNCTION, 0))
+        pdu = s7header.encode_job(0, len(param), 0) + param
+        with self.assertRaises(ReadVarError):
+            decode_request(pdu)
+
+    def test_wrong_function_rejected(self):
+        pdu = encode_request(0, [(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)])
+        bad = bytearray(pdu)
+        # Function byte sits right after the 10-byte header.
+        bad[10] = 0x05
+        with self.assertRaises(ReadVarError):
+            decode_request(bytes(bad))
+
+    def test_param_length_mismatch_rejected(self):
+        pdu = encode_request(0, [(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)])
+        # Truncate one byte from the param section.
+        with self.assertRaises(Exception):
+            decode_request(pdu[:-1])
+
+
+class HandleByteReadsTest(unittest.TestCase):
+    """Phase 3 acceptance criterion 2: I / Q / M byte reads."""
+
+    def setUp(self):
+        self.cpu = FakeCPU()
+        self.cpu.flags.getDataBytes()[10] = 0xAB
+        self.cpu.inputs.getDataBytes()[0] = 0xCD
+        self.cpu.outputs.getDataBytes()[5] = 0xEF
+        self.session = S7Session()
+
+    def _read_one(self, ts, area, byte, db=0):
+        pdu = encode_request(7, [(ts, 1, db, area, byte, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertEqual(param[0], READ_VAR_FUNCTION)
+        self.assertEqual(param[1], 1)
+        return data
+
+    def test_read_M10(self):
+        data = self._read_one(TS_BYTE, AREA_FLAGS, 10)
+        # [rc=0xFF | transport=0x04 | length=8 bits | 0xAB]
+        self.assertEqual(data, b"\xff\x04\x00\x08\xab")
+
+    def test_read_I0(self):
+        data = self._read_one(TS_BYTE, AREA_INPUTS, 0)
+        self.assertEqual(data, b"\xff\x04\x00\x08\xcd")
+
+    def test_read_Q5(self):
+        data = self._read_one(TS_BYTE, AREA_OUTPUTS, 5)
+        self.assertEqual(data, b"\xff\x04\x00\x08\xef")
+
+    def test_read_word_M10(self):
+        # Two-byte read at M10: bytes 10 and 11 = 0xAB, 0x00
+        data = self._read_one(TS_WORD, AREA_FLAGS, 10)
+        self.assertEqual(data, b"\xff\x04\x00\x10\xab\x00")
+
+
+class HandleDBReadsTest(unittest.TestCase):
+    """Phase 3 acceptance criterion 3: DB byte reads."""
+
+    def setUp(self):
+        self.cpu = FakeCPU()
+        db1 = self.cpu.addDB(1, byte_count=64)
+        db1.structInstance.memory.getDataBytes()[16:20] = b"\xde\xad\xbe\xef"
+        self.session = S7Session()
+
+    def test_read_DB1_DBD16(self):
+        pdu = encode_request(0xBEEF, [(TS_DWORD, 1, 1, AREA_DB, 16, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        header, _, data = s7header.split(resp)
+        self.assertEqual(header.pdu_ref, 0xBEEF)
+        # rc=0xFF, transport=0x04, length=32 bits, 4 bytes payload
+        self.assertEqual(data, b"\xff\x04\x00\x20\xde\xad\xbe\xef")
+
+    def test_read_missing_db_returns_object_does_not_exist(self):
+        pdu = encode_request(0, [(TS_BYTE, 1, 99, AREA_DB, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_OBJECT_DOES_NOT_EXIST)
+
+    def test_read_protected_db_returns_access_denied(self):
+        self.cpu.addDB(2, byte_count=8, permissions=FakeDB.PERM_WRITE)
+        pdu = encode_request(0, [(TS_BYTE, 1, 2, AREA_DB, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], address.RC_ACCESS_NOT_ALLOWED)
+
+
+class HandleBitReadsTest(unittest.TestCase):
+    """Phase 3 acceptance criterion 4: bit-addressed reads."""
+
+    def setUp(self):
+        self.cpu = FakeCPU()
+        # M10 = 1010 0001 → bit0=1, bit5=1, bit7=1; others 0
+        self.cpu.writeFlagByte(10, 0xA1)
+        # I0  = 0000 1000 → bit3 is set
+        self.cpu.writeInputByte(0, 0x08)
+        self.session = S7Session()
+
+    def _read_bit(self, area, byte, bit):
+        pdu = encode_request(0, [(TS_BIT, 1, 0, area, byte, bit)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        # Format: [rc | 0x03 | 0x0001 (bit length) | <byte 0 or 1>]
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[1], RSP_TS_BIT)
+        self.assertEqual(data[2:4], b"\x00\x01")
+        return data[4]
+
+    def test_M10_3_is_zero(self):
+        self.assertEqual(self._read_bit(AREA_FLAGS, 10, 3), 0)
+
+    def test_M10_5_is_one(self):
+        self.assertEqual(self._read_bit(AREA_FLAGS, 10, 5), 1)
+
+    def test_M10_7_is_one(self):
+        self.assertEqual(self._read_bit(AREA_FLAGS, 10, 7), 1)
+
+    def test_I0_3_is_one(self):
+        self.assertEqual(self._read_bit(AREA_INPUTS, 0, 3), 1)
+
+
+class HandleErrorPathsTest(unittest.TestCase):
+
+    def setUp(self):
+        self.cpu = FakeCPU(n_flags=16)
+        self.session = S7Session()
+
+    def test_out_of_range_returns_invalid_address(self):
+        # Read M1000 — way past the 16-byte flag area.
+        pdu = encode_request(0, [(TS_BYTE, 1, 0, AREA_FLAGS, 1000, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_unsupported_area_returns_data_type_unsupported(self):
+        pdu = encode_request(0, [(TS_WORD, 1, 0, AREA_TIMER, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_DATA_TYPE_UNSUPPORTED)
+
+    def test_multibit_read_rejected_with_inconsistent(self):
+        # element_count > 1 with BIT transport: not supported in v1.
+        pdu = encode_request(0, [(TS_BIT, 8, 0, AREA_FLAGS, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_DATA_TYPE_INCONSISTENT)
+
+
+class MultiItemTest(unittest.TestCase):
+    """Validate per-item padding rules and aggregated response shape."""
+
+    def setUp(self):
+        self.cpu = FakeCPU()
+        self.cpu.writeFlagByte(0, 0x11)
+        self.cpu.writeFlagByte(1, 0x22)
+        self.session = S7Session()
+
+    def test_two_byte_reads_first_padded_second_not(self):
+        # Item 1: BYTE M0  → payload 1 byte → padded to 2.
+        # Item 2: BYTE M1  → payload 1 byte → NOT padded (last item).
+        pdu = encode_request(0, [
+            (TS_BYTE, 1, 0, AREA_FLAGS, 0, 0),
+            (TS_BYTE, 1, 0, AREA_FLAGS, 1, 0),
+        ])
+        resp = handle(self.session, pdu, self.cpu)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(param, bytes((READ_VAR_FUNCTION, 2)))
+        # Item 1 = ff 04 0008 11 00, Item 2 = ff 04 0008 22
+        self.assertEqual(data, b"\xff\x04\x00\x08\x11\x00\xff\x04\x00\x08\x22")
+
+    def test_session_touched(self):
+        pdu = encode_request(0, [(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)])
+        before = self.session.last_activity
+        handle(self.session, pdu, self.cpu)
+        self.assertGreaterEqual(self.session.last_activity, before)
+
+
+if __name__ == "__main__":
+    unittest.main()

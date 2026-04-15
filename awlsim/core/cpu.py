@@ -1994,6 +1994,12 @@ class S7CPU(object): #+cdef
 	def getConf(self):
 		return self.conf
 
+	@property
+	def config(self):
+		# QuackS7 alias for `self.conf`. The S7comm SZL handlers and a
+		# few quacks7 callsites read `cpu.config` for clarity. CODER-0005.
+		return self.conf
+
 	def setMcrActive(self, active): #@nocy
 #@cy	cdef void setMcrActive(self, _Bool active):
 		self.mcrActive = active
