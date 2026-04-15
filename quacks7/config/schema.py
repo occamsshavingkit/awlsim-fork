@@ -24,11 +24,18 @@ class CpuModel(str, Enum):
     # S7-300 family
     CPU_315_2DP = "CPU 315-2DP"
     CPU_317_2PN_DP = "CPU 317-2PN/DP"
+    # S7-300F family — load in non-safety degraded mode per CONTRACT-0012.
+    CPU_315F_2PN_DP = "CPU 315F-2 PN/DP"
+    CPU_317F_2PN_DP = "CPU 317F-2 PN/DP"
+    CPU_319F_3PN_DP = "CPU 319F-3 PN/DP"
     # S7-400 family
     CPU_412_2 = "CPU 412-2"
     CPU_414_3 = "CPU 414-3"
     CPU_416_3_PN_DP = "CPU 416-3 PN/DP"
     CPU_417_4 = "CPU 417-4"
+    # S7-400F family — load in non-safety degraded mode per CONTRACT-0012.
+    CPU_416F_3PN_DP = "CPU 416F-3 PN/DP"
+    CPU_414F_3PN_DP = "CPU 414F-3 PN/DP"
     # S7-400H family — load in single-CPU degraded mode per CONTRACT-0011.
     # A startup warning fires on load (see quacks7.config.warnings).
     CPU_414_5H = "CPU 414-5H"
@@ -43,6 +50,38 @@ def is_hcpu(model: "CpuModel") -> bool:
     always report success-as-master.
     """
     return model in (CpuModel.CPU_414_5H, CpuModel.CPU_417_5H)
+
+
+def is_fcpu(model: "CpuModel") -> bool:
+    """True if the CPU model is an F-CPU (safety) variant.
+
+    F-CPUs run in non-safety degraded mode (CONTRACT-0012); the loader
+    prints a loud stderr warning on startup. F-OBs dispatch as regular
+    OBs, PROFIsafe-tagged I/O is treated as regular I/O, and no
+    coded-processing checks are performed.
+
+    Detection is textual: any model whose Siemens order string contains
+    a letter-F in the CPU-family position (e.g. "CPU 319F-3 PN/DP",
+    "CPU 416F-3 PN/DP"). The match is deliberately permissive so
+    F-variants added to the enum in future do not need a separate
+    allow-list update.
+    """
+    # H-CPUs have "H" not "F"; be explicit so a future F/H-hybrid does
+    # not accidentally fall into this bucket without review.
+    if is_hcpu(model):
+        return False
+    # Look for CPU-numeric-F pattern: "CPU <digits>F".
+    text = model.value
+    if "CPU " not in text:
+        return False
+    suffix = text.split("CPU ", 1)[1]
+    # Suffix starts with the numeric part; the F (if present) is the
+    # first non-digit letter attached to the number.
+    for i, ch in enumerate(suffix):
+        if ch.isdigit():
+            continue
+        return ch == "F"
+    return False
 
 
 class TodPeriod(str, Enum):
