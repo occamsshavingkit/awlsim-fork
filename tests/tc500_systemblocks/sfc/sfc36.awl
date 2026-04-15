@@ -8,7 +8,7 @@ ORGANIZATION_BLOCK OB 1
 	END_VAR
 BEGIN
 	// --- SFC 36 MSK_FLT: mask two PRG bits + one ACC bit. ---
-	// First call: no bits previously masked → RET_VAL = 0.
+	// First call: no bits previously masked -> RET_VAL = 0.
 	CALL	SFC 36 (
 		PRGFLT_SET_MASK	:= DW#16#00000003,
 		ACCFLT_SET_MASK	:= DW#16#00000010,
@@ -23,7 +23,7 @@ BEGIN
 	L	#ACC_MASKED
 	__ASSERT==	__ACCU 1, DW#16#00000010
 
-	// Second call, overlap one bit → RET_VAL = 1.
+	// Second call, overlap one bit -> RET_VAL = 1.
 	CALL	SFC 36 (
 		PRGFLT_SET_MASK	:= DW#16#00000004,
 		ACCFLT_SET_MASK	:= DW#16#00000010,
@@ -38,7 +38,7 @@ BEGIN
 	L	#ACC_MASKED
 	__ASSERT==	__ACCU 1, DW#16#00000010
 
-	// --- SFC 38 READ_ERR: empty register → all-zero, RET_VAL=0. ---
+	// --- SFC 38 READ_ERR: empty register -> all-zero, RET_VAL=0. ---
 	// Nothing has raised an error yet, so the queries return 0.
 	CALL	SFC 38 (
 		PRGFLT_QUERY	:= DW#16#FFFFFFFF,
@@ -48,7 +48,7 @@ BEGIN
 		ACCFLT_CLR	:= #ACC_CLR,
 	)
 	// RET_VAL=1 because the masks don't cover all queried bits
-	// (we masked 0x7 and 0x10, queried 0xFFFFFFFF — mostly unmasked).
+	// (we masked 0x7 and 0x10, queried 0xFFFFFFFF - mostly unmasked).
 	L	#RET
 	__ASSERT==	__ACCU 1, 1
 	L	#PRG_CLR
@@ -71,7 +71,7 @@ BEGIN
 	L	#ACC_MASKED
 	__ASSERT==	__ACCU 1, DW#16#00000010
 
-	// Unmask a bit that was not set → RET_VAL=1.
+	// Unmask a bit that was not set -> RET_VAL=1.
 	CALL	SFC 37 (
 		PRGFLT_RESET_MASK := DW#16#00000100,
 		ACCFLT_RESET_MASK := DW#16#00000000,

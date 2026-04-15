@@ -7,7 +7,7 @@ BEGIN
 	// SFC 43 takes no parameters. A plain call must not crash, must
 	// not affect BIE, and must reset the cycle-watchdog timer. We
 	// bracket it with SFC 64 TIME_TCK calls and just check that both
-	// calls succeed — the key assertion is that the CPU survives the
+	// calls succeed - the key assertion is that the CPU survives the
 	// call and still runs normally.
 	CALL	SFC 64 (
 		RET_VAL	:= #tick_before,

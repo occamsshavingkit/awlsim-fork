@@ -4,7 +4,7 @@ TITLE = FC 105 SCALE / FC 106 UNSCALE roundtrip
 // Phase 4 Track C criterion 14: scale a raw integer (0..27648) to a
 // floating-point engineering range [0.0 .. 100.0], then unscale back.
 // The raw input 13824 is exactly mid-range and must produce 50.0 as the
-// engineering value and 13824 (±1) round-trip.
+// engineering value and 13824 (+/-1) round-trip.
 // ---------------------------------------------------------------------------
 VAR_TEMP
 	scaled		: REAL;
@@ -43,7 +43,7 @@ BEGIN
 		OUT		:= #unscaled,
 	)
 
-	// unscaled should be 13824 ±1.
+	// unscaled should be 13824 +/-1.
 	// Compute |unscaled - 13824| and assert <= 1.
 	L		#unscaled
 	L		13824

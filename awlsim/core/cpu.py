@@ -1150,6 +1150,27 @@ class S7CPU(object): #+cdef
 
 	# --- QuackS7 interrupt dispatcher integration -----------------------
 
+	def snapshotRegisters(self):
+		"""Return (accu1, accu2, accu3, accu4, ar1, ar2, stw) as ints.
+		Python-callable bridge so quacks7.intctrl.context (pure Python)
+		can capture register state when running under a Cython-compiled
+		S7CPU — where Accu.get() and S7StatusWord.getWord() are cdef-only.
+		"""
+		return (self.accu1.get(), self.accu2.get(),
+			self.accu3.get(), self.accu4.get(),
+			self.ar1.get(), self.ar2.get(),
+			self.statusWord.getWord())
+
+	def restoreRegisters(self, snap):
+		"""Restore registers from a tuple produced by snapshotRegisters."""
+		self.accu1.set(snap[0])
+		self.accu2.set(snap[1])
+		self.accu3.set(snap[2])
+		self.accu4.set(snap[3])
+		self.ar1.set(snap[4])
+		self.ar2.set(snap[5])
+		self.statusWord.setWord(snap[6])
+
 	def setupInterruptController(self):
 		"""Create the QuackS7 InterruptController and wire every loaded
 		OB's lstack into the MultiSlotLStackAllocator.
@@ -1182,7 +1203,7 @@ class S7CPU(object): #+cdef
 				self.lstackMulti.register(priority=prio,
 							  allocator=ob.lstack)
 
-	def _checkPreemption(self): #@nocy
+	def _checkPreemption(self):
 		"""Cheap preemption check — called from __runOB's instruction
 		loop every ~256 instructions. Returns True if a
 		higher-priority OB was serviced (caller's world may have
@@ -1208,7 +1229,7 @@ class S7CPU(object): #+cdef
 			self._runOBAtPriority(ob, ev.priority)
 		return True
 
-	def _runOBAtPriority(self, ob, priority): #@nocy
+	def _runOBAtPriority(self, ob, priority):
 		"""Run one OB at the given priority class, snapshotting and
 		restoring CPU state if this is a preemption (priority strictly
 		higher than the currently-running priority).

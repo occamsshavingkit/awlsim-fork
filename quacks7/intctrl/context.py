@@ -106,14 +106,27 @@ def snapshot_cpu(cpu, suspended_priority, suspended_ob_number):
     elif hasattr(cpu, "mcrActive"):
         mcr_active = bool(cpu.mcrActive)
 
+    # Registers: S7CPU exposes snapshotRegisters() so this works under both
+    # pure-Python and Cython-compiled CPU. The direct ``cpu.accu1.get()``
+    # form fails in Cython mode because Accu.get() and S7StatusWord.getWord()
+    # are cdef-only. Test doubles (FakeCpu) don't implement the helper, so
+    # fall back to direct accessors when it's absent.
+    _snap_fn = getattr(cpu, "snapshotRegisters", None)
+    if callable(_snap_fn):
+        snap = _snap_fn()
+    else:
+        snap = (cpu.accu1.get(), cpu.accu2.get(),
+                cpu.accu3.get(), cpu.accu4.get(),
+                cpu.ar1.get(), cpu.ar2.get(),
+                cpu.statusWord.getWord())
     return SavedCpuContext(
-        accu1_value=cpu.accu1.get(),
-        accu2_value=cpu.accu2.get(),
-        accu3_value=cpu.accu3.get(),
-        accu4_value=cpu.accu4.get(),
-        status_word_word=cpu.statusWord.getWord(),
-        ar1_value=cpu.ar1.get(),
-        ar2_value=cpu.ar2.get(),
+        accu1_value=snap[0],
+        accu2_value=snap[1],
+        accu3_value=snap[2],
+        accu4_value=snap[3],
+        status_word_word=snap[6],
+        ar1_value=snap[4],
+        ar2_value=snap[5],
         db_register=cpu.dbRegister,
         di_register=cpu.diRegister,
         paren_stacks=paren_stacks,
@@ -130,13 +143,22 @@ def snapshot_cpu(cpu, suspended_priority, suspended_ob_number):
 
 def restore_cpu(cpu, ctx):
     """Restore the CPU state from a SavedCpuContext."""
-    cpu.accu1.set(ctx.accu1_value)
-    cpu.accu2.set(ctx.accu2_value)
-    cpu.accu3.set(ctx.accu3_value)
-    cpu.accu4.set(ctx.accu4_value)
-    cpu.statusWord.setWord(ctx.status_word_word)
-    cpu.ar1.set(ctx.ar1_value)
-    cpu.ar2.set(ctx.ar2_value)
+    _restore_fn = getattr(cpu, "restoreRegisters", None)
+    if callable(_restore_fn):
+        _restore_fn((
+            ctx.accu1_value, ctx.accu2_value,
+            ctx.accu3_value, ctx.accu4_value,
+            ctx.ar1_value, ctx.ar2_value,
+            ctx.status_word_word,
+        ))
+    else:
+        cpu.accu1.set(ctx.accu1_value)
+        cpu.accu2.set(ctx.accu2_value)
+        cpu.accu3.set(ctx.accu3_value)
+        cpu.accu4.set(ctx.accu4_value)
+        cpu.statusWord.setWord(ctx.status_word_word)
+        cpu.ar1.set(ctx.ar1_value)
+        cpu.ar2.set(ctx.ar2_value)
     cpu.dbRegister = ctx.db_register
     cpu.diRegister = ctx.di_register
 

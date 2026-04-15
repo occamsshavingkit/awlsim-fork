@@ -57,6 +57,9 @@ cdef class AwlSimServer(object):
 	cdef public object __cycleExitHook
 	cdef public object __cycleExitHookData
 
+	cdef public object __s7commServer
+	cdef public list __embeddedHooks
+
 	cdef __handleClientComm(self, client)
 	cdef __handleSocketComm(self, list sockList)
 #	cdef __handleCommunicationPosix(self) #@cy-posix

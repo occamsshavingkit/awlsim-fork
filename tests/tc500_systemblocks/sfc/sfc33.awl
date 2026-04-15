@@ -54,7 +54,7 @@ _skp:	NOP	0
 	+I
 	T	MW	0
 
-	// Let many cycles go — OB 20 must NOT fire.
+	// Let many cycles go - OB 20 must NOT fire.
 	L	MW	0
 	L	10
 	<I
