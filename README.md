@@ -42,9 +42,12 @@ The original awlsim README is preserved as `README-awlsim.md`.
 
 ## What QuackS7 is for
 
-- Brewers, water treatment operators, and small manufacturers running
-  BRAUMAT or similar S7-400 based systems who want to extend legacy
-  projects without new Siemens hardware purchases
+- Automating tasks that do not have intensive timing requirements, such
+  as non-packaging operations in food and beverage plants — process
+  control, batch management, utility systems, CIP, fermentation, and
+  similar applications where 10–100 ms cycle times are the norm
+- Extending the life of legacy S7-400 based automation without new
+  Siemens hardware purchases
 - Open-source automation enthusiasts running S7 code on Raspberry Pi
   or industrial PCs
 - HMI and SCADA developers who need an S7 target for testing without
@@ -129,7 +132,7 @@ GPLv2+, inherited from awlsim. See [`COPYING.txt`](COPYING.txt).
 ## Trademark notice
 
 QuackS7 is not a Siemens product and is not endorsed by Siemens. "S7",
-"SIMATIC", "STEP 7", "WinCC", and "BRAUMAT" are trademarks of Siemens AG.
+"SIMATIC", "STEP 7", and "WinCC" are trademarks of Siemens AG.
 QuackS7 claims compatibility with the S7 STL execution model and S7comm
 wire protocol, both of which have been publicly reverse-engineered and
 documented for over 15 years.
