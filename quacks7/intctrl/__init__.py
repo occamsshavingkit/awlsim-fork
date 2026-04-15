@@ -14,6 +14,10 @@ from quacks7.intctrl.event_sources import (
     TodEventSource,
     TimeDelayEventSource,
     HardwareInterruptSource,
+    DpStationFailureSource,
+    DpDiagAlarmSource,
+    build_ob85_start_info,
+    build_ob86_start_info,
 )
 from quacks7.intctrl.controller import InterruptController, DEFAULT_PRIORITIES
 from quacks7.intctrl.lstack_multi import MultiSlotLStackAllocator
@@ -31,6 +35,10 @@ __all__ = [
     "TodEventSource",
     "TimeDelayEventSource",
     "HardwareInterruptSource",
+    "DpStationFailureSource",
+    "DpDiagAlarmSource",
+    "build_ob85_start_info",
+    "build_ob86_start_info",
     "InterruptController",
     "DEFAULT_PRIORITIES",
     "MultiSlotLStackAllocator",

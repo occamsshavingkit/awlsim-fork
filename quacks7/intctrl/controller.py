@@ -27,6 +27,10 @@ from .sfc_state import (
     SyncErrorMaskState,
     DisAirtState,
 )
+from .event_sources import (
+    DpStationFailureSource,
+    DpDiagAlarmSource,
+)
 
 
 __all__ = [
@@ -185,6 +189,17 @@ class InterruptController(object):
 
         self.sync_mask = SyncErrorMaskState()
         self.dis_airt = DisAirtState()
+
+        # DP event sources — OB 85 (diag alarm) and OB 86 (station failure).
+        # Hardware backends reach these via cpu.intCtrl.dp_station_failure /
+        # .dp_diag_alarm. Priority defaults match S7-400 RUN-time 25/26 as
+        # documented in the priority table in 04_INTERRUPT_DISPATCHER.md.
+        self.dp_station_failure = DpStationFailureSource(
+            priority=self.ob_priority.get(86, 26))
+        self.dp_diag_alarm = DpDiagAlarmSource(
+            priority=self.ob_priority.get(85, 26))
+        self.event_sources.append(self.dp_station_failure)
+        self.event_sources.append(self.dp_diag_alarm)
 
     # --- Configuration hooks --------------------------------------------
 
