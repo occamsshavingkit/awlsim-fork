@@ -339,6 +339,22 @@ class S7commServerConfig(BaseModel):
 
 
 # ============================================================================
+# S7 connections (SFB 14 GET / SFB 15 PUT)
+# ============================================================================
+
+
+class S7ConnectionEntry(BaseModel):
+    """One S7 connection to a remote CPU for SFB 14/15 inter-CPU I/O."""
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(ge=1, le=65535, description="Connection ID used in SFB 14/15 ID parameter")
+    remote_host: str
+    remote_port: int = Field(default=102, ge=1, le=65_535)
+    remote_rack: int = Field(default=0, ge=0, le=7)
+    remote_slot: int = Field(default=2, ge=0, le=31)
+
+
+# ============================================================================
 # Diagnostic buffer
 # ============================================================================
 
@@ -375,6 +391,8 @@ class QuackS7Config(BaseModel):
     hardware_backends: list[HardwareBackendEntry] = Field(default_factory=list)
 
     s7comm_server: S7commServerConfig = Field(default_factory=S7commServerConfig)
+
+    s7_connections: list[S7ConnectionEntry] = Field(default_factory=list)
 
     diag_buffer: DiagBufferConfig = Field(default_factory=DiagBufferConfig)
 

@@ -30,6 +30,8 @@ from awlsim.core.systemblocks.system_sfb_2 import * #+cimport
 from awlsim.core.systemblocks.system_sfb_3 import * #+cimport
 from awlsim.core.systemblocks.system_sfb_4 import * #+cimport
 from awlsim.core.systemblocks.system_sfb_5 import * #+cimport
+from awlsim.core.systemblocks.system_sfb_14 import * #+cimport
+from awlsim.core.systemblocks.system_sfb_15 import * #+cimport
 
 __all__ = [
 	"_SFB_table",
@@ -43,4 +45,6 @@ _SFB_table = { #+cdef-dict
 	3	: SFB3,		# TP
 	4	: SFB4,		# TON
 	5	: SFB5,		# TOF
+	14	: SFB14,	# GET
+	15	: SFB15,	# PUT
 }

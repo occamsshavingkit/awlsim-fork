@@ -6,5 +6,7 @@ from awlsim.core.systemblocks.system_sfb_2 cimport *
 from awlsim.core.systemblocks.system_sfb_3 cimport *
 from awlsim.core.systemblocks.system_sfb_4 cimport *
 from awlsim.core.systemblocks.system_sfb_5 cimport *
+from awlsim.core.systemblocks.system_sfb_14 cimport *
+from awlsim.core.systemblocks.system_sfb_15 cimport *
 
 cdef dict _SFB_table
