@@ -1,0 +1,556 @@
+# -*- coding: utf-8 -*-
+"""
+S7 block parser -- reads BAUSTEIN.DBF / SUBBLK.DBF + .DBT memo files.
+
+The Step 7 v5.x offline block store uses dBASE III with memo files:
+
+  BAUSTEIN.DBF  -- one row per block (TYP, NUMMER, ATTRIBS, SUBBLOCKS memo)
+  BAUSTEIN.DBT  -- memo file for BAUSTEIN.DBF (stores SUBBLOCKS / UDA blobs)
+  SUBBLK.DBF    -- one row per block-section (SUBBLKTYP, BLKNUMBER, MC5CODE, SSBPART, ADDINFO)
+  SUBBLK.DBT    -- memo file for SUBBLK.DBF (stores actual binary data)
+
+Memo format (dBASE IV/FoxPro variant):
+  Bytes 0-3:  0xFFFF0800  (binary memo marker, stored LE as ff ff 08 00)
+  Bytes 4-7:  uint32-LE   length of data following
+  Bytes 8+:   raw data
+
+dBASE III header (first 32 bytes):
+  Byte 0:     version flag (0x8B = dBASE IV w/ memo)
+  Bytes 1-3:  date (YY, MM, DD)
+  Bytes 4-7:  uint32-LE number of records
+  Bytes 8-9:  uint16-LE header length (including terminator)
+  Bytes 10-11: uint16-LE record length
+
+Field descriptors (32 bytes each, starting at offset 32):
+  Bytes 0-10:  field name (null-terminated ASCII)
+  Byte 11:     field type ('C'=char, 'N'=numeric, 'M'=memo, 'L'=logical)
+  Byte 16:     field length
+
+Terminated by 0x0D byte, then records start at header_length offset.
+Each record: 1-byte deletion flag (' '=active, '*'=deleted) + field data.
+
+References:
+  - Stp7Toolbox (GitHub) -- primary format reference
+  - Reverse-engineered from ProLeiT Plant iT S7-400 corpus
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+from typing import Any, Dict, List, Optional, Tuple
+
+from quacks7.mc7.model import (
+    BlockBody,
+    BlockHeader,
+    BlockType,
+    InterfaceSection,
+    ParsedBlock,
+)
+
+
+# ---------------------------------------------------------------------------
+# Low-level dBASE III reader
+# ---------------------------------------------------------------------------
+
+class DBaseField:
+    """One field descriptor from a .DBF header."""
+    __slots__ = ("name", "type", "length", "decimal")
+
+    def __init__(self, name: str, ftype: str, length: int, decimal: int = 0):
+        self.name = name
+        self.type = ftype
+        self.length = length
+        self.decimal = decimal
+
+    def __repr__(self) -> str:
+        return f"DBaseField({self.name!r}, {self.type}, len={self.length})"
+
+
+class DBaseReader:
+    """
+    Minimal dBASE III / IV reader with memo (.DBT) support.
+
+    Only reads fields needed for S7 block parsing: C, N, M, L types.
+    Memo pointers are resolved lazily from the associated .DBT file.
+    """
+
+    # dBASE IV / FoxPro binary memo block marker (stored LE)
+    MEMO_BINARY_MARKER = 0x0008FFFF
+
+    def __init__(self, dbf_path: str, dbt_path: Optional[str] = None):
+        self.dbf_path = dbf_path
+        self.dbt_path = dbt_path
+        self.fields: List[DBaseField] = []
+        self.num_records = 0
+        self.header_length = 0
+        self.record_length = 0
+        self._memo_block_size = 512  # default
+
+        self._parse_header()
+        if self.dbt_path and os.path.isfile(self.dbt_path):
+            self._parse_memo_header()
+
+    def _parse_header(self) -> None:
+        with open(self.dbf_path, "rb") as f:
+            hdr = f.read(32)
+            if len(hdr) < 32:
+                raise ValueError(f"DBF file too short: {self.dbf_path}")
+
+            self.num_records = struct.unpack_from("<I", hdr, 4)[0]
+            self.header_length = struct.unpack_from("<H", hdr, 8)[0]
+            self.record_length = struct.unpack_from("<H", hdr, 10)[0]
+
+            # Parse field descriptors
+            f.seek(32)
+            while True:
+                fd = f.read(32)
+                if len(fd) < 32 or fd[0] == 0x0D:
+                    break
+                name = fd[:11].split(b"\x00")[0].decode("ascii", errors="replace")
+                ftype = chr(fd[11])
+                length = fd[16]
+                decimal = fd[17]
+                self.fields.append(DBaseField(name, ftype, length, decimal))
+
+    def _parse_memo_header(self) -> None:
+        with open(self.dbt_path, "rb") as f:
+            hdr = f.read(64)
+            # Block size at offset 20-21 (uint16-LE) -- 0 means default 512
+            bs = struct.unpack_from("<H", hdr, 20)[0]
+            if bs > 0:
+                self._memo_block_size = bs
+
+    def read_records(
+        self,
+        include_deleted: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Read all records, returning a list of field-name -> value dicts."""
+        records = []
+        with open(self.dbf_path, "rb") as f:
+            f.seek(self.header_length)
+            for _ in range(self.num_records):
+                rec_bytes = f.read(self.record_length)
+                if len(rec_bytes) < self.record_length:
+                    break
+                deleted = rec_bytes[0:1] == b"*"
+                if deleted and not include_deleted:
+                    continue
+
+                row: Dict[str, Any] = {}
+                offset = 1  # skip deletion flag
+                for field in self.fields:
+                    raw = rec_bytes[offset : offset + field.length]
+                    if field.type in ("C", "N"):
+                        row[field.name] = raw.decode("latin-1", errors="replace")
+                    elif field.type == "M":
+                        # Memo pointer: 10-char string of digits
+                        row[field.name] = raw.decode("latin-1", errors="replace")
+                    elif field.type == "L":
+                        row[field.name] = raw
+                    else:
+                        row[field.name] = raw
+                    offset += field.length
+
+                records.append(row)
+        return records
+
+    def read_memo(self, pointer_str: str) -> Optional[bytes]:
+        """
+        Read a memo block given the string pointer from a Memo field.
+
+        Returns the raw binary content (after the 8-byte memo header),
+        or None if the pointer is empty / invalid.
+        """
+        ptr_stripped = pointer_str.strip()
+        if not ptr_stripped or ptr_stripped == "0":
+            return None
+        if not self.dbt_path or not os.path.isfile(self.dbt_path):
+            return None
+
+        try:
+            block_num = int(ptr_stripped)
+        except ValueError:
+            return None
+
+        if block_num <= 0:
+            return None
+
+        with open(self.dbt_path, "rb") as f:
+            file_offset = self._memo_block_size * block_num
+            f.seek(file_offset)
+            memo_hdr = f.read(8)
+            if len(memo_hdr) < 8:
+                return None
+
+            # Parse memo header: type (4 bytes LE) + length (4 bytes LE)
+            memo_type = struct.unpack_from("<I", memo_hdr, 0)[0]
+            memo_len = struct.unpack_from("<I", memo_hdr, 4)[0]
+
+            if memo_type != self.MEMO_BINARY_MARKER:
+                # Not a recognized binary memo -- skip
+                return None
+
+            if memo_len <= 0 or memo_len > 100_000_000:
+                # Sanity check
+                return None
+
+            data = f.read(memo_len)
+            return data
+
+
+# ---------------------------------------------------------------------------
+# BAUSTEIN.DBF reader -- block catalog
+# ---------------------------------------------------------------------------
+
+class BausteinRecord:
+    """One row from BAUSTEIN.DBF (the block catalog)."""
+    __slots__ = (
+        "block_id", "block_type", "block_number",
+        "attribs_raw", "links", "subblocks_ptr", "uda_ptr",
+    )
+
+    def __init__(
+        self,
+        block_id: int,
+        block_type: int,
+        block_number: int,
+        attribs_raw: str,
+        links: int,
+        subblocks_ptr: str,
+        uda_ptr: str,
+    ):
+        self.block_id = block_id
+        self.block_type = block_type
+        self.block_number = block_number
+        self.attribs_raw = attribs_raw
+        self.links = links
+        self.subblocks_ptr = subblocks_ptr
+        self.uda_ptr = uda_ptr
+
+    def __repr__(self) -> str:
+        bt = BlockType.label(self.block_type)
+        return f"BausteinRecord({bt}{self.block_number})"
+
+
+def read_baustein_catalog(container_dir: str) -> List[BausteinRecord]:
+    """
+    Read BAUSTEIN.DBF from a container directory.
+
+    Args:
+        container_dir: path to ombstx/offline/<hex-id>/ directory
+
+    Returns:
+        List of BausteinRecord, one per non-deleted block in the catalog.
+    """
+    dbf_path = _find_file_icase(container_dir, "BAUSTEIN.DBF")
+    dbt_path = _find_file_icase(container_dir, "BAUSTEIN.DBT")
+    if not dbf_path:
+        return []
+
+    reader = DBaseReader(dbf_path, dbt_path)
+    records = reader.read_records()
+
+    result = []
+    for row in records:
+        try:
+            block_id = int(row.get("ID", "0").strip() or "0")
+            block_type = int(row.get("TYP", "0").strip() or "0")
+            block_number = int(row.get("NUMMER", "0").strip() or "0")
+            attribs_raw = row.get("ATTRIBS", "")
+            links = int(row.get("LINKS", "0").strip() or "0")
+            subblocks_ptr = row.get("SUBBLOCKS", "").strip()
+            uda_ptr = row.get("UDA", "").strip()
+        except (ValueError, TypeError):
+            continue
+
+        result.append(BausteinRecord(
+            block_id=block_id,
+            block_type=block_type,
+            block_number=block_number,
+            attribs_raw=attribs_raw,
+            links=links,
+            subblocks_ptr=subblocks_ptr,
+            uda_ptr=uda_ptr,
+        ))
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# SUBBLK.DBF reader -- per-section block data
+# ---------------------------------------------------------------------------
+
+class SubblkRecord:
+    """One row from SUBBLK.DBF."""
+    __slots__ = (
+        "object_id", "block_lang", "subblk_type", "block_number",
+        "attribute", "total_length", "mc5_length", "ssb_length",
+        "add_length", "local_data_len",
+        "timestamp1_raw", "timestamp2_raw",
+        "password", "username", "block_fname", "block_name",
+        "version", "checksum",
+        "mc5code_ptr", "ssbpart_ptr", "addinfo_ptr",
+    )
+
+    def __init__(self, **kwargs):
+        for slot in self.__slots__:
+            setattr(self, slot, kwargs.get(slot))
+
+    def __repr__(self) -> str:
+        return (f"SubblkRecord(type={self.subblk_type}, "
+                f"num={self.block_number}, mc5={self.mc5_length}B)")
+
+
+def read_subblk_records(container_dir: str) -> Tuple[List[SubblkRecord], Optional[DBaseReader]]:
+    """
+    Read SUBBLK.DBF from a container directory.
+
+    Returns:
+        (list of SubblkRecord, DBaseReader for resolving memo pointers)
+    """
+    dbf_path = _find_file_icase(container_dir, "SUBBLK.DBF")
+    dbt_path = _find_file_icase(container_dir, "SUBBLK.DBT")
+    if not dbf_path:
+        return [], None
+
+    reader = DBaseReader(dbf_path, dbt_path)
+    raw_records = reader.read_records()
+
+    result = []
+    for row in raw_records:
+        try:
+            rec = SubblkRecord(
+                object_id=_int_field(row, "OBJECTID"),
+                block_lang=_int_field(row, "BLKLANG"),
+                subblk_type=_int_field(row, "SUBBLKTYP"),
+                block_number=_int_field(row, "BLKNUMBER"),
+                attribute=_int_field(row, "ATTRIBUTE"),
+                total_length=_int_field(row, "BLKTOTLEN"),
+                mc5_length=_int_field(row, "MC5LEN"),
+                ssb_length=_int_field(row, "SSBLEN"),
+                add_length=_int_field(row, "ADDLEN"),
+                local_data_len=_int_field(row, "LOCDATALEN"),
+                timestamp1_raw=row.get("TIMESTAMP1", "").encode("latin-1", errors="replace"),
+                timestamp2_raw=row.get("TIMESTAMP2", "").encode("latin-1", errors="replace"),
+                password=_int_field(row, "PASSWORD"),
+                username=row.get("USERNAME", "").strip().rstrip("\x00"),
+                block_fname=row.get("BLOCKFNAME", "").strip().rstrip("\x00"),
+                block_name=row.get("BLOCKNAME", "").strip().rstrip("\x00"),
+                version=_int_field(row, "VERSION"),
+                checksum=_int_field(row, "CHECKSUM"),
+                mc5code_ptr=row.get("MC5CODE", "").strip(),
+                ssbpart_ptr=row.get("SSBPART", "").strip(),
+                addinfo_ptr=row.get("ADDINFO", "").strip(),
+            )
+        except (ValueError, TypeError):
+            continue
+        result.append(rec)
+
+    return result, reader
+
+
+# ---------------------------------------------------------------------------
+# Block assembly -- join BAUSTEIN + SUBBLK into ParsedBlock
+# ---------------------------------------------------------------------------
+
+def parse_container_blocks(container_dir: str) -> List[ParsedBlock]:
+    """
+    Parse all blocks from one container directory.
+
+    Reads BAUSTEIN.DBF for the block catalog, SUBBLK.DBF/DBT for the
+    per-section data, and assembles ParsedBlock instances.
+
+    Strategy: for each BAUSTEIN record, gather all SUBBLK records sharing
+    the same BLKNUMBER.  Among those, pick the subblock with the largest
+    MC5LEN for the MC7 body, and the subblock with the largest SSBLEN
+    for the interface.  This is robust against SUBBLKTYP reuse across
+    block types.
+
+    Args:
+        container_dir: path to ombstx/offline/<hex-id>/ directory
+
+    Returns:
+        List of ParsedBlock, one per distinct block in the catalog.
+    """
+    baustein_records = read_baustein_catalog(container_dir)
+    if not baustein_records:
+        return []
+
+    subblk_records, subblk_reader = read_subblk_records(container_dir)
+    if not subblk_records or subblk_reader is None:
+        return []
+
+    # Index subblk records by block_number
+    subblk_by_number: Dict[int, List[SubblkRecord]] = {}
+    for sr in subblk_records:
+        subblk_by_number.setdefault(sr.block_number, []).append(sr)
+
+    blocks = []
+    for bau in baustein_records:
+        block = _assemble_block(bau, subblk_by_number, subblk_reader)
+        if block is not None:
+            blocks.append(block)
+
+    return blocks
+
+
+def _assemble_block(
+    bau: BausteinRecord,
+    subblk_by_number: Dict[int, List[SubblkRecord]],
+    subblk_reader: DBaseReader,
+) -> Optional[ParsedBlock]:
+    """
+    Assemble a ParsedBlock from a BAUSTEIN record + its SUBBLK records.
+
+    The assembly strategy is simple and robust:
+      1. Find the subblock record with the largest MC5LEN and non-zero
+         MC5CODE memo pointer -- that record's MC5CODE memo contains the
+         compiled MC7 body.
+      2. Find the subblock record with the largest SSBLEN and non-empty
+         SSBPART memo pointer -- that record's SSBPART memo contains the
+         interface section (SSB).
+      3. Collect source text from the subblock record(s) that have MC5CODE
+         but zero SSBLEN (pure source, no compiled data).
+      4. Collect comment data from ADDINFO memos.
+    """
+    sub_records = subblk_by_number.get(bau.block_number, [])
+    if not sub_records:
+        return None
+
+    # Resolve all memo data upfront to pick the best records.
+    # We cache (mc5_data, ssb_data, add_data) per record.
+    resolved = []
+    for sr in sub_records:
+        mc5 = subblk_reader.read_memo(sr.mc5code_ptr or "") or b""
+        ssb = subblk_reader.read_memo(sr.ssbpart_ptr or "") or b""
+        add = subblk_reader.read_memo(sr.addinfo_ptr or "") or b""
+        resolved.append((sr, mc5, ssb, add))
+
+    # 1. Pick the record with the largest actual MC7 body data
+    #    (compiled MC7 -- typically the subblock record with biggest MC5LEN
+    #     *and* a non-empty SSBPART, distinguishing it from pure source).
+    body_record = None
+    mc7_raw = b""
+    for sr, mc5, ssb, add in resolved:
+        # Prefer records that also have interface data (compiled blocks)
+        # Fall back to largest MC5 if no compiled block found
+        if len(mc5) > len(mc7_raw) and sr.ssb_length > 0:
+            mc7_raw = mc5
+            body_record = sr
+
+    # If no compiled block found, try largest MC5 regardless
+    if not mc7_raw:
+        for sr, mc5, ssb, add in resolved:
+            if len(mc5) > len(mc7_raw):
+                mc7_raw = mc5
+                body_record = sr
+
+    # 2. Pick the record with the largest SSB data
+    ssb_raw = b""
+    ssb_record = None
+    for sr, mc5, ssb, add in resolved:
+        if len(ssb) > len(ssb_raw):
+            ssb_raw = ssb
+            ssb_record = sr
+
+    # 3. Collect source text: MC5CODE from records with no SSB
+    #    (pure source records have ssb_length == 0 and mc5_length > 0)
+    source_raw = None
+    for sr, mc5, ssb, add in resolved:
+        if mc5 and sr.ssb_length == 0 and sr.mc5_length > 0:
+            # This looks like source text (AWL/STL/SCL)
+            if source_raw is None or len(mc5) > len(source_raw):
+                source_raw = mc5
+
+    # 4. Collect comment/addinfo data
+    comment_raw = None
+    addinfo_raw = None
+    for sr, mc5, ssb, add in resolved:
+        if add:
+            if addinfo_raw is None or len(add) > len(addinfo_raw):
+                addinfo_raw = add
+
+    # Build the header from the best body record (or first record if no body)
+    header_record = body_record or ssb_record or sub_records[0]
+
+    header = BlockHeader(
+        block_type=bau.block_type,
+        block_number=bau.block_number,
+        language=header_record.block_lang,
+        mc7_length=header_record.mc5_length,
+        ssb_length=header_record.ssb_length,
+        add_length=header_record.add_length,
+        total_length=header_record.total_length,
+        local_data_len=header_record.local_data_len,
+        timestamp1_raw=header_record.timestamp1_raw,
+        timestamp2_raw=header_record.timestamp2_raw,
+        password_hash=header_record.password,
+        username=header_record.username,
+        block_fname=header_record.block_fname,
+        block_name=header_record.block_name,
+        version=header_record.version,
+        checksum=header_record.checksum,
+        attribute=header_record.attribute,
+        object_id=header_record.object_id,
+    )
+
+    body = BlockBody(mc7_raw)
+    interface = InterfaceSection(ssb_raw, header_record.local_data_len) if ssb_raw else None
+
+    return ParsedBlock(
+        header=header,
+        body=body,
+        interface=interface,
+        source_text=source_raw,
+        comment_raw=comment_raw,
+        addinfo_raw=addinfo_raw,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Round-trip serialization (for testing byte-equality)
+# ---------------------------------------------------------------------------
+
+def serialize_subblk_sections(block: ParsedBlock) -> Dict[str, bytes]:
+    """
+    Serialize a ParsedBlock back into its constituent memo sections.
+
+    Returns a dict with keys 'mc5code', 'ssbpart', 'addinfo' mapping
+    to the raw bytes that were stored in the .DBT memo file.  This is
+    used for round-trip byte-equality testing.
+    """
+    result = {}
+    result["mc5code"] = block.body.raw if block.body else b""
+    result["ssbpart"] = block.interface.raw if block.interface else b""
+    result["addinfo"] = block.addinfo_raw or b""
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _find_file_icase(directory: str, filename: str) -> Optional[str]:
+    """Find a file by name, case-insensitive, in the given directory."""
+    if not os.path.isdir(directory):
+        return None
+    filename_lower = filename.lower()
+    for entry in os.listdir(directory):
+        if entry.lower() == filename_lower:
+            return os.path.join(directory, entry)
+    return None
+
+
+def _int_field(row: Dict[str, Any], name: str, default: int = 0) -> int:
+    """Extract an integer from a dBASE field value string."""
+    val = row.get(name, "")
+    if isinstance(val, bytes):
+        val = val.decode("latin-1", errors="replace")
+    val = val.strip()
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
