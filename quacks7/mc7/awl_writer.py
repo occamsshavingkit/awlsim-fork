@@ -111,11 +111,11 @@ def block_to_awl(block: ParsedBlock,
     lines = []
 
     # Block header
-    lines.append(f"{start_kw} {prefix} {bn}")
-
-    # For FC, add return type
     if bt in (BlockType.FC, BlockType.SFC):
-        lines.append("TITLE =")  # Empty title
+        # awlsim expects: FUNCTION FC n : VOID
+        lines.append(f"{start_kw} {prefix} {bn} : VOID")
+    else:
+        lines.append(f"{start_kw} {prefix} {bn}")
 
     # Interface declarations (VAR_INPUT, etc.)
     if block.interface and block.interface.raw:

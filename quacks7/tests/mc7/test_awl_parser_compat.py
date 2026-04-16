@@ -1,0 +1,189 @@
+# -*- coding: utf-8 -*-
+"""
+Integration tests: verify MC7 disassembler output parses in awlsim.
+
+These tests create synthetic MC7 byte sequences, disassemble them via
+our MC7 disassembler, wrap the result in proper AWL block structure, and
+pass it through awlsim's AwlParser. If the parser raises, the test fails.
+
+This exercises Phase 5 criterion 1: "awlsim parser accepts every .awl
+file without syntax errors."
+"""
+
+import unittest
+
+from quacks7.mc7.disasm import disassemble_mc7, assign_labels, extract_mc7_from_mc5
+from quacks7.mc7.awl_writer import block_to_awl
+from quacks7.mc7.model import (
+    BlockType, BlockHeader, BlockBody, InterfaceSection, ParsedBlock,
+)
+
+try:
+    from awlsim.awlcompiler.tokenizer import AwlParser
+    HAS_PARSER = True
+except ImportError:
+    HAS_PARSER = False
+
+
+def _make_block(block_type, block_number, mc7_bytes, local_data_len=20):
+    """Build a minimal ParsedBlock with given MC7 body."""
+    header = BlockHeader(
+        block_type=block_type,
+        block_number=block_number,
+        mc7_length=len(mc7_bytes),
+        local_data_len=local_data_len,
+    )
+    body = BlockBody(bytes(mc7_bytes))
+    return ParsedBlock(header=header, body=body)
+
+
+def _parse_awl(awl_text):
+    """Run awlsim's parser on AWL text. Raises on error."""
+    parser = AwlParser()
+    parser.parseText(awl_text)
+    return parser.getParseTree()
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestOBParseCompat(unittest.TestCase):
+    """OB blocks parse in awlsim."""
+
+    def test_ob1_nop(self):
+        """OB1 with just NOP 0 + BE."""
+        block = _make_block(BlockType.OB, 1, [0x00, 0x00, 0x65, 0x00])
+        awl = block_to_awl(block, prefer_source=False)
+        self.assertIn("ORGANIZATION_BLOCK", awl)
+        _parse_awl(awl)
+
+    def test_ob1_bit_logic(self):
+        """OB1 with U M 0.0 / = M 1.0 / BE."""
+        block = _make_block(BlockType.OB, 1, [
+            0x80, 0x00,  # U M 0.0
+            0x98, 0x01,  # = M 1.0
+            0x65, 0x00,  # BE
+        ])
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+    def test_ob35_timer(self):
+        """OB35 with timer operation."""
+        block = _make_block(BlockType.OB, 35, [
+            0x34, 0x05,  # SI T 5
+            0x65, 0x00,  # BE
+        ])
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestFCParseCompat(unittest.TestCase):
+    """FC blocks parse in awlsim."""
+
+    def test_fc1_simple(self):
+        """FC1 with load/transfer + BE."""
+        block = _make_block(BlockType.FC, 1, [
+            0x0A, 0x0A,  # L MB 10
+            0x0B, 0x14,  # T MB 20
+            0x65, 0x00,  # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False)
+        self.assertIn("FUNCTION", awl)
+        _parse_awl(awl)
+
+    def test_fc_math(self):
+        """FC with arithmetic and comparison."""
+        block = _make_block(BlockType.FC, 10, [
+            0x30, 0x03, 0x00, 0x64,  # L 100
+            0x30, 0x03, 0x00, 0x0A,  # L 10
+            0x60, 0x00,              # +I
+            0x65, 0x00,              # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestFBParseCompat(unittest.TestCase):
+    """FB blocks parse in awlsim."""
+
+    def test_fb1_minimal(self):
+        """FB1 with just BE."""
+        block = _make_block(BlockType.FB, 1, [0x65, 0x00])
+        awl = block_to_awl(block, prefer_source=False)
+        self.assertIn("FUNCTION_BLOCK", awl)
+        _parse_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestJumpLabelCompat(unittest.TestCase):
+    """Jump instructions with labels parse in awlsim."""
+
+    def test_conditional_jump(self):
+        """OB1 with SPB (conditional jump) and label."""
+        block = _make_block(BlockType.OB, 1, [
+            0x80, 0x00,              # U M 0.0
+            0x70, 0x03, 0x00, 0x0A,  # SPB to offset 10
+            0x98, 0x01,              # = M 1.0
+            0x80, 0x02,              # U M 2.0  (offset 8)
+            0x98, 0x03,              # = M 3.0  (offset 10 - target)
+            0x65, 0x00,              # BE
+        ])
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestPeripheralCompat(unittest.TestCase):
+    """Peripheral I/O instructions parse in awlsim."""
+
+    def test_l_pew(self):
+        """FC with L PEW 256."""
+        block = _make_block(BlockType.FC, 50, [
+            0x0E, 0x00,  # L PEW 0
+            0x0B, 0x10,  # T MB 16
+            0x65, 0x00,  # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestConversionCompat(unittest.TestCase):
+    """Conversion and extended ops parse in awlsim."""
+
+    def test_bti_itd(self):
+        """FC with BTI + ITD conversion chain."""
+        block = _make_block(BlockType.FC, 99, [
+            0x68, 0x28,  # BTI
+            0x68, 0x22,  # ITD
+            0x65, 0x00,  # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestBlockCallCompat(unittest.TestCase):
+    """Block call instructions parse in awlsim."""
+
+    def test_uc_fc(self):
+        """OB1 with UC FC 10."""
+        block = _make_block(BlockType.OB, 1, [
+            0x3D, 0x0A,  # UC FC 10
+            0x65, 0x00,  # BE
+        ])
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+    def test_auf_db(self):
+        """FC with AUF DB 100."""
+        block = _make_block(BlockType.FC, 20, [
+            0x20, 0x00, 0x00, 0x64,  # AUF DB 100
+            0x65, 0x00,              # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False)
+        _parse_awl(awl)
+
+
+if __name__ == "__main__":
+    unittest.main()
