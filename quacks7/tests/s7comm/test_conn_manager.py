@@ -30,7 +30,7 @@ class ConnectionManagerTest(unittest.TestCase):
         mgr = S7ConnectionManager()
         self.assertIsNone(mgr.get_connection(99))
 
-    def test_from_config(self):
+    def test_from_config_dicts(self):
         cfg = [
             {"id": 1, "remote_host": "10.0.0.1", "remote_port": 102},
             {"id": 2, "remote_host": "10.0.0.2"},
@@ -39,6 +39,23 @@ class ConnectionManagerTest(unittest.TestCase):
         self.assertIsNotNone(mgr.get_connection(1))
         self.assertIsNotNone(mgr.get_connection(2))
         self.assertEqual(mgr.get_connection(2).remote_port, 102)
+
+    def test_from_config_pydantic(self):
+        """Build from pydantic S7ConnectionEntry models."""
+        from quacks7.config.schema import S7ConnectionEntry
+        entries = [
+            S7ConnectionEntry(id=1, remote_host="192.168.1.10"),
+            S7ConnectionEntry(id=2, remote_host="192.168.1.20", remote_port=9102,
+                              remote_rack=1, remote_slot=3),
+        ]
+        mgr = S7ConnectionManager.from_config(entries)
+        c1 = mgr.get_connection(1)
+        c2 = mgr.get_connection(2)
+        self.assertEqual(c1.remote_host, "192.168.1.10")
+        self.assertEqual(c1.remote_port, 102)  # default
+        self.assertEqual(c2.remote_port, 9102)
+        self.assertEqual(c2.remote_rack, 1)
+        self.assertEqual(c2.remote_slot, 3)
 
     def test_close_all(self):
         mgr = S7ConnectionManager()

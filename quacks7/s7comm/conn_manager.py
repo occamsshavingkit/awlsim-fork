@@ -123,19 +123,25 @@ class S7ConnectionManager:
 
     @classmethod
     def from_config(cls, conn_list) -> "S7ConnectionManager":
-        """Build from a list of connection config dicts.
+        """Build from a list of connection config dicts or pydantic models.
 
-        Each dict: {"id": int, "remote_host": str,
-                    "remote_port": int, "remote_rack": int,
-                    "remote_slot": int}
+        Each entry must have at least ``id`` and ``remote_host``.
+        Accepts plain dicts or pydantic BaseModel instances
+        (e.g. S7ConnectionEntry from quacks7.config.schema).
         """
         mgr = cls()
         for entry in conn_list:
+            if hasattr(entry, "model_dump"):
+                d = entry.model_dump()
+            elif hasattr(entry, "__getitem__"):
+                d = entry
+            else:
+                d = vars(entry)
             mgr.add_connection(
-                conn_id=entry["id"],
-                remote_host=entry["remote_host"],
-                remote_port=entry.get("remote_port", 102),
-                remote_rack=entry.get("remote_rack", 0),
-                remote_slot=entry.get("remote_slot", 2),
+                conn_id=d["id"],
+                remote_host=d["remote_host"],
+                remote_port=d.get("remote_port", 102),
+                remote_rack=d.get("remote_rack", 0),
+                remote_slot=d.get("remote_slot", 2),
             )
         return mgr
