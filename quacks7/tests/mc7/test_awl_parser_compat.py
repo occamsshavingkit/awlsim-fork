@@ -185,5 +185,42 @@ class TestBlockCallCompat(unittest.TestCase):
         _parse_awl(awl)
 
 
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestBlockTitleCompat(unittest.TestCase):
+    """Blocks with TITLE = lines parse in awlsim."""
+
+    def _make_mc5_body(self, title, mc7_bytes):
+        """Build an MC5 body with title header + MC7 bytes."""
+        title_bytes = title.encode("latin-1") + b"\x00"
+        mc7_offset = 4 + len(title_bytes)
+        header = bytes([0x06, 0x00])
+        header += (mc7_offset).to_bytes(2, "big")
+        return header + title_bytes + bytes(mc7_bytes)
+
+    def test_ob1_with_title(self):
+        """OB1 with TITLE = parses."""
+        mc5 = self._make_mc5_body("Main Program", [0x00, 0x00, 0x65, 0x00])
+        header = BlockHeader(
+            block_type=BlockType.OB, block_number=1,
+            mc7_length=4, local_data_len=20,
+        )
+        block = ParsedBlock(header=header, body=BlockBody(mc5))
+        awl = block_to_awl(block, prefer_source=False)
+        self.assertIn("TITLE = Main Program", awl)
+        _parse_awl(awl)
+
+    def test_fc_with_title(self):
+        """FC with TITLE = parses."""
+        mc5 = self._make_mc5_body("Reset All", [0x65, 0x00])
+        header = BlockHeader(
+            block_type=BlockType.FC, block_number=5,
+            mc7_length=2, local_data_len=0,
+        )
+        block = ParsedBlock(header=header, body=BlockBody(mc5))
+        awl = block_to_awl(block, prefer_source=False)
+        self.assertIn("TITLE = Reset All", awl)
+        _parse_awl(awl)
+
+
 if __name__ == "__main__":
     unittest.main()

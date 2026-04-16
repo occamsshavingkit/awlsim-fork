@@ -27,6 +27,7 @@ from quacks7.mc7.model import (
 )
 from quacks7.mc7.disasm import (
     DisassembledInsn, disassemble_mc7, assign_labels, extract_mc7_from_mc5,
+    extract_block_title, extract_network_titles,
 )
 from quacks7.mc7.ssb_decode import decode_ssb, format_ssb_as_awl
 
@@ -117,6 +118,15 @@ def block_to_awl(block: ParsedBlock,
     else:
         lines.append(f"{start_kw} {prefix} {bn}")
 
+    # Block title (from MC5 header)
+    block_title = None
+    network_titles = []
+    if block.body and block.body.raw:
+        block_title = extract_block_title(block.body.raw)
+        network_titles = extract_network_titles(block.body.raw)
+    if block_title:
+        lines.append(f"TITLE = {block_title}")
+
     # Interface declarations (VAR_INPUT, etc.)
     if block.interface and block.interface.raw:
         ssb_sections = decode_ssb(block.interface.raw, bt)
@@ -162,11 +172,20 @@ def block_to_awl(block: ParsedBlock,
         # Assign labels to jump targets
         label_map = assign_labels(insns)
 
-        # Emit instructions
+        # Emit instructions with network title annotations
+        nw_idx = 0  # network counter (NOP 0 marks network boundaries)
         for insn in insns:
             # Insert label if this offset is a jump target
             if insn.offset in label_map:
                 lines.append(f"{label_map[insn.offset]}:\tNOP\t0")
+
+            # Network title comment before NOP 0 (network boundary)
+            if (insn.mnemonic == "NOP" and insn.operand == "0"
+                    and network_titles and nw_idx < len(network_titles)):
+                title = network_titles[nw_idx]
+                if title:
+                    lines.append(f"\t// Network {nw_idx + 1}: {title}")
+                nw_idx += 1
 
             # Apply symbol substitution
             awl_line = insn.to_awl()

@@ -456,6 +456,78 @@ def extract_mc7_from_mc5(body: bytes) -> bytes:
     return body
 
 
+def extract_block_title(body: bytes) -> Optional[str]:
+    """
+    Extract the block title from an MC5 body header.
+
+    The MC5 header (marker 0x06) contains:
+      byte 0:    0x06 marker
+      byte 1:    network count (NN)
+      bytes 2-3: big-endian offset to MC7 code
+      bytes 4+:  null-terminated title string (Latin-1)
+
+    Returns:
+        The block title string, or None if no header/title.
+    """
+    if not body or len(body) < 6:
+        return None
+
+    if body[0] != 0x06:
+        return None
+
+    mc7_offset = struct.unpack_from(">H", body, 2)[0]
+    if mc7_offset <= 4 or mc7_offset > len(body):
+        return None
+
+    # Title is between byte 4 and the first null byte (or mc7_offset)
+    title_region = body[4:mc7_offset]
+    null_pos = title_region.find(0x00)
+    if null_pos > 0:
+        try:
+            return title_region[:null_pos].decode("latin-1").strip()
+        except Exception:
+            return None
+    return None
+
+
+def extract_network_titles(body: bytes) -> List[str]:
+    """
+    Extract network titles from an MC5 body header.
+
+    After the block title (null-terminated), subsequent network titles
+    follow, each null-terminated.  The number of networks is in byte 1.
+
+    Returns:
+        List of network title strings (may contain empty strings).
+    """
+    if not body or len(body) < 6 or body[0] != 0x06:
+        return []
+
+    num_networks = body[1]
+    mc7_offset = struct.unpack_from(">H", body, 2)[0]
+    if mc7_offset <= 4 or mc7_offset > len(body):
+        return []
+
+    # Parse null-terminated strings from the header region
+    title_region = body[4:mc7_offset]
+    titles = []
+    pos = 0
+    while pos < len(title_region) and len(titles) <= num_networks:
+        null_pos = title_region.find(0x00, pos)
+        if null_pos < 0:
+            break
+        try:
+            titles.append(title_region[pos:null_pos].decode("latin-1").strip())
+        except Exception:
+            titles.append("")
+        pos = null_pos + 1
+
+    # First entry is the block title; rest are network titles
+    if titles:
+        return titles[1:]  # skip block title
+    return []
+
+
 def disassemble_mc7(data: bytes, start_offset: int = 0) -> List[DisassembledInsn]:
     """
     Disassemble MC7 bytecode into a list of instructions.

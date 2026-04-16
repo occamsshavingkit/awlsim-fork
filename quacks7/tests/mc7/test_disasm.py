@@ -10,6 +10,7 @@ import struct
 
 from quacks7.mc7.disasm import (
     disassemble_mc7, assign_labels, DisassembledInsn,
+    extract_block_title, extract_network_titles,
 )
 
 
@@ -484,6 +485,50 @@ class TestMCRBracket(unittest.TestCase):
     def test_mcr_close(self):
         insns = disassemble_mc7(bytes([0x66, 0x42]))
         self.assertEqual(insns[0].mnemonic, ")MCR")
+
+
+class TestBlockTitle(unittest.TestCase):
+    """Test MC5 header title extraction."""
+
+    def _make_mc5(self, block_title, network_titles=None):
+        """Build a synthetic MC5 body with title header."""
+        parts = [block_title.encode("latin-1") + b"\x00"]
+        for nt in (network_titles or []):
+            parts.append(nt.encode("latin-1") + b"\x00")
+        title_region = b"".join(parts)
+        num_networks = len(network_titles or [])
+        mc7_offset = 4 + len(title_region)
+        header = bytes([0x06, num_networks])
+        header += struct.pack(">H", mc7_offset)
+        # Append some MC7: NOP 0 + BE
+        mc7 = bytes([0x00, 0x00, 0x65, 0x00])
+        return header + title_region + mc7
+
+    def test_extract_title(self):
+        mc5 = self._make_mc5("Main Program")
+        title = extract_block_title(mc5)
+        self.assertEqual(title, "Main Program")
+
+    def test_no_title_returns_none(self):
+        self.assertIsNone(extract_block_title(b""))
+        self.assertIsNone(extract_block_title(b"\x00\x00\x00\x04"))
+        self.assertIsNone(extract_block_title(None))
+
+    def test_extract_network_titles(self):
+        mc5 = self._make_mc5("OB1 Title", ["Init", "Main Loop", "Cleanup"])
+        titles = extract_network_titles(mc5)
+        self.assertEqual(titles, ["Init", "Main Loop", "Cleanup"])
+
+    def test_no_network_titles(self):
+        mc5 = self._make_mc5("Just Title")
+        titles = extract_network_titles(mc5)
+        self.assertEqual(titles, [])
+
+    def test_scl_block_no_title(self):
+        """SCL blocks (0x00 marker) have no title."""
+        scl_body = b"\x00\x00\x00\x00\x00\x00\x00\x00" + b"\x65\x00"
+        self.assertIsNone(extract_block_title(scl_body))
+        self.assertEqual(extract_network_titles(scl_body), [])
 
 
 if __name__ == "__main__":
