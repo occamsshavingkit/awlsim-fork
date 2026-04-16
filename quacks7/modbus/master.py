@@ -34,11 +34,7 @@ import sys
 import time
 from typing import Optional
 
-from awlsim.core.memory import (
-    AwlMemoryObject_asBytes,
-    make_AwlMemoryObject_fromBytes,
-)
-from awlsim.core.offset import make_AwlOffset
+from awlsim.common.exceptions import AwlSimError
 
 from quacks7.modbus.config import (
     ModbusArea,
@@ -345,9 +341,7 @@ class ModbusMaster(object):
         width_bits = len(payload) * 8
         if width_bits == 0:
             return
-        offset = make_AwlOffset(m.byte_offset, 0)
-        mem_obj = make_AwlMemoryObject_fromBytes(payload, width_bits)
-        memory.store(offset, mem_obj)
+        memory.storePyBytes(m.byte_offset, 0, payload, width_bits)
 
     def _write_bits_to_memory(
             self, m: ModbusMasterMapping, bits: list) -> None:
@@ -360,9 +354,7 @@ class ModbusMaster(object):
         if not payload:
             return
         width_bits = len(payload) * 8
-        offset = make_AwlOffset(m.byte_offset, 0)
-        mem_obj = make_AwlMemoryObject_fromBytes(payload, width_bits)
-        memory.store(offset, mem_obj)
+        memory.storePyBytes(m.byte_offset, 0, payload, width_bits)
 
     # -- memory read (master write path) -------------------------------
 
@@ -373,9 +365,8 @@ class ModbusMaster(object):
             raise ModbusMasterError(
                 f"area {m.area.value} not available on CPU")
         n_bytes = m.count * 2
-        offset = make_AwlOffset(m.byte_offset, 0)
-        mem_obj = memory.fetch(offset, n_bytes * 8)
-        return _unpack_registers(AwlMemoryObject_asBytes(mem_obj))
+        raw = memory.fetchPyBytes(m.byte_offset, 0, n_bytes * 8)
+        return _unpack_registers(raw)
 
     def _read_bits_from_memory(
             self, m: ModbusMasterMapping) -> list[bool]:
@@ -384,6 +375,5 @@ class ModbusMaster(object):
             raise ModbusMasterError(
                 f"area {m.area.value} not available on CPU")
         n_bytes = (m.count + 7) // 8
-        offset = make_AwlOffset(m.byte_offset, 0)
-        mem_obj = memory.fetch(offset, n_bytes * 8)
-        return _unpack_bits(AwlMemoryObject_asBytes(mem_obj), m.count)
+        raw = memory.fetchPyBytes(m.byte_offset, 0, n_bytes * 8)
+        return _unpack_bits(raw, m.count)

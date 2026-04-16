@@ -62,6 +62,28 @@ class FakeMemory(object):
         self._check_range(byte_off, len(raw))
         self._buf[byte_off:byte_off + len(raw)] = raw
 
+    def fetchPyBytes(self, byteOffset, bitOffset, widthBits):
+        if widthBits == 1:
+            self._check_range(byteOffset, 1)
+            bit = (self._buf[byteOffset] >> bitOffset) & 0x01
+            return bytes((bit,))
+        n_bytes = widthBits // 8
+        self._check_range(byteOffset, n_bytes)
+        return bytes(self._buf[byteOffset:byteOffset + n_bytes])
+
+    def storePyBytes(self, byteOffset, bitOffset, data, widthBits):
+        if widthBits == 1:
+            self._check_range(byteOffset, 1)
+            v = self._buf[byteOffset]
+            if data[0] & 0x01:
+                v |= (1 << bitOffset)
+            else:
+                v &= ~(1 << bitOffset)
+            self._buf[byteOffset] = v & 0xFF
+            return
+        self._check_range(byteOffset, len(data))
+        self._buf[byteOffset:byteOffset + len(data)] = data
+
 
 class FakeDB(object):
     """DB stub with a structInstance.memory and PERM_READ/WRITE flags."""

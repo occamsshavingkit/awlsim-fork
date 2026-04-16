@@ -19,11 +19,6 @@
 import struct
 
 from awlsim.common.exceptions import AwlSimError
-from awlsim.core.memory import (
-    AwlMemoryObject_asBytes,
-    make_AwlMemoryObject_fromBytes,
-)
-from awlsim.core.offset import make_AwlOffset
 
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import address
@@ -130,28 +125,22 @@ def _write_one(cpu, item, transport, declared_length, payload):
             return address.RC_DATA_TYPE_INCONSISTENT
         bit_value = payload[0] & 0x01
         try:
-            mem_obj = make_AwlMemoryObject_fromBytes(
-                bytes((bit_value,)), 1)
-            memory.store(
-                make_AwlOffset(item.byte_offset, item.bit_offset), mem_obj)
+            memory.storePyBytes(item.byte_offset, item.bit_offset,
+                                bytes((bit_value,)), 1)
         except AwlSimError:
             return address.RC_INVALID_ADDRESS
         return address.RC_SUCCESS
 
-    # Byte-aligned write.
     if item.bit_offset != 0:
         return address.RC_INVALID_ADDRESS
     if expected_bits % 8 != 0:
         return address.RC_DATA_TYPE_INCONSISTENT
     expected_bytes = expected_bits // 8
-    # Client may use transport 0x04 with length in bits, or 0x09 with
-    # length in bytes. Both are legal; we accept either as long as the
-    # payload length matches what the item spec declares.
     if len(payload) != expected_bytes:
         return address.RC_DATA_TYPE_INCONSISTENT
     try:
-        mem_obj = make_AwlMemoryObject_fromBytes(bytes(payload), expected_bits)
-        memory.store(make_AwlOffset(item.byte_offset, 0), mem_obj)
+        memory.storePyBytes(item.byte_offset, 0,
+                            bytes(payload), expected_bits)
     except AwlSimError:
         return address.RC_INVALID_ADDRESS
     return address.RC_SUCCESS

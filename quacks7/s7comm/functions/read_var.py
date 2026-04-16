@@ -27,8 +27,6 @@
 import struct
 
 from awlsim.common.exceptions import AwlSimError
-from awlsim.core.memory import AwlMemoryObject_asBytes
-from awlsim.core.offset import make_AwlOffset
 
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import address
@@ -90,31 +88,22 @@ def _read_one(cpu, item):
         return address.RC_INVALID_ADDRESS, b""
 
     if item.transport_size == address.TS_BIT:
-        # Bit reads: element_count bits starting at (byte, bit). For v1
-        # we support only element_count == 1 — that's what criterion 4
-        # requires (I0.3, M10.7) and what every HMI actually sends.
         if item.element_count != 1:
             return address.RC_DATA_TYPE_INCONSISTENT, b""
         try:
-            mem_obj = memory.fetch(
-                make_AwlOffset(item.byte_offset, item.bit_offset), 1)
+            raw = memory.fetchPyBytes(item.byte_offset, item.bit_offset, 1)
         except AwlSimError:
             return address.RC_INVALID_ADDRESS, b""
-        raw = AwlMemoryObject_asBytes(mem_obj)
-        # A 1-bit fetch yields a 1-byte buffer whose LSB is the bit.
         return address.RC_SUCCESS, bytes((raw[0] & 0x01,))
 
-    # Byte-aligned reads (BYTE/WORD/DWORD/INT/DINT/REAL/etc).
     if item.bit_offset != 0:
         return address.RC_INVALID_ADDRESS, b""
     if total_bits % 8 != 0:
         return address.RC_DATA_TYPE_INCONSISTENT, b""
     try:
-        mem_obj = memory.fetch(
-            make_AwlOffset(item.byte_offset, 0), total_bits)
+        data = memory.fetchPyBytes(item.byte_offset, 0, total_bits)
     except AwlSimError:
         return address.RC_INVALID_ADDRESS, b""
-    data = bytes(AwlMemoryObject_asBytes(mem_obj))
     return address.RC_SUCCESS, data
 
 

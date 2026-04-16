@@ -32,11 +32,7 @@ import select as select_mod
 import struct
 from typing import Optional
 
-from awlsim.core.memory import (
-    AwlMemoryObject_asBytes,
-    make_AwlMemoryObject_fromBytes,
-)
-from awlsim.core.offset import make_AwlOffset
+from awlsim.common.exceptions import AwlSimError
 
 from quacks7.modbus.config import (
     ModbusArea,
@@ -368,8 +364,7 @@ class ModbusTcpServer(object):
             raise _FailureError(f"area {mapping.area.value} unavailable")
         start_byte = mapping.byte_offset + reg_offset_into_mapping * 2
         n_bytes = count * 2
-        mem_obj = memory.fetch(make_AwlOffset(start_byte, 0), n_bytes * 8)
-        data = bytes(AwlMemoryObject_asBytes(mem_obj))
+        data = memory.fetchPyBytes(start_byte, 0, n_bytes * 8)
         return bytes([fc, n_bytes]) + data
 
     def _fc_read_bits(self, pdu: bytes, mappings, kind: str) -> bytes:
@@ -390,8 +385,7 @@ class ModbusTcpServer(object):
         last_bit_exclusive = first_bit + count
         last_byte_exclusive = (last_bit_exclusive + 7) // 8
         n_src_bytes = last_byte_exclusive - first_byte
-        src_mem = memory.fetch(make_AwlOffset(first_byte, 0), n_src_bytes * 8)
-        src = bytes(AwlMemoryObject_asBytes(src_mem))
+        src = memory.fetchPyBytes(first_byte, 0, n_src_bytes * 8)
         out = bytearray(n_out_bytes)
         for i in range(count):
             abs_bit = first_bit - first_byte * 8 + i
@@ -411,9 +405,8 @@ class ModbusTcpServer(object):
         if memory is None:
             raise _FailureError(f"area {mapping.area.value} unavailable")
         byte_off = mapping.byte_offset + reg_offset * 2
-        mem_obj = make_AwlMemoryObject_fromBytes(
-            bytes([(value >> 8) & 0xFF, value & 0xFF]), 16)
-        memory.store(make_AwlOffset(byte_off, 0), mem_obj)
+        memory.storePyBytes(byte_off, 0,
+                            bytes([(value >> 8) & 0xFF, value & 0xFF]), 16)
         # Echo of the request is the response.
         return pdu
 
@@ -434,8 +427,7 @@ class ModbusTcpServer(object):
         if memory is None:
             raise _FailureError(f"area {mapping.area.value} unavailable")
         byte_off = mapping.byte_offset + reg_offset * 2
-        mem_obj = make_AwlMemoryObject_fromBytes(data, len(data) * 8)
-        memory.store(make_AwlOffset(byte_off, 0), mem_obj)
+        memory.storePyBytes(byte_off, 0, data, len(data) * 8)
         return struct.pack(">BHH", fc, address, count)
 
     def _fc_write_single_coil(self, pdu: bytes) -> bytes:
@@ -454,10 +446,8 @@ class ModbusTcpServer(object):
         abs_bit = mapping.byte_offset * 8 + bit_offset
         byte_off = abs_bit // 8
         bit_in_byte = abs_bit & 7
-        mem_obj = make_AwlMemoryObject_fromBytes(
-            bytes([1 if value == 0xFF00 else 0]), 1)
-        # AwlMemory.store expects bitOffset on the offset for 1-bit writes.
-        memory.store(make_AwlOffset(byte_off, bit_in_byte), mem_obj)
+        memory.storePyBytes(byte_off, bit_in_byte,
+                            bytes([1 if value == 0xFF00 else 0]), 1)
         return pdu
 
     def _fc_write_multiple_coils(self, pdu: bytes) -> bytes:
@@ -484,8 +474,8 @@ class ModbusTcpServer(object):
             bit_in_byte = abs_bit & 7
             src_byte = data[i >> 3]
             bit_val = 1 if (src_byte & (1 << (i & 7))) else 0
-            mem_obj = make_AwlMemoryObject_fromBytes(bytes([bit_val]), 1)
-            memory.store(make_AwlOffset(byte_off, bit_in_byte), mem_obj)
+            memory.storePyBytes(byte_off, bit_in_byte,
+                                bytes([bit_val]), 1)
         return struct.pack(">BHH", fc, address, count)
 
 
