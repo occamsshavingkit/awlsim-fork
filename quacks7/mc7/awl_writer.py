@@ -65,13 +65,19 @@ _BLOCK_DIR = {
 
 
 def block_to_awl(block: ParsedBlock,
-                 symbol_table: Optional[SymbolTable] = None) -> str:
+                 symbol_table: Optional[SymbolTable] = None,
+                 prefer_source: bool = True) -> str:
     """
     Convert a ParsedBlock to AWL source text.
+
+    If ``prefer_source`` is True and the block has embedded source text
+    (the original AWL/STL that was compiled), use that directly.
+    Otherwise disassemble the MC7 bytecode body.
 
     Args:
         block: the parsed block with MC7 body and SSB interface
         symbol_table: optional symbol table for symbolic addressing
+        prefer_source: use original source text when available
 
     Returns:
         AWL source text string (CRLF line endings).
@@ -85,6 +91,21 @@ def block_to_awl(block: ParsedBlock,
     if not keywords or not prefix:
         # Skip block types we can't emit (VAT, etc.)
         return ""
+
+    # If original source text is available and requested, use it directly.
+    # The source text is the complete AWL block definition as originally
+    # authored in Step 7.
+    if prefer_source and block.source_text:
+        try:
+            src = block.source_text
+            if isinstance(src, (bytes, bytearray)):
+                src = src.decode("latin-1", errors="replace")
+            # Normalize line endings to CRLF
+            src = src.replace("\r\n", "\n").replace("\r", "\n")
+            src = src.replace("\n", "\r\n")
+            return src.rstrip()
+        except Exception:
+            pass  # fall through to MC7 disassembly
 
     start_kw, end_kw = keywords
     lines = []

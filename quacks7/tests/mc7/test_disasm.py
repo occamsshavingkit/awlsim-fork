@@ -178,9 +178,10 @@ class TestTimerCounter(unittest.TestCase):
         self.assertEqual(insns[0].mnemonic, "L")
         self.assertEqual(insns[0].operand, "T 5")
 
-    def test_sp_t(self):
+    def test_si_t(self):
+        """0x34 = SI T n (pulse timer, awlsim German mnemonic)."""
         insns = disassemble_mc7(bytes([0x34, 10]))
-        self.assertEqual(insns[0].mnemonic, "SP")
+        self.assertEqual(insns[0].mnemonic, "SI")
         self.assertEqual(insns[0].operand, "T 10")
 
     def test_l_z(self):
@@ -409,6 +410,80 @@ class TestLabelAssignment(unittest.TestCase):
         label_map = assign_labels(insns)
         # Should have a label at offset 6
         self.assertIn(6, label_map)
+
+
+class TestNOP1(unittest.TestCase):
+    """NOP 1 instruction."""
+
+    def test_nop_1(self):
+        insns = disassemble_mc7(bytes([0x00, 0x01]))
+        self.assertEqual(insns[0].mnemonic, "NOP")
+        self.assertEqual(insns[0].operand, "1")
+
+
+class TestPeripheralIO(unittest.TestCase):
+    """Peripheral input/output instructions."""
+
+    def test_l_peb(self):
+        insns = disassemble_mc7(bytes([0x06, 0x10]))
+        self.assertEqual(insns[0].mnemonic, "L")
+        self.assertEqual(insns[0].operand, "PEB 16")
+
+    def test_t_pab(self):
+        insns = disassemble_mc7(bytes([0x07, 0x20]))
+        self.assertEqual(insns[0].mnemonic, "T")
+        self.assertEqual(insns[0].operand, "PAB 32")
+
+    def test_l_pew(self):
+        insns = disassemble_mc7(bytes([0x0E, 0x00]))
+        self.assertEqual(insns[0].mnemonic, "L")
+        self.assertEqual(insns[0].operand, "PEW 0")
+
+    def test_t_paw(self):
+        insns = disassemble_mc7(bytes([0x0F, 0x40]))
+        self.assertEqual(insns[0].mnemonic, "T")
+        self.assertEqual(insns[0].operand, "PAW 64")
+
+    def test_l_ped(self):
+        insns = disassemble_mc7(bytes([0x16, 0x04]))
+        self.assertEqual(insns[0].mnemonic, "L")
+        self.assertEqual(insns[0].operand, "PED 4")
+
+    def test_t_pad(self):
+        insns = disassemble_mc7(bytes([0x17, 0x08]))
+        self.assertEqual(insns[0].mnemonic, "T")
+        self.assertEqual(insns[0].operand, "PAD 8")
+
+
+class TestTimerMnemonics(unittest.TestCase):
+    """Timer mnemonics match awlsim German set (SI/SV/SE/SS/SA)."""
+
+    def test_sa_t(self):
+        """0x14 = SA T n (OFF delay)."""
+        insns = disassemble_mc7(bytes([0x14, 0x05]))
+        self.assertEqual(insns[0].mnemonic, "SA")
+
+    def test_sv_t(self):
+        """0x1C = SV T n (extended pulse)."""
+        insns = disassemble_mc7(bytes([0x1C, 0x03]))
+        self.assertEqual(insns[0].mnemonic, "SV")
+
+    def test_se_t(self):
+        """0x24 = SE T n (ON delay)."""
+        insns = disassemble_mc7(bytes([0x24, 0x01]))
+        self.assertEqual(insns[0].mnemonic, "SE")
+
+
+class TestMCRBracket(unittest.TestCase):
+    """MCR bracket operations."""
+
+    def test_mcr_open(self):
+        insns = disassemble_mc7(bytes([0x66, 0x41]))
+        self.assertEqual(insns[0].mnemonic, "MCR(")
+
+    def test_mcr_close(self):
+        insns = disassemble_mc7(bytes([0x66, 0x42]))
+        self.assertEqual(insns[0].mnemonic, ")MCR")
 
 
 if __name__ == "__main__":

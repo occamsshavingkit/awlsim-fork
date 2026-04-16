@@ -149,8 +149,8 @@ def _compare_source_texts(project, output_dir, stats):
                 else:
                     source = block.source_text
 
-                # Get disassembled output
-                awl_output = block_to_awl(block)
+                # Get disassembled output (force MC7 disassembly, not source)
+                awl_output = block_to_awl(block, prefer_source=False)
 
                 # Compare instruction lines
                 source_lines = _extract_insn_lines(source)

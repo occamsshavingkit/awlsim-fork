@@ -427,22 +427,65 @@ def _assemble_block(
         add = subblk_reader.read_memo(sr.addinfo_ptr or "") or b""
         resolved.append((sr, mc5, ssb, add))
 
-    # 1. Pick the record with the largest actual MC7 body data
-    #    (compiled MC7 -- typically the subblock record with biggest MC5LEN
-    #     *and* a non-empty SSBPART, distinguishing it from pure source).
+    # 1. Pick the record with the actual compiled MC7 body.
+    #    MC5CODE records come in three flavours:
+    #      - Compiled MC7 bytecode: mostly non-ASCII, low ASCII fraction
+    #      - Network-title annotations: start with 0x06 header marker
+    #      - Source text (AWL/SCL): mostly ASCII (>60%), often starts
+    #        with \r\n (0x0D 0x0A)
+    #
+    #    Strategy: among records with ssb_length > 0, pick the one with
+    #    the lowest ASCII fraction -- but skip annotation (0x06) records.
+    def _is_annotation(data: bytes) -> bool:
+        """True if MC5CODE is a network-title annotation layer."""
+        return bool(data) and data[0] == 0x06
+
+    def _ascii_frac(data: bytes) -> float:
+        """Fraction of bytes that are printable ASCII."""
+        if not data:
+            return 1.0
+        return sum(1 for b in data if 32 <= b < 127) / len(data)
+
     body_record = None
     mc7_raw = b""
-    for sr, mc5, ssb, add in resolved:
-        # Prefer records that also have interface data (compiled blocks)
-        # Fall back to largest MC5 if no compiled block found
-        if len(mc5) > len(mc7_raw) and sr.ssb_length > 0:
-            mc7_raw = mc5
-            body_record = sr
+    best_ascii = 1.0
 
-    # If no compiled block found, try largest MC5 regardless
+    # Pass 1: records with SSB, non-annotation, largest SSB then largest MC5.
+    #    The compiled MC7 record typically has the LARGEST ssb_length
+    #    (full interface declaration) and a substantial MC5 body.
+    best_ssb = 0
+    for sr, mc5, ssb, add in resolved:
+        if mc5 and sr.ssb_length > 0 and not _is_annotation(mc5):
+            # Prefer largest SSB (compiled code has full interface)
+            # Break ties by largest MC5 body
+            if (sr.ssb_length > best_ssb or
+                (sr.ssb_length == best_ssb and len(mc5) > len(mc7_raw))):
+                mc7_raw = mc5
+                body_record = sr
+                best_ssb = sr.ssb_length
+
+    # Pass 2: fallback to annotation records with SSB if nothing else
     if not mc7_raw:
         for sr, mc5, ssb, add in resolved:
-            if len(mc5) > len(mc7_raw):
+            if mc5 and sr.ssb_length > 0 and len(mc5) > len(mc7_raw):
+                mc7_raw = mc5
+                body_record = sr
+
+    # Pass 3: any non-annotation record with MC5 data, lowest ASCII
+    if not mc7_raw:
+        best_ascii = 1.0
+        for sr, mc5, ssb, add in resolved:
+            if mc5 and not _is_annotation(mc5):
+                frac = _ascii_frac(mc5)
+                if frac < best_ascii or (frac == best_ascii and len(mc5) > len(mc7_raw)):
+                    mc7_raw = mc5
+                    body_record = sr
+                    best_ascii = frac
+
+    # Pass 4: absolute fallback -- any MC5 at all
+    if not mc7_raw:
+        for sr, mc5, ssb, add in resolved:
+            if mc5 and len(mc5) > len(mc7_raw):
                 mc7_raw = mc5
                 body_record = sr
 

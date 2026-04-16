@@ -112,9 +112,16 @@ def decode_ssb(raw: bytes, block_type: int) -> List[SSBSection]:
         6: "VAR",          # instance data (FB) or DB declarations
     }
 
-    # Read header
-    num_sections = raw[0]
-    # Read section directory
+    # Read header: byte 0 = interface version (0x01/0x02), byte 1 = num_sections
+    # Heuristic: if byte 0 is a small version value and byte 1 is a valid
+    # section count, use byte 1; otherwise try byte 0 as num_sections.
+    b0, b1 = raw[0], raw[1]
+    if b0 <= 2 and 3 <= b1 <= 8:
+        num_sections = b1
+    else:
+        num_sections = b0
+
+    # Section directory starts at byte 2
     dir_start = 2
     section_offsets = []
     for i in range(min(num_sections, 7)):

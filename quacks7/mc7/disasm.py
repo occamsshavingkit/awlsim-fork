@@ -124,32 +124,33 @@ _BITOP_EAQ = {
 # Timer / Counter logic via first byte
 # ---------------------------------------------------------------------------
 _TIMER_COUNTER_OPS = {
+    # Timer load/control  (awlsim German mnemonics: SI/SV/SE/SS/SA)
     0x02: ("L",  "T"),    # L T n
     0x04: ("FR", "T"),    # FR T n
     0x0C: ("LC", "T"),    # LC T n
-    0x14: ("SF", "T"),    # SF T n  (start timer as OFF delay)
-    0x1C: ("SE", "T"),    # SE T n  (start timer as extended pulse)
-    0x24: ("SD", "T"),    # SD T n  (start timer as ON delay)
-    0x2C: ("SS", "T"),    # SS T n  (start timer as retentive ON delay)
-    0x34: ("SP", "T"),    # SP T n  (start timer as pulse)
+    0x14: ("SA", "T"),    # SA T n  (OFF delay = Ausschaltverzögerung)
+    0x1C: ("SV", "T"),    # SV T n  (extended pulse = Verlängerter Impuls)
+    0x24: ("SE", "T"),    # SE T n  (ON delay = Einschaltverzögerung)
+    0x2C: ("SS", "T"),    # SS T n  (retentive ON delay)
+    0x34: ("SI", "T"),    # SI T n  (pulse = Impuls)
     0x3C: ("R",  "T"),    # R T n
-    0x42: ("L",  "Z"),    # L C n  (load counter)
-    0x44: ("FR", "Z"),    # FR C n
-    0x4C: ("LC", "Z"),    # LC C n  (load counter BCD)
-    0x54: ("ZR", "Z"),    # CD C n  (decrement counter) -- AWL mnemonic ZR
-    0x5C: ("S",  "Z"),    # S C n   (set counter)
-    0x6C: ("ZV", "Z"),    # CU C n  (increment counter) -- AWL mnemonic ZV
-    0x7C: ("R",  "Z"),    # R C n
-
+    # Counter load/control
+    0x42: ("L",  "Z"),    # L Z n  (load counter)
+    0x44: ("FR", "Z"),    # FR Z n
+    0x4C: ("LC", "Z"),    # LC Z n  (load counter BCD)
+    0x54: ("ZR", "Z"),    # ZR Z n  (decrement counter)
+    0x5C: ("S",  "Z"),    # S Z n   (set counter)
+    0x6C: ("ZV", "Z"),    # ZV Z n  (increment counter)
+    0x7C: ("R",  "Z"),    # R Z n
     # Timer/counter bit logic
-    0xB8: ("U",  "T"),    # A T n
+    0xB8: ("U",  "T"),    # U T n
     0xB9: ("O",  "T"),    # O T n
-    0xBC: ("UN", "T"),    # AN T n
+    0xBC: ("UN", "T"),    # UN T n
     0xBD: ("ON", "T"),    # ON T n
-    0xF8: ("U",  "Z"),    # A C n
-    0xF9: ("O",  "Z"),    # O C n
-    0xFC: ("UN", "Z"),    # AN C n
-    0xFD: ("ON", "Z"),    # ON C n
+    0xF8: ("U",  "Z"),    # U Z n
+    0xF9: ("O",  "Z"),    # O Z n
+    0xFC: ("UN", "Z"),    # UN Z n
+    0xFD: ("ON", "Z"),    # ON Z n
 }
 
 
@@ -334,6 +335,16 @@ _BITOP_79 = {
     0x09: "=",     # = (Assign)
     0x0A: "FP",    # FP (positive edge)
     0x0B: "FN",    # FN (negative edge)
+    # 4-byte variants with 16-bit area+address
+    0x40: "U",     0x41: "UN",    0x42: "O",     0x43: "ON",
+    0x44: "X",     0x45: "XN",    0x46: "S",     0x47: "R",
+    0x48: "=",     0x49: "FP",    0x4A: "FN",
+    0x58: "U",     0x59: "UN",    0x5A: "O",     0x5B: "ON",
+    0x5C: "X",     0x5D: "XN",    0x5E: "S",     0x5F: "R",
+    0x60: "=",     0x61: "FP",    0x62: "FN",
+    0xC0: "U",     0xC1: "UN",
+    0xD8: "U",     0xD9: "UN",    0xDA: "O",     0xDB: "ON",
+    0xDC: "=",
 }
 
 # ---------------------------------------------------------------------------
@@ -346,6 +357,19 @@ _BYTEOP_7E = {
     0x04: ("T", 2),   # T word
     0x05: ("L", 4),   # L dword
     0x06: ("T", 4),   # T dword
+    # Extended 4-byte variants with wider address range
+    0x40: ("L", 1),   0x41: ("T", 1),
+    0x42: ("L", 2),   0x43: ("T", 2),
+    0x44: ("L", 4),   0x45: ("T", 4),
+    0x46: ("L", 1),   0x47: ("T", 1),
+    0x50: ("L", 1),   0x51: ("T", 1),
+    0x52: ("L", 2),   0x53: ("T", 2),
+    0x54: ("L", 4),   0x55: ("T", 4),
+    0x56: ("L", 2),   0x57: ("T", 2),
+    0x60: ("L", 1),   0x61: ("T", 1),
+    0x62: ("L", 2),   0x63: ("T", 2),
+    0x64: ("L", 4),   0x65: ("T", 4),
+    0x66: ("L", 2),   0x67: ("T", 2),
 }
 
 # ---------------------------------------------------------------------------
@@ -479,10 +503,10 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
     b1 = data[pos + 1] if pos + 1 < length else 0
 
     # -----------------------------------------------------------------------
-    # 0x00: NOP 0 / parameterless
+    # 0x00: NOP 0 / NOP 1
     # -----------------------------------------------------------------------
-    if b0 == 0x00 and b1 == 0x00:
-        return DisassembledInsn(0, b"", "NOP", "0"), 2
+    if b0 == 0x00:
+        return DisassembledInsn(0, b"", "NOP", str(b1)), 2
 
     # -----------------------------------------------------------------------
     # Bit logic on M area: 0x80..0xB7
@@ -548,6 +572,22 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", mnem, f"{area}W {addr}"), 2
         else:
             return DisassembledInsn(0, b"", mnem, f"{area}D {addr}"), 2
+
+    # -----------------------------------------------------------------------
+    # Peripheral I/O (2-byte, byte address in b1)
+    # -----------------------------------------------------------------------
+    if b0 == 0x06:
+        return DisassembledInsn(0, b"", "L", f"PEB {b1}"), 2
+    if b0 == 0x07:
+        return DisassembledInsn(0, b"", "T", f"PAB {b1}"), 2
+    if b0 == 0x0E:
+        return DisassembledInsn(0, b"", "L", f"PEW {b1}"), 2
+    if b0 == 0x0F:
+        return DisassembledInsn(0, b"", "T", f"PAW {b1}"), 2
+    if b0 == 0x16:
+        return DisassembledInsn(0, b"", "L", f"PED {b1}"), 2
+    if b0 == 0x17:
+        return DisassembledInsn(0, b"", "T", f"PAD {b1}"), 2
 
     # -----------------------------------------------------------------------
     # BLD (program display) -- 0x10
@@ -711,10 +751,9 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", "<=D", ""), 2
 
     # -----------------------------------------------------------------------
-    # Word logic with constant: 0x41, 0x49, 0x51
+    # Word logic with constant: 0x49, 0x51
+    # (0x41 is handled by _decode_41_extended below)
     # -----------------------------------------------------------------------
-    if b0 == 0x41 and b1 == 0x00:
-        return DisassembledInsn(0, b"", "UW", ""), 2
     if b0 == 0x49 and b1 == 0x00:
         return DisassembledInsn(0, b"", "OW", ""), 2
     if b0 == 0x51 and b1 == 0x00:
@@ -871,16 +910,6 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", ")", ""), 2
 
     # -----------------------------------------------------------------------
-    # Parenthesis open/close variants
-    # -----------------------------------------------------------------------
-    if b0 == 0x09:
-        if b1 == 0x00:
-            return DisassembledInsn(0, b"", "NEGI", ""), 2
-    if b0 == 0x01:
-        if b1 == 0x00:
-            return DisassembledInsn(0, b"", "INVI", ""), 2
-
-    # -----------------------------------------------------------------------
     # 0xFB xx -- Extended bit/byte operations
     # -----------------------------------------------------------------------
     if b0 == 0xFB:
@@ -905,13 +934,76 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
         return _decode_fe_ar_ops(data, pos, length)
 
     # -----------------------------------------------------------------------
-    # 0xFF xx -- Status word conditional jumps
+    # 0xFF xx -- CALL with parameters (variable-length)
     # -----------------------------------------------------------------------
+    if b0 == 0xFF:
+        return _decode_ff_call(data, pos, length)
 
     # -----------------------------------------------------------------------
-    # CALL extended (0x30 0x20 + block type + number)
-    # UC/CC with block number > 255
+    # 0x7F xx -- CALL FC/SFC with parameter area (variable-length)
     # -----------------------------------------------------------------------
+    if b0 == 0x7F:
+        return _decode_7f_call(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0x41 xx xx xx -- Extended area operations (4-byte)
+    # Word/DWord operations with area+address
+    # -----------------------------------------------------------------------
+    if b0 == 0x41:
+        return _decode_41_extended(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0x03 xx -- Miscellaneous 2-byte operations (nesting, logic, etc.)
+    # -----------------------------------------------------------------------
+    if b0 == 0x03:
+        return _decode_03_misc(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0x01 xx -- Extended 2-byte / 4-byte operations
+    # -----------------------------------------------------------------------
+    if b0 == 0x01:
+        return _decode_01_misc(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0x09 xx -- Extended 2-byte / 4-byte operations
+    # -----------------------------------------------------------------------
+    if b0 == 0x09:
+        return _decode_09_misc(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0x08 xx -- Miscellaneous timer/parameter ops
+    # -----------------------------------------------------------------------
+    if b0 == 0x08:
+        return _decode_08_misc(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0x58 xx -- +AR operations
+    # -----------------------------------------------------------------------
+    if b0 == 0x58:
+        if b1 == 0x00:
+            return DisassembledInsn(0, b"", "+AR1", ""), 2
+
+    # -----------------------------------------------------------------------
+    # Extended block calls: UC/CC for block number > 255
+    # 4-byte: prefix + block_type_code + number_16bit
+    # -----------------------------------------------------------------------
+    if b0 == 0x7A:
+        # 0x7A tt nn nn -- UC/CC with extended block number
+        if pos + 3 < length:
+            block_num = struct.unpack_from(">H", data, pos + 2)[0]
+            btype = _BLOCK_TYPE_CODES.get(b1 & 0x0F)
+            if btype:
+                mnem = "CC" if (b1 & 0x40) else "UC"
+                return DisassembledInsn(0, b"", mnem, f"{btype} {block_num}"), 4
+
+    # -----------------------------------------------------------------------
+    # MCR bracket operations
+    # -----------------------------------------------------------------------
+    if b0 == 0x66:
+        if b1 == 0x41:
+            return DisassembledInsn(0, b"", "MCR(", ""), 2
+        elif b1 == 0x42:
+            return DisassembledInsn(0, b"", ")MCR", ""), 2
 
     # -----------------------------------------------------------------------
     # Fallthrough: unknown opcode
@@ -1060,8 +1152,8 @@ def _decode_bf_timer_counter(data: bytes, pos: int, length: int) -> Optional[Tup
 
     tc_ops = {
         0x00: "L",   0x01: "LC",
-        0x02: "SP",  0x03: "SE",  0x04: "SD",
-        0x05: "SS",  0x06: "SF",
+        0x02: "SI",  0x03: "SV",  0x04: "SE",
+        0x05: "SS",  0x06: "SA",
         0x07: "FR",  0x08: "R",
         0x09: "U",   0x0A: "UN",
         0x0B: "O",   0x0C: "ON",
@@ -1096,24 +1188,31 @@ def _decode_fe_ar_ops(data: bytes, pos: int, length: int) -> Optional[Tuple[Disa
         mnem, operand = simple_ops[b1]
         return DisassembledInsn(0, b"", mnem, operand), 2
 
+    # 4-byte forms: LAR1/LAR2/TAR1/TAR2 with 16-bit pointer
+    ar_4byte = {
+        0x0A: "LAR1",  0x0B: "LAR2",
+        0x0D: "TAR1",  0x0E: "TAR2",
+    }
+    if b1 in ar_4byte and pos + 3 < length:
+        val16 = struct.unpack_from(">H", data, pos + 2)[0]
+        byte_off = val16 >> 3
+        bit_off = val16 & 0x07
+        return DisassembledInsn(0, b"", ar_4byte[b1], f"P#{byte_off}.{bit_off}"), 4
+
     # 6-byte forms with 32-bit operand
-    if b1 in (0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19):
+    if b1 in (0x03, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x63, 0x67, 0x6B, 0x6F, 0xC3):
         if pos + 5 < length:
             val32 = struct.unpack_from(">I", data, pos + 2)[0]
-            if b1 == 0x10:
-                return DisassembledInsn(0, b"", "LAR1", _format_pointer(val32)), 6
-            elif b1 == 0x12:
-                return DisassembledInsn(0, b"", "LAR2", _format_pointer(val32)), 6
-            elif b1 == 0x14:
-                return DisassembledInsn(0, b"", "TAR1", _format_pointer(val32)), 6
-            elif b1 == 0x16:
-                return DisassembledInsn(0, b"", "TAR2", _format_pointer(val32)), 6
-            elif b1 == 0x18:
-                return DisassembledInsn(0, b"", "+AR1", _format_pointer(val32)), 6
-            elif b1 == 0x19:
-                return DisassembledInsn(0, b"", "+AR2", _format_pointer(val32)), 6
-            else:
-                return DisassembledInsn(0, b"", "LAR1", f"DW#16#{val32:08X}"), 6
+            fe_6byte = {
+                0x03: "LAR1", 0x10: "LAR1", 0x12: "LAR2",
+                0x14: "TAR1", 0x16: "TAR2",
+                0x18: "+AR1", 0x19: "+AR2",
+                0x63: "LAR1", 0x67: "LAR2",
+                0x6B: "TAR1", 0x6F: "TAR2",
+                0xC3: "LAR1",
+            }
+            mnem = fe_6byte.get(b1, "LAR1")
+            return DisassembledInsn(0, b"", mnem, _format_pointer(val32)), 6
 
     # 4-byte forms: +AR1 P#x.y, +AR2 P#x.y
     if b1 in (0x20, 0x21):
