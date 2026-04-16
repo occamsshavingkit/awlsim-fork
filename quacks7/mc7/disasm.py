@@ -342,9 +342,11 @@ _BITOP_79 = {
     0x58: "U",     0x59: "UN",    0x5A: "O",     0x5B: "ON",
     0x5C: "X",     0x5D: "XN",    0x5E: "S",     0x5F: "R",
     0x60: "=",     0x61: "FP",    0x62: "FN",
-    0xC0: "U",     0xC1: "UN",
+    0xC0: "U",     0xC1: "UN",    0xC2: "O",     0xC3: "ON",
+    0xC4: "X",     0xC5: "XN",    0xC6: "S",     0xC7: "R",
+    0xC8: "=",     0xC9: "FP",    0xCA: "FN",
     0xD8: "U",     0xD9: "UN",    0xDA: "O",     0xDB: "ON",
-    0xDC: "=",
+    0xDC: "=",     0xDD: "FP",    0xDE: "FN",
 }
 
 # ---------------------------------------------------------------------------
@@ -366,6 +368,10 @@ _BYTEOP_7E = {
     0x52: ("L", 2),   0x53: ("T", 2),
     0x54: ("L", 4),   0x55: ("T", 4),
     0x56: ("L", 2),   0x57: ("T", 2),
+    0x30: ("L", 1),   0x31: ("T", 1),
+    0x32: ("L", 2),   0x33: ("T", 2),
+    0x34: ("L", 4),   0x35: ("T", 4),
+    0x36: ("L", 2),   0x37: ("T", 2),
     0x60: ("L", 1),   0x61: ("T", 1),
     0x62: ("L", 2),   0x63: ("T", 2),
     0x64: ("L", 4),   0x65: ("T", 4),
@@ -725,6 +731,21 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", ">=I", ""), 2
         elif b1 == 0x05:
             return DisassembledInsn(0, b"", "<=I", ""), 2
+        # Extended comparisons (0x21 0x80+ = alternate encoding)
+        elif b1 == 0x80:
+            return DisassembledInsn(0, b"", "==I", ""), 2
+        elif b1 == 0x81:
+            return DisassembledInsn(0, b"", "<>I", ""), 2
+        elif b1 == 0x82:
+            return DisassembledInsn(0, b"", ">I", ""), 2
+        elif b1 == 0x83:
+            return DisassembledInsn(0, b"", "<I", ""), 2
+        elif b1 == 0x84:
+            return DisassembledInsn(0, b"", ">=I", ""), 2
+        elif b1 == 0x85:
+            return DisassembledInsn(0, b"", "<=I", ""), 2
+        elif b1 == 0xC0:
+            return DisassembledInsn(0, b"", "==I", ""), 2
 
     if b0 == 0x31:
         if b1 == 0x00:
@@ -738,6 +759,12 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
         elif b1 == 0x04:
             return DisassembledInsn(0, b"", ">=R", ""), 2
         elif b1 == 0x05:
+            return DisassembledInsn(0, b"", "<=R", ""), 2
+        # Extended comparison ops (0x31 0x40+ = 4-byte with operand)
+        elif b1 == 0x40 and pos + 3 < length:
+            val16 = struct.unpack_from(">H", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "==R", f"W#16#{val16:04X}"), 4
+        elif b1 == 0x5F:
             return DisassembledInsn(0, b"", "<=R", ""), 2
 
     if b0 == 0x39:
@@ -868,6 +895,10 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
     # -----------------------------------------------------------------------
     if b0 == 0x79:
         op_code = b1
+        # BLD with 16-bit operand
+        if op_code == 0x00 and pos + 3 < length:
+            operand_word = struct.unpack_from(">H", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "BLD", str(operand_word)), 4
         mnem = _BITOP_79.get(op_code)
         if mnem and pos + 3 < length:
             operand_word = struct.unpack_from(">H", data, pos + 2)[0]
@@ -981,11 +1012,14 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
         return _decode_08_misc(data, pos, length)
 
     # -----------------------------------------------------------------------
-    # 0x58 xx -- +AR operations
+    # 0x58/0x59 xx -- +AR operations
     # -----------------------------------------------------------------------
     if b0 == 0x58:
         if b1 == 0x00:
             return DisassembledInsn(0, b"", "+AR1", ""), 2
+    if b0 == 0x59:
+        if b1 == 0x00:
+            return DisassembledInsn(0, b"", "+AR2", ""), 2
 
     # -----------------------------------------------------------------------
     # Extended block calls: UC/CC for block number > 255
@@ -1008,6 +1042,23 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", "MCR(", ""), 2
         elif b1 == 0x42:
             return DisassembledInsn(0, b"", ")MCR", ""), 2
+
+    # -----------------------------------------------------------------------
+    # 0x0D xx -- Extended BLD/NOP/diagnostic ops (2-byte)
+    # -----------------------------------------------------------------------
+    if b0 == 0x0D:
+        return DisassembledInsn(0, b"", "BLD", str(b1)), 2
+
+    # -----------------------------------------------------------------------
+    # 0x39 xx (b1 >= 0x10) -- Extended comparison / accumulator ops
+    # -----------------------------------------------------------------------
+    if b0 == 0x39 and b1 >= 0x10:
+        # These are shift/compare with extended operand
+        if b1 == 0x80:
+            # ==D (alternate 2-byte encoding)
+            return DisassembledInsn(0, b"", "==D", ""), 2
+        elif b1 == 0x60:
+            return DisassembledInsn(0, b"", "<>D", ""), 2
 
     # -----------------------------------------------------------------------
     # Fallthrough: unknown opcode
@@ -1135,7 +1186,7 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
     if b1 in ext_bit_ops:
         return DisassembledInsn(0, b"", ext_bit_ops[b1], _area_bit(area_code, byte_addr, bit_n)), 4
 
-    # Extended byte/word/dword operations (0x50..0x57, 0x90..0x95)
+    # Extended byte/word/dword operations
     ext_bwd_ops = {
         0x50: ("L", 1),  0x51: ("T", 1),
         0x52: ("L", 2),  0x53: ("T", 2),
@@ -1143,6 +1194,8 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         0x90: ("L", 1),  0x91: ("T", 1),
         0x92: ("L", 2),  0x93: ("T", 2),
         0x94: ("L", 4),  0x95: ("T", 4),
+        0x4C: ("L", 2),  0x4D: ("T", 2),
+        0x4E: ("L", 4),  0x4F: ("T", 4),
     }
     if b1 in ext_bwd_ops:
         mnem, width = ext_bwd_ops[b1]
@@ -1152,6 +1205,15 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
             return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr_full)), 4
         else:
             return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full)), 4
+
+    # Extended bit ops (0xC0..0xCA range with AR-based area)
+    ext_bit_ops2 = {
+        0xC0: "U",   0xC1: "UN",  0xC2: "O",   0xC3: "ON",
+        0xC4: "X",   0xC5: "XN",  0xC6: "S",   0xC7: "R",
+        0xC8: "=",   0xC9: "FP",  0xCA: "FN",
+    }
+    if b1 in ext_bit_ops2:
+        return DisassembledInsn(0, b"", ext_bit_ops2[b1], _area_bit(area_code, byte_addr, bit_n)), 4
 
     return None
 
@@ -1346,6 +1408,12 @@ def _decode_ff_call(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
         if pos + 3 < length:
             sfb_num = struct.unpack_from(">H", data, pos + 2)[0]
             return DisassembledInsn(0, b"", "UC", f"SFB {sfb_num}"), 4
+    # 6-byte CALL FB nn, DB mm (alternate encoding)
+    elif b1 == 0xF1:
+        if pos + 5 < length:
+            fb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            db_num = struct.unpack_from(">H", data, pos + 4)[0]
+            return DisassembledInsn(0, b"", "CALL", f"FB {fb_num}, DB {db_num}"), 6
 
     return None
 
@@ -1384,6 +1452,11 @@ def _decode_7f_call(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
         return DisassembledInsn(0, b"", "AUF", f"DB {block_num}"), 4
     elif b1 == 0x01:
         return DisassembledInsn(0, b"", "AUF", f"DI {block_num}"), 4
+    # UC/CC FB extended
+    elif b1 == 0xD0:
+        return DisassembledInsn(0, b"", "UC", f"FB {block_num}"), 4
+    elif b1 == 0xD8:
+        return DisassembledInsn(0, b"", "CC", f"FB {block_num}"), 4
 
     return None
 
@@ -1411,13 +1484,23 @@ def _decode_41_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         return None
     val16 = struct.unpack_from(">H", data, pos + 2)[0]
 
-    # Extended word logic with 16-bit constant
+    # Extended word/dword logic with 16-bit constant
     if b1 == 0x60:
         return DisassembledInsn(0, b"", "UW", f"W#16#{val16:04X}"), 4
     elif b1 == 0x61:
         return DisassembledInsn(0, b"", "OW", f"W#16#{val16:04X}"), 4
     elif b1 == 0x62:
         return DisassembledInsn(0, b"", "XOW", f"W#16#{val16:04X}"), 4
+    elif b1 == 0x63:
+        return DisassembledInsn(0, b"", "UD", f"W#16#{val16:04X}"), 4
+    elif b1 == 0x64:
+        return DisassembledInsn(0, b"", "OD", f"W#16#{val16:04X}"), 4
+    elif b1 == 0x65:
+        return DisassembledInsn(0, b"", "XOD", f"W#16#{val16:04X}"), 4
+    elif b1 == 0x66:
+        return DisassembledInsn(0, b"", "+", str(struct.unpack_from(">h", data, pos + 2)[0])), 4
+    elif b1 == 0x67:
+        return DisassembledInsn(0, b"", "+", str(struct.unpack_from(">h", data, pos + 2)[0])), 4
 
     # Extended load/transfer of peripheral words
     elif b1 == 0x30:
@@ -1663,7 +1746,7 @@ def _decode_03_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
         return DisassembledInsn(0, b"", ">=R", ""), 2
     elif b1 == 0xA5:
         return DisassembledInsn(0, b"", "<=R", ""), 2
-    # DWord comparisons
+    # DWord comparisons (even offsets)
     elif b1 == 0xAC:
         return DisassembledInsn(0, b"", "==D", ""), 2
     elif b1 == 0xAE:
@@ -1676,6 +1759,35 @@ def _decode_03_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
         return DisassembledInsn(0, b"", ">=D", ""), 2
     elif b1 == 0xB6:
         return DisassembledInsn(0, b"", "<=D", ""), 2
+    # DWord comparisons (odd offsets -- alternate encoding)
+    elif b1 == 0xAD:
+        return DisassembledInsn(0, b"", "==D", ""), 2
+    elif b1 == 0xAF:
+        return DisassembledInsn(0, b"", "<>D", ""), 2
+    elif b1 == 0xB1:
+        return DisassembledInsn(0, b"", ">D", ""), 2
+    elif b1 == 0xB3:
+        return DisassembledInsn(0, b"", "<D", ""), 2
+    elif b1 == 0xB5:
+        return DisassembledInsn(0, b"", ">=D", ""), 2
+    elif b1 == 0xB7:
+        return DisassembledInsn(0, b"", "<=D", ""), 2
+
+    # Additional nesting/logic ops
+    elif b1 == 0xB8:
+        return DisassembledInsn(0, b"", "MCR(", ""), 2
+    elif b1 == 0xB9:
+        return DisassembledInsn(0, b"", ")MCR", ""), 2
+    elif b1 == 0xBA:
+        return DisassembledInsn(0, b"", "MCRA", ""), 2
+    elif b1 == 0xBB:
+        return DisassembledInsn(0, b"", "MCRD", ""), 2
+
+    # L STW / T STW (alternate encoding)
+    elif b1 == 0xE0:
+        return DisassembledInsn(0, b"", "L", "STW"), 2
+    elif b1 == 0xE2:
+        return DisassembledInsn(0, b"", "T", "STW"), 2
 
     return None
 
@@ -1750,6 +1862,106 @@ def _decode_01_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
         return DisassembledInsn(0, b"", "CAW", ""), 2
     elif b1 == 0x1F:
         return DisassembledInsn(0, b"", "CAD", ""), 2
+
+    # Word logic (alternate encoding)
+    elif b1 == 0x20:
+        return DisassembledInsn(0, b"", "UW", ""), 2
+    elif b1 == 0x21:
+        return DisassembledInsn(0, b"", "OW", ""), 2
+    elif b1 == 0x22:
+        return DisassembledInsn(0, b"", "XOW", ""), 2
+    elif b1 == 0x23:
+        return DisassembledInsn(0, b"", "UD", ""), 2
+    elif b1 == 0x24:
+        return DisassembledInsn(0, b"", "OD", ""), 2
+    elif b1 == 0x25:
+        return DisassembledInsn(0, b"", "XOD", ""), 2
+
+    # Math operations (alternate encoding)
+    elif b1 == 0x80:
+        return DisassembledInsn(0, b"", "+I", ""), 2
+    elif b1 == 0x81:
+        return DisassembledInsn(0, b"", "-I", ""), 2
+    elif b1 == 0x82:
+        return DisassembledInsn(0, b"", "*I", ""), 2
+    elif b1 == 0x83:
+        return DisassembledInsn(0, b"", "/I", ""), 2
+    elif b1 == 0x84:
+        return DisassembledInsn(0, b"", "+R", ""), 2
+    elif b1 == 0x85:
+        return DisassembledInsn(0, b"", "-R", ""), 2
+    elif b1 == 0x86:
+        return DisassembledInsn(0, b"", "*R", ""), 2
+    elif b1 == 0x87:
+        return DisassembledInsn(0, b"", "/R", ""), 2
+    elif b1 == 0x88:
+        return DisassembledInsn(0, b"", "+D", ""), 2
+    elif b1 == 0x89:
+        return DisassembledInsn(0, b"", "-D", ""), 2
+    elif b1 == 0x8A:
+        return DisassembledInsn(0, b"", "*D", ""), 2
+    elif b1 == 0x8B:
+        return DisassembledInsn(0, b"", "/D", ""), 2
+    elif b1 == 0x8C:
+        return DisassembledInsn(0, b"", "MOD", ""), 2
+    elif b1 == 0x8D:
+        return DisassembledInsn(0, b"", "NEGR", ""), 2
+
+    # Comparisons (alternate encoding)
+    elif b1 == 0x90:
+        return DisassembledInsn(0, b"", "==I", ""), 2
+    elif b1 == 0x91:
+        return DisassembledInsn(0, b"", "<>I", ""), 2
+    elif b1 == 0x92:
+        return DisassembledInsn(0, b"", ">I", ""), 2
+    elif b1 == 0x93:
+        return DisassembledInsn(0, b"", "<I", ""), 2
+    elif b1 == 0x94:
+        return DisassembledInsn(0, b"", ">=I", ""), 2
+    elif b1 == 0x95:
+        return DisassembledInsn(0, b"", "<=I", ""), 2
+    elif b1 == 0x96:
+        return DisassembledInsn(0, b"", "==D", ""), 2
+    elif b1 == 0x97:
+        return DisassembledInsn(0, b"", "<>D", ""), 2
+    elif b1 == 0x98:
+        return DisassembledInsn(0, b"", ">D", ""), 2
+    elif b1 == 0x99:
+        return DisassembledInsn(0, b"", "<D", ""), 2
+    elif b1 == 0x9A:
+        return DisassembledInsn(0, b"", ">=D", ""), 2
+    elif b1 == 0x9B:
+        return DisassembledInsn(0, b"", "<=D", ""), 2
+    elif b1 == 0x9C:
+        return DisassembledInsn(0, b"", "==R", ""), 2
+    elif b1 == 0x9D:
+        return DisassembledInsn(0, b"", "<>R", ""), 2
+    elif b1 == 0x9E:
+        return DisassembledInsn(0, b"", ">R", ""), 2
+    elif b1 == 0x9F:
+        return DisassembledInsn(0, b"", "<R", ""), 2
+    elif b1 == 0xA0:
+        return DisassembledInsn(0, b"", ">=R", ""), 2
+    elif b1 == 0xA1:
+        return DisassembledInsn(0, b"", "<=R", ""), 2
+
+    # Extended nesting/logic
+    elif b1 == 0xB0:
+        return DisassembledInsn(0, b"", "U(", ""), 2
+    elif b1 == 0xB1:
+        return DisassembledInsn(0, b"", "UN(", ""), 2
+    elif b1 == 0xB2:
+        return DisassembledInsn(0, b"", "O(", ""), 2
+    elif b1 == 0xB3:
+        return DisassembledInsn(0, b"", "ON(", ""), 2
+    elif b1 == 0xB4:
+        return DisassembledInsn(0, b"", "X(", ""), 2
+    elif b1 == 0xB5:
+        return DisassembledInsn(0, b"", "XN(", ""), 2
+    elif b1 == 0xB6:
+        return DisassembledInsn(0, b"", ")", ""), 2
+    elif b1 == 0xB7:
+        return DisassembledInsn(0, b"", "O", ""), 2
 
     # Extended 4-byte forms: shift/rotate with count operand
     if pos + 3 < length:
@@ -1891,6 +2103,28 @@ def _decode_08_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
     # BLD variants
     elif b1 == 0x20:
         return DisassembledInsn(0, b"", "BLD", "0"), 2
+
+    # Extended shift/rotate
+    elif b1 == 0x30:
+        return DisassembledInsn(0, b"", "SSI", ""), 2
+    elif b1 == 0x31:
+        return DisassembledInsn(0, b"", "SSD", ""), 2
+    elif b1 == 0x32:
+        return DisassembledInsn(0, b"", "SLW", ""), 2
+    elif b1 == 0x33:
+        return DisassembledInsn(0, b"", "SRW", ""), 2
+    elif b1 == 0x34:
+        return DisassembledInsn(0, b"", "SLD", ""), 2
+    elif b1 == 0x35:
+        return DisassembledInsn(0, b"", "SRD", ""), 2
+    elif b1 == 0x36:
+        return DisassembledInsn(0, b"", "RLD", ""), 2
+    elif b1 == 0x37:
+        return DisassembledInsn(0, b"", "RRD", ""), 2
+    elif b1 == 0x38:
+        return DisassembledInsn(0, b"", "RLDA", ""), 2
+    elif b1 == 0x39:
+        return DisassembledInsn(0, b"", "RRDA", ""), 2
 
     return None
 
