@@ -680,9 +680,13 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
         mnem = _EXTENDED_68_FULL.get(b1)
         if mnem:
             return DisassembledInsn(0, b"", mnem, ""), 2
-        # BEB at 0x68 0x0D
+        # BEB/BEA at 0x68 0x0D/0x1D
         if b1 == 0x0D:
             return DisassembledInsn(0, b"", "BEB", ""), 2
+        if b1 == 0x1D:
+            return DisassembledInsn(0, b"", "BEB", ""), 2
+        if b1 == 0x2D:
+            return DisassembledInsn(0, b"", "BEA", ""), 2
 
     # -----------------------------------------------------------------------
     # Shift/rotate with count: SLW n, SRW n, etc.
@@ -1084,6 +1088,10 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
     byte_addr = (operand_word >> 3) & 0x1FF
     bit_n = operand_word & 0x07
 
+    # BLD (program display, extended)
+    if b1 == 0x00:
+        return DisassembledInsn(0, b"", "BLD", str(operand_word)), 4
+
     # Bit operations
     bit_ops = {
         0x01: "U",   0x02: "UN",  0x03: "O",   0x04: "ON",
@@ -1109,11 +1117,47 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         else:
             return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full)), 4
 
+    # Extended bit operations (0x40..0x4A, 0x58..0x62, 0x68..0x72, 0x78..0x82)
+    ext_bit_ops = {
+        0x40: "U",   0x41: "UN",  0x42: "O",   0x43: "ON",
+        0x44: "X",   0x45: "XN",  0x46: "S",   0x47: "R",
+        0x48: "=",   0x49: "FP",  0x4A: "FN",
+        0x58: "U",   0x59: "UN",  0x5A: "O",   0x5B: "ON",
+        0x5C: "X",   0x5D: "XN",  0x5E: "S",   0x5F: "R",
+        0x60: "=",   0x61: "FP",  0x62: "FN",
+        0x68: "U",   0x69: "UN",  0x6A: "O",   0x6B: "ON",
+        0x6C: "X",   0x6D: "XN",  0x6E: "S",   0x6F: "R",
+        0x70: "=",   0x71: "FP",  0x72: "FN",
+        0x78: "U",   0x79: "UN",  0x7A: "O",   0x7B: "ON",
+        0x7C: "X",   0x7D: "XN",  0x7E: "S",   0x7F: "R",
+        0x80: "=",   0x81: "FP",  0x82: "FN",
+    }
+    if b1 in ext_bit_ops:
+        return DisassembledInsn(0, b"", ext_bit_ops[b1], _area_bit(area_code, byte_addr, bit_n)), 4
+
+    # Extended byte/word/dword operations (0x50..0x57, 0x90..0x95)
+    ext_bwd_ops = {
+        0x50: ("L", 1),  0x51: ("T", 1),
+        0x52: ("L", 2),  0x53: ("T", 2),
+        0x54: ("L", 4),  0x55: ("T", 4),
+        0x90: ("L", 1),  0x91: ("T", 1),
+        0x92: ("L", 2),  0x93: ("T", 2),
+        0x94: ("L", 4),  0x95: ("T", 4),
+    }
+    if b1 in ext_bwd_ops:
+        mnem, width = ext_bwd_ops[b1]
+        if width == 1:
+            return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr_full)), 4
+        elif width == 2:
+            return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr_full)), 4
+        else:
+            return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full)), 4
+
     return None
 
 
 def _decode_be_indirect(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
-    """Decode 0xBE xx -- load/transfer with address register indirect."""
+    """Decode 0xBE xx -- load/transfer/bit with address register indirect."""
     if pos + 3 >= length:
         return None
     b1 = data[pos + 1]
@@ -1124,7 +1168,8 @@ def _decode_be_indirect(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
     offset_byte = (operand_word >> 3) & 0xFFFF
     offset_bit = operand_word & 0x07
 
-    ops = {
+    # Load/transfer byte/word/dword
+    bwd_ops = {
         0x01: ("L", "B"),  0x02: ("T", "B"),
         0x03: ("L", "W"),  0x04: ("T", "W"),
         0x05: ("L", "D"),  0x06: ("T", "D"),
@@ -1132,10 +1177,35 @@ def _decode_be_indirect(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         0x83: ("L", "W"),  0x84: ("T", "W"),
         0x85: ("L", "D"),  0x86: ("T", "D"),
     }
-    entry = ops.get(b1)
+    entry = bwd_ops.get(b1)
     if entry:
         mnem, width = entry
         return DisassembledInsn(0, b"", mnem, f"{width} [{ar_reg}, P#{offset_byte}.{offset_bit}]"), 4
+
+    # Bit operations with AR indirect
+    # 0x40-0x4A: AR1 bit ops (U/UN/O/ON/X/XN/S/R/=/FP/FN)
+    # 0x50-0x5F: AR1 extended bit ops
+    # 0xC0-0xCA: AR2 bit ops
+    # 0xD0-0xDF: AR2 extended bit ops
+    bit_indirect = {
+        0x40: "U",   0x41: "UN",  0x42: "O",   0x43: "ON",
+        0x44: "X",   0x45: "XN",  0x46: "S",   0x47: "R",
+        0x48: "=",   0x49: "FP",  0x4A: "FN",
+        0x50: "U",   0x51: "UN",  0x52: "O",   0x53: "ON",
+        0x54: "X",   0x55: "XN",  0x56: "S",   0x57: "R",
+        0x58: "=",   0x59: "FP",  0x5A: "FN",  0x5B: "U",
+        0x5C: "UN",  0x5D: "O",   0x5E: "ON",  0x5F: "R",
+        0xC0: "U",   0xC1: "UN",  0xC2: "O",   0xC3: "ON",
+        0xC4: "X",   0xC5: "XN",  0xC6: "S",   0xC7: "R",
+        0xC8: "=",   0xC9: "FP",  0xCA: "FN",
+        0xD0: "U",   0xD1: "UN",  0xD2: "O",   0xD3: "ON",
+        0xD4: "X",   0xD5: "XN",  0xD6: "S",   0xD7: "R",
+        0xD8: "=",   0xD9: "FP",  0xDA: "FN",  0xDB: "U",
+        0xDC: "UN",  0xDD: "O",   0xDE: "ON",  0xDF: "R",
+    }
+    bit_mnem = bit_indirect.get(b1)
+    if bit_mnem:
+        return DisassembledInsn(0, b"", bit_mnem, f"[{ar_reg}, P#{offset_byte}.{offset_bit}]"), 4
 
     return None
 
@@ -1222,6 +1292,605 @@ def _decode_fe_ar_ops(data: bytes, pos: int, length: int) -> Optional[Tuple[Disa
             byte_off = val16 >> 3
             bit_off = val16 & 0x07
             return DisassembledInsn(0, b"", ar_name, f"P#{byte_off}.{bit_off}"), 4
+
+    return None
+
+
+def _decode_ff_call(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0xFF xx -- CALL FB/SFB with instance data block.
+
+    Format:
+        0xFF 0xF8 nn nn mm mm  -- CALL FB nn, DB mm  (6 bytes)
+        0xFF 0xFF nn nn mm mm  -- CALL SFB nn, DB mm  (6 bytes)
+        0xFF 0xB8 nn nn        -- CALL FB nn (no DB)  (4 bytes)
+        0xFF 0x78 nn nn        -- UC FB nn extended   (4 bytes)
+
+    After the CALL header, there may be a parameter area that encodes
+    the input/output/inout mappings, but we skip that for now and just
+    emit the CALL instruction itself.
+    """
+    if pos + 1 >= length:
+        return None
+    b1 = data[pos + 1]
+
+    # 6-byte CALL FB nn, DB mm
+    if b1 == 0xF8:
+        if pos + 5 < length:
+            fb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            db_num = struct.unpack_from(">H", data, pos + 4)[0]
+            return DisassembledInsn(0, b"", "CALL", f"FB {fb_num}, DB {db_num}"), 6
+    # 6-byte CALL SFB nn, DB mm
+    elif b1 == 0xFF:
+        if pos + 5 < length:
+            sfb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            db_num = struct.unpack_from(">H", data, pos + 4)[0]
+            return DisassembledInsn(0, b"", "CALL", f"SFB {sfb_num}, DB {db_num}"), 6
+    # 4-byte CALL FB nn (no instance DB -- multi-instance)
+    elif b1 == 0xB8:
+        if pos + 3 < length:
+            fb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "CALL", f"FB {fb_num}"), 4
+    # 4-byte UC FB nn (extended unconditional call)
+    elif b1 == 0x78:
+        if pos + 3 < length:
+            fb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "UC", f"FB {fb_num}"), 4
+    # 4-byte CALL SFB nn (no instance DB)
+    elif b1 == 0xBF:
+        if pos + 3 < length:
+            sfb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "CALL", f"SFB {sfb_num}"), 4
+    # 4-byte UC SFB nn
+    elif b1 == 0x7F:
+        if pos + 3 < length:
+            sfb_num = struct.unpack_from(">H", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "UC", f"SFB {sfb_num}"), 4
+
+    return None
+
+
+def _decode_7f_call(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0x7F xx -- CALL FC/SFC.
+
+    Format:
+        0x7F 0xF8 nn nn  -- CALL FC nn   (4 bytes)
+        0x7F 0xFF nn nn  -- CALL SFC nn  (4 bytes)
+        0x7F 0x78 nn nn  -- UC FC nn     (4 bytes)
+        0x7F 0x7F nn nn  -- UC SFC nn    (4 bytes)
+        0x7F 0xB8 nn nn  -- CC FC nn     (4 bytes)
+        0x7F 0xBF nn nn  -- CC SFC nn    (4 bytes)
+    """
+    if pos + 3 >= length:
+        return None
+    b1 = data[pos + 1]
+    block_num = struct.unpack_from(">H", data, pos + 2)[0]
+
+    if b1 == 0xF8:
+        return DisassembledInsn(0, b"", "CALL", f"FC {block_num}"), 4
+    elif b1 == 0xFF:
+        return DisassembledInsn(0, b"", "CALL", f"SFC {block_num}"), 4
+    elif b1 == 0x78:
+        return DisassembledInsn(0, b"", "UC", f"FC {block_num}"), 4
+    elif b1 == 0x7F:
+        return DisassembledInsn(0, b"", "UC", f"SFC {block_num}"), 4
+    elif b1 == 0xB8:
+        return DisassembledInsn(0, b"", "CC", f"FC {block_num}"), 4
+    elif b1 == 0xBF:
+        return DisassembledInsn(0, b"", "CC", f"SFC {block_num}"), 4
+    # Extended block open
+    elif b1 == 0x00:
+        return DisassembledInsn(0, b"", "AUF", f"DB {block_num}"), 4
+    elif b1 == 0x01:
+        return DisassembledInsn(0, b"", "AUF", f"DI {block_num}"), 4
+
+    return None
+
+
+def _decode_41_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0x41 xx -- extended 4-byte operations.
+
+    Handles:
+     - Word/DWord logic with immediate: UW, OW, XOW (b1=0x00 is UW, 2-byte)
+     - Comparisons with larger operand encoding
+     - 4-byte extended area bit/byte operations
+     - +AR1, +AR2 with immediate offsets
+    """
+    if pos + 1 >= length:
+        return None
+    b1 = data[pos + 1]
+
+    # 2-byte forms
+    if b1 == 0x00:
+        return DisassembledInsn(0, b"", "UW", ""), 2
+
+    # 4-byte forms: 0x41 sub val16
+    if pos + 3 >= length:
+        return None
+    val16 = struct.unpack_from(">H", data, pos + 2)[0]
+
+    # Extended word logic with 16-bit constant
+    if b1 == 0x60:
+        return DisassembledInsn(0, b"", "UW", f"W#16#{val16:04X}"), 4
+    elif b1 == 0x61:
+        return DisassembledInsn(0, b"", "OW", f"W#16#{val16:04X}"), 4
+    elif b1 == 0x62:
+        return DisassembledInsn(0, b"", "XOW", f"W#16#{val16:04X}"), 4
+
+    # Extended load/transfer of peripheral words
+    elif b1 == 0x30:
+        return DisassembledInsn(0, b"", "L", f"PEW {val16}"), 4
+    elif b1 == 0x31:
+        return DisassembledInsn(0, b"", "T", f"PAW {val16}"), 4
+    elif b1 == 0x38:
+        return DisassembledInsn(0, b"", "L", f"PED {val16}"), 4
+    elif b1 == 0x39:
+        return DisassembledInsn(0, b"", "T", f"PAD {val16}"), 4
+
+    # Extended memory byte/word/dword load/transfer
+    elif b1 == 0x10:
+        return DisassembledInsn(0, b"", "L", f"MB {val16}"), 4
+    elif b1 == 0x11:
+        return DisassembledInsn(0, b"", "T", f"MB {val16}"), 4
+    elif b1 == 0x18:
+        return DisassembledInsn(0, b"", "L", f"MW {val16}"), 4
+    elif b1 == 0x19:
+        return DisassembledInsn(0, b"", "T", f"MW {val16}"), 4
+    elif b1 == 0x20:
+        return DisassembledInsn(0, b"", "L", f"MD {val16}"), 4
+    elif b1 == 0x21:
+        return DisassembledInsn(0, b"", "T", f"MD {val16}"), 4
+
+    # Extended I/O byte/word/dword load/transfer
+    elif b1 == 0x12:
+        return DisassembledInsn(0, b"", "L", f"EB {val16}"), 4
+    elif b1 == 0x13:
+        return DisassembledInsn(0, b"", "T", f"EB {val16}"), 4
+    elif b1 == 0x14:
+        return DisassembledInsn(0, b"", "L", f"AB {val16}"), 4
+    elif b1 == 0x15:
+        return DisassembledInsn(0, b"", "T", f"AB {val16}"), 4
+    elif b1 == 0x1A:
+        return DisassembledInsn(0, b"", "L", f"EW {val16}"), 4
+    elif b1 == 0x1B:
+        return DisassembledInsn(0, b"", "T", f"EW {val16}"), 4
+    elif b1 == 0x1C:
+        return DisassembledInsn(0, b"", "L", f"AW {val16}"), 4
+    elif b1 == 0x1D:
+        return DisassembledInsn(0, b"", "T", f"AW {val16}"), 4
+    elif b1 == 0x22:
+        return DisassembledInsn(0, b"", "L", f"ED {val16}"), 4
+    elif b1 == 0x23:
+        return DisassembledInsn(0, b"", "T", f"ED {val16}"), 4
+    elif b1 == 0x24:
+        return DisassembledInsn(0, b"", "L", f"AD {val16}"), 4
+    elif b1 == 0x25:
+        return DisassembledInsn(0, b"", "T", f"AD {val16}"), 4
+
+    # Extended DB/DI byte/word/dword load/transfer
+    elif b1 == 0x40:
+        return DisassembledInsn(0, b"", "L", f"DBB {val16}"), 4
+    elif b1 == 0x41:
+        return DisassembledInsn(0, b"", "T", f"DBB {val16}"), 4
+    elif b1 == 0x42:
+        return DisassembledInsn(0, b"", "L", f"DIB {val16}"), 4
+    elif b1 == 0x43:
+        return DisassembledInsn(0, b"", "T", f"DIB {val16}"), 4
+    elif b1 == 0x48:
+        return DisassembledInsn(0, b"", "L", f"DBW {val16}"), 4
+    elif b1 == 0x49:
+        return DisassembledInsn(0, b"", "T", f"DBW {val16}"), 4
+    elif b1 == 0x4A:
+        return DisassembledInsn(0, b"", "L", f"DIW {val16}"), 4
+    elif b1 == 0x4B:
+        return DisassembledInsn(0, b"", "T", f"DIW {val16}"), 4
+    elif b1 == 0x50:
+        return DisassembledInsn(0, b"", "L", f"DBD {val16}"), 4
+    elif b1 == 0x51:
+        return DisassembledInsn(0, b"", "T", f"DBD {val16}"), 4
+    elif b1 == 0x52:
+        return DisassembledInsn(0, b"", "L", f"DID {val16}"), 4
+    elif b1 == 0x53:
+        return DisassembledInsn(0, b"", "T", f"DID {val16}"), 4
+
+    # Extended L/T local data
+    elif b1 == 0x44:
+        return DisassembledInsn(0, b"", "L", f"LB {val16}"), 4
+    elif b1 == 0x45:
+        return DisassembledInsn(0, b"", "T", f"LB {val16}"), 4
+    elif b1 == 0x4C:
+        return DisassembledInsn(0, b"", "L", f"LW {val16}"), 4
+    elif b1 == 0x4D:
+        return DisassembledInsn(0, b"", "T", f"LW {val16}"), 4
+    elif b1 == 0x54:
+        return DisassembledInsn(0, b"", "L", f"LD {val16}"), 4
+    elif b1 == 0x55:
+        return DisassembledInsn(0, b"", "T", f"LD {val16}"), 4
+
+    # Extended peripheral byte/word/dword I/O
+    elif b1 == 0x32:
+        return DisassembledInsn(0, b"", "L", f"PEB {val16}"), 4
+    elif b1 == 0x33:
+        return DisassembledInsn(0, b"", "T", f"PAB {val16}"), 4
+    elif b1 == 0x34:
+        return DisassembledInsn(0, b"", "L", f"PEB {val16}"), 4
+    elif b1 == 0x35:
+        return DisassembledInsn(0, b"", "T", f"PAB {val16}"), 4
+    elif b1 == 0x36:
+        return DisassembledInsn(0, b"", "L", f"PEW {val16}"), 4
+    elif b1 == 0x37:
+        return DisassembledInsn(0, b"", "T", f"PAW {val16}"), 4
+    elif b1 == 0x3A:
+        return DisassembledInsn(0, b"", "L", f"PED {val16}"), 4
+    elif b1 == 0x3B:
+        return DisassembledInsn(0, b"", "T", f"PAD {val16}"), 4
+
+    return None
+
+
+def _decode_03_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0x03 xx -- miscellaneous 2-byte/4-byte operations.
+
+    This opcode class covers:
+     - Parenthetical operations (nesting)
+     - Accumulator operations
+     - BLD (program display) variants
+     - Block end variants
+    """
+    if pos + 1 >= length:
+        return None
+    b1 = data[pos + 1]
+
+    # Nesting/parenthetical operations
+    if b1 == 0xA6:
+        return DisassembledInsn(0, b"", "U(", ""), 2
+    elif b1 == 0xA7:
+        return DisassembledInsn(0, b"", "UN(", ""), 2
+    elif b1 == 0xAE:
+        return DisassembledInsn(0, b"", "O(", ""), 2
+    elif b1 == 0xAF:
+        return DisassembledInsn(0, b"", "ON(", ""), 2
+    elif b1 == 0xB6:
+        return DisassembledInsn(0, b"", "X(", ""), 2
+    elif b1 == 0xB7:
+        return DisassembledInsn(0, b"", "XN(", ""), 2
+    elif b1 == 0xBE:
+        return DisassembledInsn(0, b"", ")", ""), 2
+    elif b1 == 0xFC:
+        return DisassembledInsn(0, b"", "O", ""), 2
+    elif b1 == 0xC1:
+        return DisassembledInsn(0, b"", "NOT", ""), 2
+    elif b1 == 0xC3:
+        return DisassembledInsn(0, b"", "CLR", ""), 2
+    elif b1 == 0xC5:
+        return DisassembledInsn(0, b"", "SET", ""), 2
+    elif b1 == 0xC7:
+        return DisassembledInsn(0, b"", "SAVE", ""), 2
+    elif b1 == 0xC9:
+        return DisassembledInsn(0, b"", "TAK", ""), 2
+    elif b1 == 0xCB:
+        return DisassembledInsn(0, b"", "PUSH", ""), 2
+    elif b1 == 0xCD:
+        return DisassembledInsn(0, b"", "POP", ""), 2
+    elif b1 == 0xCF:
+        return DisassembledInsn(0, b"", "ENT", ""), 2
+    elif b1 == 0xD1:
+        return DisassembledInsn(0, b"", "LEAVE", ""), 2
+    elif b1 == 0xD3:
+        return DisassembledInsn(0, b"", "MCRA", ""), 2
+    elif b1 == 0xD5:
+        return DisassembledInsn(0, b"", "MCRD", ""), 2
+
+    # BLD (program display) extended
+    elif b1 == 0x00:
+        return DisassembledInsn(0, b"", "BLD", "0"), 2
+
+    # Block end variants
+    elif b1 == 0xD7:
+        return DisassembledInsn(0, b"", "BE", ""), 2
+    elif b1 == 0xD9:
+        return DisassembledInsn(0, b"", "BEA", ""), 2
+    elif b1 == 0xDB:
+        return DisassembledInsn(0, b"", "BEB", ""), 2
+
+    # L STW, T STW
+    elif b1 == 0xDD:
+        return DisassembledInsn(0, b"", "L", "STW"), 2
+    elif b1 == 0xDF:
+        return DisassembledInsn(0, b"", "T", "STW"), 2
+
+    # NOP 0 / NOP 1 extended
+    elif b1 == 0xE1:
+        return DisassembledInsn(0, b"", "NOP", "0"), 2
+    elif b1 == 0xE3:
+        return DisassembledInsn(0, b"", "NOP", "1"), 2
+
+    # +I, -I, *I, /I (alternate encoding)
+    elif b1 == 0x80:
+        return DisassembledInsn(0, b"", "+I", ""), 2
+    elif b1 == 0x82:
+        return DisassembledInsn(0, b"", "-I", ""), 2
+    elif b1 == 0x84:
+        return DisassembledInsn(0, b"", "*I", ""), 2
+    elif b1 == 0x86:
+        return DisassembledInsn(0, b"", "/I", ""), 2
+    elif b1 == 0x88:
+        return DisassembledInsn(0, b"", "+D", ""), 2
+    elif b1 == 0x8A:
+        return DisassembledInsn(0, b"", "-D", ""), 2
+    elif b1 == 0x8C:
+        return DisassembledInsn(0, b"", "*D", ""), 2
+    elif b1 == 0x8E:
+        return DisassembledInsn(0, b"", "/D", ""), 2
+    elif b1 == 0x90:
+        return DisassembledInsn(0, b"", "MOD", ""), 2
+    elif b1 == 0x92:
+        return DisassembledInsn(0, b"", "+R", ""), 2
+    elif b1 == 0x94:
+        return DisassembledInsn(0, b"", "-R", ""), 2
+    elif b1 == 0x96:
+        return DisassembledInsn(0, b"", "*R", ""), 2
+    elif b1 == 0x98:
+        return DisassembledInsn(0, b"", "/R", ""), 2
+
+    # Comparison operations (alternate encoding)
+    # Integer comparisons (even offsets)
+    elif b1 == 0x9A:
+        return DisassembledInsn(0, b"", "==I", ""), 2
+    elif b1 == 0x9C:
+        return DisassembledInsn(0, b"", "<>I", ""), 2
+    elif b1 == 0x9E:
+        return DisassembledInsn(0, b"", ">I", ""), 2
+    elif b1 == 0xA0:
+        return DisassembledInsn(0, b"", "<I", ""), 2
+    elif b1 == 0xA2:
+        return DisassembledInsn(0, b"", ">=I", ""), 2
+    elif b1 == 0xA4:
+        return DisassembledInsn(0, b"", "<=I", ""), 2
+    # Real comparisons (odd offsets)
+    elif b1 == 0x9B:
+        return DisassembledInsn(0, b"", "==R", ""), 2
+    elif b1 == 0x9D:
+        return DisassembledInsn(0, b"", "<>R", ""), 2
+    elif b1 == 0x9F:
+        return DisassembledInsn(0, b"", ">R", ""), 2
+    elif b1 == 0xA1:
+        return DisassembledInsn(0, b"", "<R", ""), 2
+    elif b1 == 0xA3:
+        return DisassembledInsn(0, b"", ">=R", ""), 2
+    elif b1 == 0xA5:
+        return DisassembledInsn(0, b"", "<=R", ""), 2
+    # DWord comparisons
+    elif b1 == 0xAC:
+        return DisassembledInsn(0, b"", "==D", ""), 2
+    elif b1 == 0xAE:
+        return DisassembledInsn(0, b"", "<>D", ""), 2
+    elif b1 == 0xB0:
+        return DisassembledInsn(0, b"", ">D", ""), 2
+    elif b1 == 0xB2:
+        return DisassembledInsn(0, b"", "<D", ""), 2
+    elif b1 == 0xB4:
+        return DisassembledInsn(0, b"", ">=D", ""), 2
+    elif b1 == 0xB6:
+        return DisassembledInsn(0, b"", "<=D", ""), 2
+
+    return None
+
+
+def _decode_01_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0x01 xx -- INVI, conversion, and extended operations.
+    """
+    if pos + 1 >= length:
+        return None
+    b1 = data[pos + 1]
+
+    if b1 == 0x00:
+        return DisassembledInsn(0, b"", "INVI", ""), 2
+    elif b1 == 0x01:
+        return DisassembledInsn(0, b"", "INVD", ""), 2
+    elif b1 == 0x02:
+        return DisassembledInsn(0, b"", "NEGI", ""), 2
+    elif b1 == 0x03:
+        return DisassembledInsn(0, b"", "NEGD", ""), 2
+    elif b1 == 0x04:
+        return DisassembledInsn(0, b"", "NEGR", ""), 2
+    elif b1 == 0x05:
+        return DisassembledInsn(0, b"", "TAW", ""), 2
+    elif b1 == 0x06:
+        return DisassembledInsn(0, b"", "TAD", ""), 2
+    elif b1 == 0x08:
+        return DisassembledInsn(0, b"", "ITD", ""), 2
+    elif b1 == 0x09:
+        return DisassembledInsn(0, b"", "DTR", ""), 2
+    elif b1 == 0x0A:
+        return DisassembledInsn(0, b"", "ITB", ""), 2
+    elif b1 == 0x0B:
+        return DisassembledInsn(0, b"", "BTI", ""), 2
+    elif b1 == 0x0C:
+        return DisassembledInsn(0, b"", "DTB", ""), 2
+    elif b1 == 0x0D:
+        return DisassembledInsn(0, b"", "BTD", ""), 2
+    elif b1 == 0x0E:
+        return DisassembledInsn(0, b"", "RND", ""), 2
+    elif b1 == 0x0F:
+        return DisassembledInsn(0, b"", "TRUNC", ""), 2
+    elif b1 == 0x10:
+        return DisassembledInsn(0, b"", "RND+", ""), 2
+    elif b1 == 0x11:
+        return DisassembledInsn(0, b"", "RND-", ""), 2
+    elif b1 == 0x12:
+        return DisassembledInsn(0, b"", "ABS", ""), 2
+    elif b1 == 0x14:
+        return DisassembledInsn(0, b"", "SQR", ""), 2
+    elif b1 == 0x15:
+        return DisassembledInsn(0, b"", "SQRT", ""), 2
+    elif b1 == 0x16:
+        return DisassembledInsn(0, b"", "EXP", ""), 2
+    elif b1 == 0x17:
+        return DisassembledInsn(0, b"", "LN", ""), 2
+    elif b1 == 0x18:
+        return DisassembledInsn(0, b"", "SIN", ""), 2
+    elif b1 == 0x19:
+        return DisassembledInsn(0, b"", "COS", ""), 2
+    elif b1 == 0x1A:
+        return DisassembledInsn(0, b"", "TAN", ""), 2
+    elif b1 == 0x1B:
+        return DisassembledInsn(0, b"", "ASIN", ""), 2
+    elif b1 == 0x1C:
+        return DisassembledInsn(0, b"", "ACOS", ""), 2
+    elif b1 == 0x1D:
+        return DisassembledInsn(0, b"", "ATAN", ""), 2
+
+    # CAW/CAD (complement accumulator word/dword -- alternate encoding)
+    elif b1 == 0x1E:
+        return DisassembledInsn(0, b"", "CAW", ""), 2
+    elif b1 == 0x1F:
+        return DisassembledInsn(0, b"", "CAD", ""), 2
+
+    # Extended 4-byte forms: shift/rotate with count operand
+    if pos + 3 < length:
+        val16 = struct.unpack_from(">H", data, pos + 2)[0]
+        if b1 == 0x30:
+            return DisassembledInsn(0, b"", "SLW", str(val16)), 4
+        elif b1 == 0x31:
+            return DisassembledInsn(0, b"", "SRW", str(val16)), 4
+        elif b1 == 0x32:
+            return DisassembledInsn(0, b"", "SLD", str(val16)), 4
+        elif b1 == 0x33:
+            return DisassembledInsn(0, b"", "SRD", str(val16)), 4
+        elif b1 == 0x34:
+            return DisassembledInsn(0, b"", "SSI", str(val16)), 4
+        elif b1 == 0x35:
+            return DisassembledInsn(0, b"", "SSD", str(val16)), 4
+        elif b1 == 0x36:
+            return DisassembledInsn(0, b"", "RLD", str(val16)), 4
+        elif b1 == 0x37:
+            return DisassembledInsn(0, b"", "RRD", str(val16)), 4
+        # INC/DEC extended
+        elif b1 == 0x40:
+            return DisassembledInsn(0, b"", "INC", str(val16)), 4
+        elif b1 == 0x41:
+            return DisassembledInsn(0, b"", "DEC", str(val16)), 4
+        # + (add constant to ACCU1)
+        elif b1 == 0x44:
+            signed_val = struct.unpack_from(">h", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "+", str(signed_val)), 4
+        elif b1 == 0x45:
+            signed_val = struct.unpack_from(">h", data, pos + 2)[0]
+            return DisassembledInsn(0, b"", "+", str(signed_val)), 4
+        elif b1 == 0x47:
+            return DisassembledInsn(0, b"", "BLD", str(val16)), 4
+
+    return None
+
+
+def _decode_09_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0x09 xx -- NEGI, shift/rotate, and extended operations.
+    """
+    if pos + 1 >= length:
+        return None
+    b1 = data[pos + 1]
+
+    if b1 == 0x00:
+        return DisassembledInsn(0, b"", "NEGI", ""), 2
+    elif b1 == 0x01:
+        return DisassembledInsn(0, b"", "NEGD", ""), 2
+    elif b1 == 0x02:
+        return DisassembledInsn(0, b"", "NEGR", ""), 2
+    elif b1 == 0x03:
+        return DisassembledInsn(0, b"", "ABS", ""), 2
+
+    # Shift/rotate operations (alternate encoding)
+    elif b1 == 0x10:
+        return DisassembledInsn(0, b"", "SSI", ""), 2
+    elif b1 == 0x11:
+        return DisassembledInsn(0, b"", "SSD", ""), 2
+    elif b1 == 0x12:
+        return DisassembledInsn(0, b"", "SLW", ""), 2
+    elif b1 == 0x13:
+        return DisassembledInsn(0, b"", "SRW", ""), 2
+    elif b1 == 0x14:
+        return DisassembledInsn(0, b"", "SLD", ""), 2
+    elif b1 == 0x15:
+        return DisassembledInsn(0, b"", "SRD", ""), 2
+    elif b1 == 0x16:
+        return DisassembledInsn(0, b"", "RLD", ""), 2
+    elif b1 == 0x17:
+        return DisassembledInsn(0, b"", "RRD", ""), 2
+    elif b1 == 0x18:
+        return DisassembledInsn(0, b"", "RLDA", ""), 2
+    elif b1 == 0x19:
+        return DisassembledInsn(0, b"", "RRDA", ""), 2
+
+    # Word logic (alternate encoding)
+    elif b1 == 0x20:
+        return DisassembledInsn(0, b"", "UW", ""), 2
+    elif b1 == 0x21:
+        return DisassembledInsn(0, b"", "OW", ""), 2
+    elif b1 == 0x22:
+        return DisassembledInsn(0, b"", "XOW", ""), 2
+    elif b1 == 0x23:
+        return DisassembledInsn(0, b"", "UD", ""), 2
+    elif b1 == 0x24:
+        return DisassembledInsn(0, b"", "OD", ""), 2
+    elif b1 == 0x25:
+        return DisassembledInsn(0, b"", "XOD", ""), 2
+
+    return None
+
+
+def _decode_08_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[DisassembledInsn, int]]:
+    """
+    Decode 0x08 xx -- miscellaneous timer/parameter/conversion operations.
+    """
+    if pos + 1 >= length:
+        return None
+    b1 = data[pos + 1]
+
+    # Conversion / type operations (alternate encoding)
+    if b1 == 0x00:
+        return DisassembledInsn(0, b"", "ITD", ""), 2
+    elif b1 == 0x01:
+        return DisassembledInsn(0, b"", "DTR", ""), 2
+    elif b1 == 0x02:
+        return DisassembledInsn(0, b"", "ITB", ""), 2
+    elif b1 == 0x03:
+        return DisassembledInsn(0, b"", "BTI", ""), 2
+    elif b1 == 0x04:
+        return DisassembledInsn(0, b"", "DTB", ""), 2
+    elif b1 == 0x05:
+        return DisassembledInsn(0, b"", "BTD", ""), 2
+    elif b1 == 0x06:
+        return DisassembledInsn(0, b"", "RND", ""), 2
+    elif b1 == 0x07:
+        return DisassembledInsn(0, b"", "TRUNC", ""), 2
+    elif b1 == 0x08:
+        return DisassembledInsn(0, b"", "RND+", ""), 2
+    elif b1 == 0x09:
+        return DisassembledInsn(0, b"", "RND-", ""), 2
+
+    # INC/DEC with larger operand
+    elif b1 == 0x0A:
+        return DisassembledInsn(0, b"", "INC", "1"), 2
+    elif b1 == 0x0B:
+        return DisassembledInsn(0, b"", "DEC", "1"), 2
+
+    # Accumulator operations
+    elif b1 == 0x10:
+        return DisassembledInsn(0, b"", "TAK", ""), 2
+    elif b1 == 0x12:
+        return DisassembledInsn(0, b"", "PUSH", ""), 2
+    elif b1 == 0x14:
+        return DisassembledInsn(0, b"", "POP", ""), 2
+
+    # BLD variants
+    elif b1 == 0x20:
+        return DisassembledInsn(0, b"", "BLD", "0"), 2
 
     return None
 
