@@ -20,8 +20,8 @@ import struct
 import threading
 from typing import List, Optional, Tuple
 
-from quacks7.s7comm import cotp, s7header, tpkt
-from quacks7.s7comm.functions import address, read_var, setup_comm, write_var
+from quacks7.s7comm import cotp, s7header, tpkt, userdata
+from quacks7.s7comm.functions import address, read_szl, read_var, setup_comm, write_var
 
 
 class S7ClientError(Exception):
@@ -160,6 +160,46 @@ class S7Client:
         _, _, data = s7header.split(s7_ack)
         return list(data)
 
+    def read_szl(self, szl_id: int, szl_index: int = 0x0000) -> "SzlResult":
+        """
+        Read an SZL (System Status List) entry from the remote PLC.
+
+        Args:
+            szl_id: SZL identifier (e.g. 0x0011 for module identification,
+                    0x00A0 for diagnostic buffer).
+            szl_index: SZL sub-index (default 0x0000 = all).
+
+        Returns:
+            SzlResult with szl_id, szl_index, lenthdr, records (list of bytes).
+
+        Raises:
+            S7ClientError on protocol or connection errors.
+        """
+        if not self._sock:
+            raise S7ClientError("Not connected")
+
+        ref = self._next_ref()
+        req = read_szl.encode_request(
+            pdu_ref=ref, szl_id=szl_id, szl_index=szl_index)
+        ack_frame = self._exchange(tpkt.encode(cotp.encode_dt(req)))
+        s7_ack, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+
+        hdr = s7header.decode(s7_ack)
+        if hdr.msg_type != s7header.S7_TYPE_ACK_DATA:
+            raise S7ClientError(
+                f"Read SZL failed: msg_type=0x{hdr.msg_type:02X}")
+
+        _, param, data = s7header.split(s7_ack)
+
+        # Check the userdata sub-header for errors.
+        sub = userdata.decode(param)
+        if sub.error_code != 0:
+            raise S7ClientError(
+                f"Read SZL error: 0x{sub.error_code:04X} "
+                f"(SZL 0x{szl_id:04X} index 0x{szl_index:04X})")
+
+        return _parse_szl_response(data, szl_id, szl_index)
+
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
@@ -196,6 +236,70 @@ class S7Client:
             except OSError:
                 pass
             self._sock = None
+
+
+class SzlResult:
+    """Result of a Read SZL request."""
+    __slots__ = ("szl_id", "szl_index", "lenthdr", "records")
+
+    def __init__(self, szl_id: int, szl_index: int,
+                 lenthdr: int, records: List[bytes]):
+        self.szl_id = szl_id
+        self.szl_index = szl_index
+        self.lenthdr = lenthdr
+        self.records = records
+
+    def __repr__(self) -> str:
+        return (f"SzlResult(szl_id=0x{self.szl_id:04X}, "
+                f"szl_index=0x{self.szl_index:04X}, "
+                f"lenthdr={self.lenthdr}, "
+                f"records={len(self.records)})")
+
+
+def _parse_szl_response(data: bytes, szl_id: int,
+                        szl_index: int) -> SzlResult:
+    """Parse the data section of a Read SZL response.
+
+    Data section layout:
+        byte 0:   return code (0xFF = success)
+        byte 1:   transport size (0x09 = octet string)
+        bytes 2-3: payload length (BE)
+        bytes 4+:  payload:
+            bytes 0-1: SZL_ID (BE)
+            bytes 2-3: SZL_INDEX (BE)
+            bytes 4-5: LENTHDR — record length (BE)
+            bytes 6-7: N_DR — number of records (BE)
+            bytes 8+:  N_DR records, each LENTHDR bytes
+    """
+    if len(data) < 4:
+        raise S7ClientError("SZL response data section too short")
+
+    rc = data[0]
+    if rc != 0xFF:
+        raise S7ClientError(
+            f"SZL response return code: 0x{rc:02X}")
+
+    payload_len = struct.unpack_from(">H", data, 2)[0]
+    payload = data[4:4 + payload_len]
+
+    if len(payload) < 8:
+        # Empty response (N_DR = 0, no records)
+        return SzlResult(szl_id=szl_id, szl_index=szl_index,
+                         lenthdr=0, records=[])
+
+    resp_id, resp_index, lenthdr, n_dr = struct.unpack_from(
+        ">HHHH", payload, 0)
+
+    records = []
+    offset = 8
+    for _ in range(n_dr):
+        if offset + lenthdr > len(payload):
+            break
+        records.append(bytes(payload[offset:offset + lenthdr]))
+        offset += lenthdr
+
+    return SzlResult(szl_id=resp_id, szl_index=resp_index,
+                     lenthdr=lenthdr, records=records)
 
 
 def _parse_read_response(data: bytes, num_items: int) -> List[Optional[bytes]]:
