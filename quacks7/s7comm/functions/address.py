@@ -22,6 +22,13 @@
 import struct
 
 
+# Pre-bound Struct instances for the two hot-path codecs. Avoids the
+# per-call global lookup of `struct.pack` / `struct.unpack`. Safe to
+# share across threads — Struct.pack/unpack are stateless.
+_ITEM_SPEC_UNPACK = struct.Struct(">BBBBHHBBBB").unpack
+_DATA_ITEM_HEADER_PACK = struct.Struct(">BBH").pack
+
+
 ITEM_SPEC_SIZE = 12
 VAR_SPEC = 0x12
 REMAINING_LENGTH = 0x0A
@@ -67,6 +74,15 @@ TRANSPORT_WIDTH_BITS = {
     TS_COUNTER: 16,
     TS_TIMER:   16,
 }
+
+# Flat 256-entry list mirroring TRANSPORT_WIDTH_BITS for O(1) indexed
+# lookup from decode_item_spec's hot path. Transport codes are single
+# bytes (protocol-fixed), so a 256-entry list is correct and faster
+# than a dict .get(). Codes not in TRANSPORT_WIDTH_BITS map to 0 and
+# get rejected with the same "not supported in v1" error.
+_TRANSPORT_WIDTH_BITS_LIST = [
+    TRANSPORT_WIDTH_BITS.get(i, 0) for i in range(256)
+]
 
 # Area codes (item spec byte 8).
 AREA_SYS_INFO	= 0x03
@@ -173,12 +189,13 @@ def decode_item_spec(item_bytes):
         raise AddressError(
             "item spec wrong size: %d, expected %d"
             % (len(item_bytes), ITEM_SPEC_SIZE))
-    # Single 12-byte unpack covers the whole spec: fixed header (bytes
-    # 0..8) plus the 3-byte address field (bytes 9..11). This replaces
-    # the old `struct.unpack(">BBBBHHB", item_bytes[:9])` + three index
-    # reads pattern, eliminating the 9-byte slice allocation per item.
+    # Pre-bound Struct.unpack over the full 12-byte spec. Batch 1
+    # already replaced the old 9-byte slice + index reads with a
+    # single struct.unpack; Batch 2 hoists the format into a
+    # module-level pre-bound Struct to skip the per-call global lookup
+    # of `struct.unpack`.
     (var_spec, rem_len, syntax, ts, count, db_num, area,
-     addr_hi, addr_mid, addr_lo) = struct.unpack(">BBBBHHBBBB", item_bytes)
+     addr_hi, addr_mid, addr_lo) = _ITEM_SPEC_UNPACK(item_bytes)
     if var_spec != VAR_SPEC:
         raise AddressError(
             "item spec var-spec must be 0x12, got 0x%02X" % var_spec)
@@ -189,7 +206,9 @@ def decode_item_spec(item_bytes):
         raise AddressError(
             "item spec syntax ID 0x%02X not supported (v1 = S7ANY 0x10 only)"
             % syntax)
-    width_bits = TRANSPORT_WIDTH_BITS.get(ts, 0)
+    # O(1) list index (ts is always 0..255 since it's a single unpacked
+    # byte). Replaces `TRANSPORT_WIDTH_BITS.get(ts, 0)` dict lookup.
+    width_bits = _TRANSPORT_WIDTH_BITS_LIST[ts]
     if width_bits == 0:
         raise AddressError(
             "item spec transport size 0x%02X not supported in v1" % ts)
@@ -205,10 +224,12 @@ def decode_item_spec(item_bytes):
             "item spec transport 0x%02X requires bit offset 0, got %d"
             % (ts, bit_offset))
 
-    return ItemSpec(
-        transport_size=ts, element_count=count, db_number=db_num,
-        area=area, byte_offset=byte_offset, bit_offset=bit_offset,
-        width_bits=width_bits)
+    # Positional ItemSpec(...) — must match __slots__ / __init__ order
+    # exactly: transport_size, element_count, db_number, area,
+    # byte_offset, bit_offset, width_bits. Saves the kwargs-parse
+    # overhead which is the dominant cost in __init__.
+    return ItemSpec(ts, count, db_num, area,
+                    byte_offset, bit_offset, width_bits)
 
 
 def response_transport(item):
@@ -242,7 +263,7 @@ def encode_data_item(return_code, transport, data_bytes, element_count,
     06_S7COMM_PROTOCOL_V1.md §Read Var Response.
     """
     if return_code != RC_SUCCESS:
-        return struct.pack(">BBH", return_code, transport, 0)
+        return _DATA_ITEM_HEADER_PACK(return_code, transport, 0)
 
     if transport == RSP_TS_BIT:
         length = element_count
@@ -252,4 +273,4 @@ def encode_data_item(return_code, transport, data_bytes, element_count,
     payload = data_bytes
     if not is_last and len(payload) % 2 == 1:
         payload = payload + b"\x00"
-    return struct.pack(">BBH", return_code, transport, length) + payload
+    return _DATA_ITEM_HEADER_PACK(return_code, transport, length) + payload

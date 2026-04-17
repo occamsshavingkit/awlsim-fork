@@ -387,5 +387,125 @@ class EncodeBoundaryTest(unittest.TestCase):
         self.assertIsInstance(resp_a, bytes)
 
 
+class ReadVarFastPathTest(unittest.TestCase):
+    """Batch 2: _read_one bytearray-slice fast path for aligned non-BIT.
+
+    The fast path must produce byte-for-byte identical payloads to the
+    fetchPyBytes fallback, and must reject out-of-range byte offsets
+    with RC_INVALID_ADDRESS (same as fetchPyBytes's AwlSimError).
+    """
+
+    def setUp(self):
+        self.session = S7Session()
+        self.cpu = FakeCPU()
+        self.cpu.flags.setDataBytes(bytearray(range(64)))
+        self.cpu.inputs.setDataBytes(bytearray((i + 128) & 0xFF for i in range(64)))
+        self.cpu.outputs.setDataBytes(bytearray((i + 200) & 0xFF for i in range(64)))
+
+    def _read(self, ts, area, byte_off, count=1):
+        items = [(ts, count, 0, area, byte_off, 0)]
+        pdu = encode_request(1, items)
+        resp = handle(self.session, pdu, self.cpu)
+        header, param, data = s7header.split(resp)
+        return data
+
+    def test_fast_path_byte_read_payload_matches_memory(self):
+        """BYTE read on AREA_FLAGS returns the exact memory byte."""
+        data = self._read(TS_BYTE, AREA_FLAGS, 5, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:5], bytes([5]))
+
+    def test_fast_path_word_read_payload_matches_memory(self):
+        """WORD read returns two consecutive bytes from the bytearray."""
+        data = self._read(TS_WORD, AREA_FLAGS, 10, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], bytes([10, 11]))
+
+    def test_fast_path_dword_read_payload_matches_memory(self):
+        """DWORD read returns four consecutive bytes."""
+        data = self._read(TS_DWORD, AREA_FLAGS, 16, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:8], bytes([16, 17, 18, 19]))
+
+    def test_fast_path_multi_element_byte_read(self):
+        """4-element BYTE read returns 4 consecutive bytes."""
+        data = self._read(TS_BYTE, AREA_FLAGS, 20, count=4)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:8], bytes([20, 21, 22, 23]))
+
+    def test_fast_path_area_inputs(self):
+        """Fast path works on AREA_INPUTS with its own bytearray."""
+        data = self._read(TS_WORD, AREA_INPUTS, 2, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], bytes([130, 131]))
+
+    def test_fast_path_area_outputs(self):
+        """Fast path works on AREA_OUTPUTS."""
+        data = self._read(TS_DWORD, AREA_OUTPUTS, 4, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:8], bytes([204, 205, 206, 207]))
+
+    def test_fast_path_byte_offset_out_of_range_returns_invalid_address(self):
+        """Byte offset past end of memory → RC_INVALID_ADDRESS (same as
+        fetchPyBytes fallback would return via AwlSimError)."""
+        data = self._read(TS_BYTE, AREA_FLAGS, 1000, count=1)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_fast_path_end_past_memory_returns_invalid_address(self):
+        """End of read past memory end → RC_INVALID_ADDRESS."""
+        # AREA_FLAGS has 64 bytes; read 4 bytes starting at 62 would need
+        # bytes 62-65 which exceeds the buffer.
+        data = self._read(TS_DWORD, AREA_FLAGS, 62, count=1)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_bit_read_still_uses_fetchPyBytes(self):
+        """TS_BIT reads bypass the fast path and use fetchPyBytes."""
+        # byte 5 = 0x05 = 0b00000101. Bit 0 = 1, bit 1 = 0, bit 2 = 1.
+        self.cpu.flags = AwlMemory(bytearray([0x05]))
+        for bit, expected in [(0, 1), (1, 0), (2, 1), (3, 0)]:
+            items = [(TS_BIT, 1, 0, AREA_FLAGS, 0, bit)]
+            pdu = encode_request(1, items)
+            resp = handle(self.session, pdu, self.cpu)
+            _, _, data = s7header.split(resp)
+            self.assertEqual(
+                data[0], RC_SUCCESS,
+                "bit %d: expected RC_SUCCESS, got 0x%02X" % (bit, data[0]))
+            # Bit payload is after the 4-byte data item header
+            self.assertEqual(
+                data[4:5], bytes([expected]),
+                "bit %d: expected value %d" % (bit, expected))
+
+    def test_fast_path_matches_fetchPyBytes_bytewise(self):
+        """For every supported transport × area combo, the fast-path
+        payload must be byte-for-byte identical to what fetchPyBytes
+        would return directly on the same memory."""
+        cases = [
+            (TS_BYTE,  AREA_FLAGS,  0, 8),
+            (TS_BYTE,  AREA_FLAGS,  7, 8),
+            (TS_WORD,  AREA_FLAGS,  0, 16),
+            (TS_WORD,  AREA_FLAGS, 14, 16),
+            (TS_DWORD, AREA_FLAGS,  0, 32),
+            (TS_DWORD, AREA_FLAGS, 28, 32),
+        ]
+        for ts, area, byte_off, total_bits in cases:
+            items = [(ts, 1, 0, area, byte_off, 0)]
+            pdu = encode_request(1, items)
+            resp = handle(self.session, pdu, self.cpu)
+            _, _, data = s7header.split(resp)
+            self.assertEqual(
+                data[0], RC_SUCCESS,
+                "ts=0x%02X byte_off=%d: got rc=0x%02X" % (ts, byte_off, data[0]))
+            mem_obj = {
+                AREA_FLAGS: self.cpu.flags,
+                AREA_INPUTS: self.cpu.inputs,
+                AREA_OUTPUTS: self.cpu.outputs,
+            }[area]
+            expected_payload = mem_obj.fetchPyBytes(byte_off, 0, total_bits)
+            self.assertEqual(
+                data[4:], expected_payload,
+                "ts=0x%02X byte_off=%d: fast-path payload differs "
+                "from fetchPyBytes" % (ts, byte_off))
+
+
 if __name__ == "__main__":
     unittest.main()

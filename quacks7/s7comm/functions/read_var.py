@@ -102,6 +102,26 @@ def _read_one(cpu, item):
         return address.RC_INVALID_ADDRESS, b""
     if total_bits % 8 != 0:
         return address.RC_DATA_TYPE_INCONSISTENT, b""
+
+    # Fast path for aligned, non-BIT, byte-multiple reads — the
+    # overwhelming majority of Read Var payloads (byte/word/dword
+    # starting at a byte boundary). Skips the fetchPyBytes chain
+    # (`fetch` → `make_AwlOffset` → `AwlMemoryObject` → asBytes) by
+    # slicing the memory's bytearray directly. getDataBytes() returns
+    # the raw bytearray in pure-Python (zero-copy). Falls through to
+    # fetchPyBytes for any path not matched (preserving the existing
+    # error semantics for unsupported backings).
+    byte_off = item.byte_offset
+    end = byte_off + (total_bits >> 3)
+    try:
+        raw = memory.getDataBytes()
+    except AttributeError:
+        raw = None
+    if raw is not None and isinstance(raw, (bytearray, bytes)):
+        if end > len(raw) or byte_off < 0:
+            return address.RC_INVALID_ADDRESS, b""
+        return address.RC_SUCCESS, bytes(raw[byte_off:end])
+
     try:
         data = memory.fetchPyBytes(item.byte_offset, 0, total_bits)
     except AwlSimError:
