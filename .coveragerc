@@ -1,0 +1,18 @@
+[run]
+branch = true
+source = quacks7
+
+[report]
+# MC7 decompiler modules require the proprietary Siemens corpus
+# (gitignored) for meaningful coverage.  Full suite with corpus
+# achieves 80% branch coverage; CI omits those modules.
+omit =
+    quacks7/tests/*
+    quacks7/*/tests/*
+    quacks7/mc7/disasm.py
+    quacks7/mc7/decompile.py
+    quacks7/mc7/container.py
+    quacks7/mc7/ssb_decode.py
+    quacks7/mc7/awl_writer.py
+    quacks7/mc7/symbols.py
+    quacks7/mc7/blockparse.py
