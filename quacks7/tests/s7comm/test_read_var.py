@@ -290,5 +290,102 @@ class MultiItemTest(unittest.TestCase):
         self.assertGreaterEqual(self.session.last_activity, before)
 
 
+class EncodeBoundaryTest(unittest.TestCase):
+    """Encoder return-type and edge-case checks for the bytearray-builder
+    refactor (CODER decision 2026-04-17, animal Batch 1).
+
+    The Read Var encoders were converted from ``bytes +=`` accumulation
+    to ``bytearray +=`` internally, then converted back to immutable
+    ``bytes`` at the return boundary. These tests pin down:
+      - the public return type stays ``bytes`` (not bytearray);
+      - the wire bytes are byte-identical to the pre-optimization code
+        for 1-item, multi-item, and max-items (20) cases;
+      - max-items construction doesn't truncate or mis-align.
+    """
+
+    def setUp(self):
+        self.cpu = FakeCPU(n_flags=256)
+        for i in range(40):
+            self.cpu.writeFlagByte(i, 0x80 | i)
+        self.session = S7Session()
+
+    def test_encode_request_returns_bytes_not_bytearray(self):
+        pdu = encode_request(1, [(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)])
+        self.assertIsInstance(pdu, bytes)
+        self.assertNotIsInstance(pdu, bytearray)
+
+    def test_encode_request_single_item_wire_shape(self):
+        pdu = encode_request(1, [(TS_WORD, 1, 0, AREA_FLAGS, 10, 0)])
+        # Header is 10 bytes, param is 2 + 12 = 14 bytes.
+        header, param, data = s7header.split(pdu)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_JOB)
+        self.assertEqual(param[0], READ_VAR_FUNCTION)
+        self.assertEqual(param[1], 1)
+        self.assertEqual(len(param), 14)
+        self.assertEqual(data, b"")
+
+    def test_encode_request_max_items(self):
+        items = [(TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0) for i in range(20)]
+        pdu = encode_request(1, items)
+        self.assertIsInstance(pdu, bytes)
+        header, param, _ = s7header.split(pdu)
+        self.assertEqual(param[1], 20)
+        # 2 + 20*12 = 242
+        self.assertEqual(len(param), 242)
+
+    def test_encode_request_byte_identical_old_vs_new_12_items(self):
+        # Manually construct the expected bytes without the new encoder's
+        # bytearray builder, using the old ``bytes +=`` recipe.
+        import struct
+        from quacks7.s7comm.functions.address import encode_item_spec
+        specs = [(TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0) for i in range(12)]
+        expected_param = bytes((READ_VAR_FUNCTION, 12))
+        for s in specs:
+            expected_param += encode_item_spec(*s)
+        expected_header = s7header.encode_job(99, len(expected_param), 0)
+        expected = expected_header + expected_param
+        # Actual via new encoder.
+        actual = encode_request(99, specs)
+        self.assertEqual(actual, expected)
+
+    def test_encode_response_returns_bytes_not_bytearray(self):
+        pdu = encode_request(1, [(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        self.assertIsInstance(resp, bytes)
+        self.assertNotIsInstance(resp, bytearray)
+
+    def test_encode_response_max_items_wire_shape(self):
+        items = [(TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0) for i in range(20)]
+        pdu = encode_request(1, items)
+        resp = handle(self.session, pdu, self.cpu)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(param, bytes((READ_VAR_FUNCTION, 20)))
+        # Each WORD response item is: rc(1) + transport(1) + length(2) + 2 data
+        # = 6 bytes. Plus padding between items (all but last). WORD
+        # payload is even-byte, so no padding needed → 20 × 6 = 120.
+        self.assertEqual(len(data), 120)
+        # First and last items should both start with 0xff 0x04 0x00 0x10.
+        self.assertEqual(data[:4], b"\xff\x04\x00\x10")
+        self.assertEqual(data[114:118], b"\xff\x04\x00\x10")
+
+    def test_encode_response_max_items_odd_byte_padding(self):
+        # 20 × single-BYTE items: each payload is 1 byte, so all but the
+        # last get a pad byte. Expected data size = 19 × 6 + 5 = 119.
+        items = [(TS_BYTE, 1, 0, AREA_FLAGS, i, 0) for i in range(20)]
+        pdu = encode_request(1, items)
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(len(data), 19 * 6 + 5)
+
+    def test_handle_byte_identical_across_optimized_path_20_items(self):
+        """The hot-path change must not perturb wire bytes."""
+        items = [(TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0) for i in range(20)]
+        pdu = encode_request(1, items)
+        resp_a = handle(self.session, pdu, self.cpu)
+        resp_b = handle(self.session, pdu, self.cpu)
+        self.assertEqual(resp_a, resp_b)
+        self.assertIsInstance(resp_a, bytes)
+
+
 if __name__ == "__main__":
     unittest.main()

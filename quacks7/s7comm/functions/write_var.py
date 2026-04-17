@@ -197,12 +197,15 @@ def encode_request(pdu_ref, items_with_data):
             "Write Var needs 1..%d items, got %d"
             % (MAX_ITEMS_PER_REQUEST, len(items_with_data)))
 
-    param = bytes((WRITE_VAR_FUNCTION, len(items_with_data)))
+    # Accumulate param + data in bytearrays to avoid O(N^2) bytes +=
+    # reallocation, then convert to immutable bytes at the return
+    # boundary (header + param + data concat).
+    param = bytearray((WRITE_VAR_FUNCTION, len(items_with_data)))
     for (spec, _payload) in items_with_data:
         ts, n, db, area, byte_off, bit_off = spec
         param += address.encode_item_spec(ts, n, db, area, byte_off, bit_off)
 
-    data = b""
+    data = bytearray()
     last = len(items_with_data) - 1
     for i, (spec, payload) in enumerate(items_with_data):
         ts = spec[0]
@@ -215,13 +218,13 @@ def encode_request(pdu_ref, items_with_data):
             length = len(payload) * 8
         # Request data items use return_code = 0x00 (reserved). Real
         # CPUs echo whatever the client sends here; we standardise on 0.
-        item = struct.pack(">BBH", 0x00, transport, length) + bytes(payload)
+        data += struct.pack(">BBH", 0x00, transport, length)
+        data += payload
         if i != last and len(payload) % 2 == 1:
-            item += b"\x00"
-        data += item
+            data += b"\x00"
 
     header = s7header.encode_job(pdu_ref, len(param), len(data))
-    return header + param + data
+    return header + bytes(param) + bytes(data)
 
 
 def encode_response(pdu_ref, return_codes):

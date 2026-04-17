@@ -202,5 +202,85 @@ class EncodeDataItemTest(unittest.TestCase):
         self.assertEqual(item, b"\x0a\x04\x00\x00")
 
 
+class DecodeItemSpecSingleUnpackTest(unittest.TestCase):
+    """Pins down the single-call struct.unpack refactor
+    (CODER decision 2026-04-17, animal Batch 1).
+
+    ``decode_item_spec`` used to do ``struct.unpack('>BBBBHHB',
+    item_bytes[:9])`` plus three index reads. After the optimization
+    it does a single ``struct.unpack('>BBBBHHBBBB', item_bytes)``
+    without slicing. These tests check that edge-case bit patterns
+    across the 24-bit address field decode identically: boundaries,
+    carries from one byte to the next, and the validation
+    ordering on malformed frames.
+    """
+
+    def test_address_byte_boundary_addresses(self):
+        # Addresses where each of the three address bytes is non-zero
+        # (0x15AB7F = 0b 00010101 10101011 01111111)
+        spec = bytearray(encode_item_spec(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0))
+        spec[9:12] = b"\x15\xAB\x7F"
+        # 24-bit addr = 0x15AB7F = 1420159; byte = 1420159 >> 3 = 177519,
+        # bit = 1420159 & 7 = 7. But TS_BYTE forbids bit != 0, so:
+        with self.assertRaises(AddressError):
+            decode_item_spec(bytes(spec))
+
+    def test_address_full_range_byte_boundary(self):
+        # Max byte offset for BYTE transport (bit must be 0):
+        # addr = 0x1FFFFF << 3 = well beyond 24-bit field, so pick
+        # a wire-realistic maximum: byte_offset = 2097151, bit = 0.
+        spec = encode_item_spec(
+            TS_BYTE, 1, 0, AREA_FLAGS, byte_offset=(1 << 21) - 1, bit_offset=0)
+        out = decode_item_spec(spec)
+        self.assertEqual(out.byte_offset, (1 << 21) - 1)
+        self.assertEqual(out.bit_offset, 0)
+
+    def test_address_byte_0_bit_0(self):
+        spec = encode_item_spec(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)
+        out = decode_item_spec(spec)
+        self.assertEqual(out.byte_offset, 0)
+        self.assertEqual(out.bit_offset, 0)
+
+    def test_every_bit_offset_roundtrip_for_bit_transport(self):
+        for bit in range(8):
+            spec = encode_item_spec(TS_BIT, 1, 0, AREA_FLAGS, 100, bit)
+            out = decode_item_spec(spec)
+            self.assertEqual(out.bit_offset, bit)
+            self.assertEqual(out.byte_offset, 100)
+
+    def test_rejects_all_but_correct_length(self):
+        good = encode_item_spec(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0)
+        for bad_len in (0, 1, 8, 9, 10, 11, 13, 14, 24):
+            padded = good + b"\x00" * max(0, bad_len - len(good))
+            truncated = good[:bad_len] if bad_len <= len(good) else padded
+            with self.assertRaises(AddressError):
+                decode_item_spec(truncated[:bad_len])
+
+    def test_validation_order_var_spec_before_syntax(self):
+        # Confirm the refactor didn't accidentally reorder the validation:
+        # a frame with both wrong var_spec AND wrong syntax should trip
+        # the var_spec check first (its message mentions 0x12).
+        bad = bytearray(encode_item_spec(TS_BYTE, 1, 0, AREA_FLAGS, 0, 0))
+        bad[0] = 0xFF
+        bad[2] = 0xFF
+        with self.assertRaisesRegex(AddressError, "var-spec"):
+            decode_item_spec(bytes(bad))
+
+    def test_high_db_number_roundtrip(self):
+        # DB number is 16-bit big-endian at offset 6..8, same unpack slot.
+        spec = encode_item_spec(TS_WORD, 3, 65535, AREA_DB, 1000, 0)
+        out = decode_item_spec(spec)
+        self.assertEqual(out.db_number, 65535)
+        self.assertEqual(out.element_count, 3)
+        self.assertEqual(out.byte_offset, 1000)
+
+    def test_high_element_count_roundtrip(self):
+        spec = encode_item_spec(TS_BYTE, 0xFFFF, 0, AREA_FLAGS, 0, 0)
+        out = decode_item_spec(spec)
+        self.assertEqual(out.element_count, 0xFFFF)
+        # total_bits = 0xFFFF * 8 = 524280
+        self.assertEqual(out.total_bits, 0xFFFF * 8)
+
+
 if __name__ == "__main__":
     unittest.main()

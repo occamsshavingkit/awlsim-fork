@@ -173,8 +173,12 @@ def decode_item_spec(item_bytes):
         raise AddressError(
             "item spec wrong size: %d, expected %d"
             % (len(item_bytes), ITEM_SPEC_SIZE))
-    var_spec, rem_len, syntax, ts, count, db_num, area = struct.unpack(
-        ">BBBBHHB", item_bytes[:9])
+    # Single 12-byte unpack covers the whole spec: fixed header (bytes
+    # 0..8) plus the 3-byte address field (bytes 9..11). This replaces
+    # the old `struct.unpack(">BBBBHHB", item_bytes[:9])` + three index
+    # reads pattern, eliminating the 9-byte slice allocation per item.
+    (var_spec, rem_len, syntax, ts, count, db_num, area,
+     addr_hi, addr_mid, addr_lo) = struct.unpack(">BBBBHHBBBB", item_bytes)
     if var_spec != VAR_SPEC:
         raise AddressError(
             "item spec var-spec must be 0x12, got 0x%02X" % var_spec)
@@ -190,7 +194,7 @@ def decode_item_spec(item_bytes):
         raise AddressError(
             "item spec transport size 0x%02X not supported in v1" % ts)
 
-    addr = (item_bytes[9] << 16) | (item_bytes[10] << 8) | item_bytes[11]
+    addr = (addr_hi << 16) | (addr_mid << 8) | addr_lo
     byte_offset = addr >> 3
     bit_offset = addr & 0x07
 

@@ -211,5 +211,122 @@ class MultiItemTest(unittest.TestCase):
         self.assertEqual(cpu.flags.getDataBytes()[1], 0x22)
 
 
+class EncodeBoundaryTest(unittest.TestCase):
+    """Encoder return-type and edge-case checks for the bytearray-builder
+    refactor (CODER decision 2026-04-17, animal Batch 1).
+
+    Write Var's ``encode_request`` was converted from ``bytes +=``
+    accumulation to ``bytearray +=`` internally, then converted back to
+    immutable ``bytes`` at the return boundary. These tests pin down:
+      - the public return type stays ``bytes`` (not bytearray);
+      - 1-item and max-items (20) round-trip correctly;
+      - odd-byte payloads are padded identically to the pre-optimization
+        implementation.
+    """
+
+    def setUp(self):
+        self.cpu = FakeCPU(n_flags=256)
+        self.cpu.addDB(1, byte_count=128)
+        self.session = S7Session()
+
+    def test_encode_request_returns_bytes_not_bytearray(self):
+        pdu = encode_request(1, [
+            ((TS_BYTE, 1, 0, AREA_FLAGS, 0, 0), b"\x42"),
+        ])
+        self.assertIsInstance(pdu, bytes)
+        self.assertNotIsInstance(pdu, bytearray)
+
+    def test_encode_request_single_item_wire_shape(self):
+        pdu = encode_request(1, [
+            ((TS_WORD, 1, 0, AREA_FLAGS, 10, 0), b"\x12\x34"),
+        ])
+        header, param, data = s7header.split(pdu)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_JOB)
+        self.assertEqual(param[0], WRITE_VAR_FUNCTION)
+        self.assertEqual(param[1], 1)
+        # 2 + 1*12 = 14-byte param
+        self.assertEqual(len(param), 14)
+        # Data for 1 WORD item is: rc(1) + transport(1) + length(2) + 2 data
+        # = 6 bytes. Last item → no pad.
+        self.assertEqual(len(data), 6)
+        self.assertEqual(data, b"\x00\x04\x00\x10\x12\x34")
+
+    def test_encode_request_max_items(self):
+        items = [
+            ((TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0), bytes((i, i ^ 0xA5)))
+            for i in range(20)
+        ]
+        pdu = encode_request(1, items)
+        self.assertIsInstance(pdu, bytes)
+        _, param, data = s7header.split(pdu)
+        self.assertEqual(param[1], 20)
+        self.assertEqual(len(param), 2 + 20 * 12)
+        # 20 WORD payloads × (4 header + 2 data) = 120 bytes, no pad.
+        self.assertEqual(len(data), 120)
+
+    def test_encode_request_odd_payload_padded_except_last(self):
+        # Two BYTE items: first should be padded, second not.
+        items = [
+            ((TS_BYTE, 1, 0, AREA_FLAGS, 0, 0), b"\xaa"),
+            ((TS_BYTE, 1, 0, AREA_FLAGS, 1, 0), b"\xbb"),
+        ]
+        pdu = encode_request(1, items)
+        _, _, data = s7header.split(pdu)
+        # Item1: rc(1) + ts(1) + len(2=0x0008) + data(1) + pad(1) = 6
+        # Item2: rc(1) + ts(1) + len(2=0x0008) + data(1)          = 5
+        # Total: 11 bytes
+        self.assertEqual(len(data), 11)
+        self.assertEqual(
+            data,
+            b"\x00\x04\x00\x08\xaa\x00\x00\x04\x00\x08\xbb")
+
+    def test_encode_request_byte_identical_old_vs_new_12_items(self):
+        # Reconstruct the expected PDU via the old ``bytes +=`` pattern
+        # to ensure the bytearray builder produces identical wire bytes.
+        import struct
+        from quacks7.s7comm.functions.address import (
+            encode_item_spec, RSP_TS_BYTE_WORD_DWORD,
+        )
+        specs = [
+            ((TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0), bytes((i, i + 1)))
+            for i in range(12)
+        ]
+        param = bytes((WRITE_VAR_FUNCTION, 12))
+        for (spec, _) in specs:
+            ts, n, db, area, byte_off, bit_off = spec
+            param += encode_item_spec(ts, n, db, area, byte_off, bit_off)
+        data = b""
+        last = len(specs) - 1
+        for i, (spec, payload) in enumerate(specs):
+            length = len(payload) * 8
+            item = (
+                struct.pack(">BBH", 0x00, RSP_TS_BYTE_WORD_DWORD, length)
+                + bytes(payload))
+            if i != last and len(payload) % 2 == 1:
+                item += b"\x00"
+            data += item
+        expected = s7header.encode_job(7, len(param), len(data)) + param + data
+        actual = encode_request(7, specs)
+        self.assertEqual(actual, expected)
+
+    def test_round_trip_via_decode_then_handle(self):
+        """Encode → handle → decode round trip still lands the correct
+        bytes in CPU memory. This protects against the bytearray/bytes
+        conversion at the boundary silently corrupting payloads."""
+        items = [
+            ((TS_WORD, 1, 0, AREA_FLAGS, i * 2, 0), bytes((i, 0xFF - i)))
+            for i in range(10)
+        ]
+        pdu = encode_request(0, items)
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data, bytes((RC_SUCCESS,) * 10))
+        for i in range(10):
+            self.assertEqual(
+                self.cpu.flags.getDataBytes()[i * 2], i)
+            self.assertEqual(
+                self.cpu.flags.getDataBytes()[i * 2 + 1], 0xFF - i)
+
+
 if __name__ == "__main__":
     unittest.main()

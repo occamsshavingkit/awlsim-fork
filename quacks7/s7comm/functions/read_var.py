@@ -83,7 +83,9 @@ def _read_one(cpu, item):
     if rc != address.RC_SUCCESS:
         return rc, b""
 
-    total_bits = item.total_bits
+    # Inline ItemSpec.total_bits: avoids Python property-call overhead
+    # per item. Matches ItemSpec.total_bits definition in address.py.
+    total_bits = item.width_bits * item.element_count
     if total_bits <= 0:
         return address.RC_INVALID_ADDRESS, b""
 
@@ -157,12 +159,14 @@ def encode_request(pdu_ref, items):
         raise ReadVarError(
             "Read Var needs 1..%d items, got %d"
             % (MAX_ITEMS_PER_REQUEST, len(items)))
-    param = bytes((READ_VAR_FUNCTION, len(items)))
+    # Accumulate into a bytearray to avoid O(N^2) bytes += reallocation.
+    # Converted to immutable bytes at the return boundary.
+    param = bytearray((READ_VAR_FUNCTION, len(items)))
     for t in items:
         ts, n, db, area, byte_off, bit_off = t
         param += address.encode_item_spec(ts, n, db, area, byte_off, bit_off)
     header = s7header.encode_job(pdu_ref, len(param), 0)
-    return header + param
+    return header + bytes(param)
 
 
 def encode_response(pdu_ref, results):
@@ -174,17 +178,27 @@ def encode_response(pdu_ref, results):
     """
     if not results:
         raise ReadVarError("encode_response: no results")
+    # Fixed-size param (2 bytes) — no loop, plain bytes is fine.
     param = bytes((READ_VAR_FUNCTION, len(results)))
-    data = b""
+    # Variable-size data section: accumulate into bytearray to avoid
+    # quadratic `bytes +=` reallocation, then convert once at the end.
+    # Inline response_transport(): only two cases, BIT vs everything
+    # else. Saves a function call per item (hot at 20 items × thousands
+    # of requests/sec).
+    data = bytearray()
     last_index = len(results) - 1
+    _TS_BIT = address.TS_BIT
+    _RSP_TS_BIT = address.RSP_TS_BIT
+    _RSP_TS_BWD = address.RSP_TS_BYTE_WORD_DWORD
     for i, (item, rc, payload) in enumerate(results):
-        transport = address.response_transport(item)
+        transport = (_RSP_TS_BIT if item.transport_size == _TS_BIT
+                     else _RSP_TS_BWD)
         data += address.encode_data_item(
             return_code=rc, transport=transport,
             data_bytes=payload, element_count=item.element_count,
             is_last=(i == last_index))
     header = s7header.encode_ack_data(pdu_ref, len(param), len(data))
-    return header + param + data
+    return header + param + bytes(data)
 
 
 def handle(session, request_pdu, cpu):

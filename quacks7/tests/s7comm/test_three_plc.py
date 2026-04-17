@@ -302,5 +302,55 @@ class ThreePLCTest(unittest.TestCase):
         self.assertEqual(self.remote_cpus[2].flags._buf[1], 0xBB)
 
 
+    def test_60s_wall_clock_sustained(self):
+        """Criterion 10: three instances exchange data for 60 seconds."""
+        duration = 60  # seconds
+        start = time.time()
+        cycles = 0
+        errors = 0
+
+        while time.time() - start < duration:
+            for i in range(3):
+                local = _LocalCpu(self.mgrs[i])
+                val = (cycles + i) & 0xFF
+                local.flags._buf[0] = val
+
+                for j in range(3):
+                    if i == j:
+                        continue
+
+                    # PUT
+                    put = _SFBHarness(SFB15, local)
+                    put.trigger(
+                        ID=j + 1, ADDR_DB=0, ADDR_AREA=address.AREA_FLAGS,
+                        ADDR_START=i * 4, ADDR_LEN=1, SD_1=(0 << 16) | 0,
+                    )
+                    if put.get_field("ERROR"):
+                        errors += 1
+                        continue
+
+                    # GET + verify
+                    get = _SFBHarness(SFB14, local)
+                    get.trigger(
+                        ID=j + 1, ADDR_DB=0, ADDR_AREA=address.AREA_FLAGS,
+                        ADDR_START=i * 4, ADDR_LEN=1, RD_1=(0 << 16) | 100,
+                    )
+                    if get.get_field("ERROR"):
+                        errors += 1
+                        continue
+
+                    readback = local.flags._buf[100]
+                    if readback != val:
+                        errors += 1
+
+            cycles += 1
+
+        elapsed = time.time() - start
+        self.assertGreaterEqual(elapsed, 59.0,
+                                f"Only ran {elapsed:.1f}s, need >= 59s")
+        self.assertEqual(errors, 0,
+                         f"{errors} errors in {cycles} cycles over {elapsed:.1f}s")
+
+
 if __name__ == "__main__":
     unittest.main()
