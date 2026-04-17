@@ -50,7 +50,7 @@ class DisassembledInsn:
 # ---------------------------------------------------------------------------
 
 AREA_CODES = {
-    0x00: ("P",  "PIB", "PIW", "PID"),   # Peripheral
+    0x00: ("PE", "PEB", "PEW", "PED"),   # Peripheral input (default)
     0x01: ("E",  "EB",  "EW",  "ED"),    # Input (Eingang)
     0x02: ("A",  "AB",  "AW",  "AD"),    # Output (Ausgang)
     0x03: ("M",  "MB",  "MW",  "MD"),    # Merker (flags)
@@ -61,29 +61,43 @@ AREA_CODES = {
 }
 
 
-def _area_bit(area_code: int, byte_addr: int, bit: int) -> str:
-    """Format a bit address like 'M 10.3' or 'E 0.0'."""
+# Write mnemonics -- periphery output uses PA* instead of PE*
+_WRITE_MNEMONICS = frozenset({"=", "S", "R", "T"})
+
+
+def _area_bit(area_code: int, byte_addr: int, bit: int, mnem: str = "") -> str:
+    """Format a bit address like 'M 10.3' or 'E 0.0'.
+    For periphery (area 0x00), uses PE for reads and PA for writes."""
+    if area_code == 0x00:
+        prefix = "PA" if mnem in _WRITE_MNEMONICS else "PE"
+        return f"{prefix} {byte_addr}.{bit}"
     names = AREA_CODES.get(area_code)
     if not names:
         return f"?AREA{area_code} {byte_addr}.{bit}"
     return f"{names[0]} {byte_addr}.{bit}"
 
 
-def _area_byte(area_code: int, byte_addr: int) -> str:
+def _area_byte(area_code: int, byte_addr: int, mnem: str = "") -> str:
+    if area_code == 0x00:
+        return f"{'PAB' if mnem in _WRITE_MNEMONICS else 'PEB'} {byte_addr}"
     names = AREA_CODES.get(area_code)
     if not names:
         return f"?AREA{area_code}B {byte_addr}"
     return f"{names[1]} {byte_addr}"
 
 
-def _area_word(area_code: int, byte_addr: int) -> str:
+def _area_word(area_code: int, byte_addr: int, mnem: str = "") -> str:
+    if area_code == 0x00:
+        return f"{'PAW' if mnem in _WRITE_MNEMONICS else 'PEW'} {byte_addr}"
     names = AREA_CODES.get(area_code)
     if not names:
         return f"?AREA{area_code}W {byte_addr}"
     return f"{names[2]} {byte_addr}"
 
 
-def _area_dword(area_code: int, byte_addr: int) -> str:
+def _area_dword(area_code: int, byte_addr: int, mnem: str = "") -> str:
+    if area_code == 0x00:
+        return f"{'PAD' if mnem in _WRITE_MNEMONICS else 'PED'} {byte_addr}"
     names = AREA_CODES.get(area_code)
     if not names:
         return f"?AREA{area_code}D {byte_addr}"
@@ -171,10 +185,14 @@ _MEM_BYTE_OPS = {
 # Jump instruction opcodes (4 bytes: opcode + 0x00 + signed-16-offset)
 # ---------------------------------------------------------------------------
 _JUMP_OPS = {
-    # In the 0x70 range, subtype in byte[1]
+    # In the 0x70 range, subtype in byte[1].  4-byte encoding:
+    # 0x70 [subtype] [offset_hi] [offset_lo]
+    # Note: 0x70 0x02 is SSI 2 (shift signed integer right by 2),
+    # NOT LOOP.  LOOP is at 0x12.  The 0x70 prefix is shared between
+    # jump instructions (subtypes listed here) and SSI n (all other
+    # subtype values, decoded as 2-byte instructions).
     0x00: "SPA",    # JU  - unconditional jump
     0x01: "SPL",    # JL  - jump list
-    0x02: "LOOP",   # LOOP
     0x03: "SPB",    # JC  - jump if RLO=1
     0x04: "SPBN",   # JCN - jump if RLO=0
     0x05: "SPBB",   # JCB - jump if RLO=1, save RLO in BR
@@ -190,6 +208,7 @@ _JUMP_OPS = {
     0x0F: "SPPZ",   # JPZ - jump if result>=0
     0x10: "SPMZ",   # JMZ - jump if result<=0
     0x11: "SPU",    # JUO - jump if unordered
+    0x12: "LOOP",   # LOOP - decrement ACCU1 low word, jump if non-zero
 }
 
 
@@ -581,10 +600,12 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
     b1 = data[pos + 1] if pos + 1 < length else 0
 
     # -----------------------------------------------------------------------
-    # 0x00: NOP 0 / NOP 1
+    # 0x00 0x00: NOP 0; 0x00 0x01..0xFF: BLD n (display instructions)
     # -----------------------------------------------------------------------
     if b0 == 0x00:
-        return DisassembledInsn(0, b"", "NOP", str(b1)), 2
+        if b1 == 0x00:
+            return DisassembledInsn(0, b"", "NOP", "0"), 2
+        return DisassembledInsn(0, b"", "BLD", str(b1)), 2
 
     # -----------------------------------------------------------------------
     # Bit logic on M area: 0x80..0xB7
@@ -832,10 +853,6 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", ">=R", ""), 2
         elif b1 == 0x05:
             return DisassembledInsn(0, b"", "<=R", ""), 2
-        # Extended comparison ops (0x31 0x40+ = 4-byte with operand)
-        elif b1 == 0x40 and pos + 3 < length:
-            val16 = struct.unpack_from(">H", data, pos + 2)[0]
-            return DisassembledInsn(0, b"", "==R", f"W#16#{val16:04X}"), 4
         elif b1 == 0x5F:
             return DisassembledInsn(0, b"", "<=R", ""), 2
 
@@ -871,7 +888,14 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             if b1 == 0x01:
                 return DisassembledInsn(0, b"", "L", f"W#16#{val16:04X}"), 4
             elif b1 == 0x02:
-                return DisassembledInsn(0, b"", "L", f"C#{val16}"), 4
+                # Counter constant — BCD encoded (3 digits, 0-999)
+                d0 = val16 & 0x0F
+                d1 = (val16 >> 4) & 0x0F
+                d2 = (val16 >> 8) & 0x0F
+                if d0 <= 9 and d1 <= 9 and d2 <= 9 and (val16 >> 12) == 0:
+                    cval = d2 * 100 + d1 * 10 + d0
+                    return DisassembledInsn(0, b"", "L", f"C#{cval}"), 4
+                return DisassembledInsn(0, b"", "L", f"W#16#{val16:04X}"), 4
             elif b1 == 0x03:
                 # Signed 16-bit integer
                 signed_val = struct.unpack_from(">h", data, pos + 2)[0]
@@ -913,14 +937,14 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
                 real_val = struct.unpack_from(">f", data, pos + 2)[0]
                 return DisassembledInsn(0, b"", "L", f"{real_val:.6e}"), 6
             elif b1 == 0x04:
-                # L TOD (time of day)
-                return DisassembledInsn(0, b"", "L", f"TOD#???"), 6
+                # L TOD (time of day) — emit as raw dword to avoid parse errors
+                return DisassembledInsn(0, b"", "L", f"DW#16#{val32:08X}"), 6
             elif b1 == 0x05:
                 # L T# time duration
                 return DisassembledInsn(0, b"", "L", _format_time_duration(val32)), 6
             elif b1 == 0x06:
-                # L D# date
-                return DisassembledInsn(0, b"", "L", f"D#???"), 6
+                # L D# date — emit as raw dword to avoid parse errors
+                return DisassembledInsn(0, b"", "L", f"DW#16#{val32:08X}"), 6
             elif b1 == 0x07:
                 return DisassembledInsn(0, b"", "UD", f"DW#16#{val32:08X}"), 6
             elif b1 == 0x08:
@@ -941,9 +965,14 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             if pos + 3 < length:
                 offset = struct.unpack_from(">h", data, pos + 2)[0]
                 mnem = _JUMP_OPS[b1]
-                # offset is in bytes from start of this instruction
-                target = pos + offset
-                return DisassembledInsn(0, b"", mnem, f"M{target:03X}"), 4
+                # offset is in words (2-byte units) from start of this instruction
+                target = pos + offset * 2
+                return DisassembledInsn(0, b"", mnem, f"${target:04X}"), 4
+        # SSI n -- shift signed integer (word) right by n bits (2-byte)
+        # 0x70 is shared: jump subtypes are in _JUMP_OPS above;
+        # everything else is SSI with immediate shift count.
+        if b1 < 0x10 and b1 not in _JUMP_OPS:
+            return DisassembledInsn(0, b"", "SSI", str(b1)), 2
         # TAK, L STW, T STW etc
         if b1 == 0x40:
             return DisassembledInsn(0, b"", "TAK", ""), 2
@@ -967,9 +996,11 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
     # -----------------------------------------------------------------------
     if b0 == 0x79:
         op_code = b1
-        # BLD with 16-bit operand
+        # BLD with 16-bit operand (awlsim treats BLD as signed 16-bit, max 32767)
         if op_code == 0x00 and pos + 3 < length:
             operand_word = struct.unpack_from(">H", data, pos + 2)[0]
+            if operand_word > 32767:
+                return DisassembledInsn(0, b"", "NOP", "0"), 4
             return DisassembledInsn(0, b"", "BLD", str(operand_word)), 4
         mnem = _BITOP_79.get(op_code)
         if mnem and pos + 3 < length:
@@ -977,7 +1008,7 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             area_code = (operand_word >> 12) & 0x07
             byte_addr = (operand_word >> 3) & 0x1FF
             bit_n = operand_word & 0x07
-            return DisassembledInsn(0, b"", mnem, _area_bit(area_code, byte_addr, bit_n)), 4
+            return DisassembledInsn(0, b"", mnem, _area_bit(area_code, byte_addr, bit_n, mnem)), 4
 
     # -----------------------------------------------------------------------
     # 0x7E xx xx xx -- Area-internal byte/word/dword load/transfer (4-byte)
@@ -990,11 +1021,11 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             area_code = (operand_word >> 12) & 0x07
             byte_addr = operand_word & 0x0FFF
             if width == 1:
-                return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr)), 4
+                return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr, mnem)), 4
             elif width == 2:
-                return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr)), 4
+                return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr, mnem)), 4
             else:
-                return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr)), 4
+                return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr, mnem)), 4
 
     # -----------------------------------------------------------------------
     # 0xBA / 0xBB -- Parenthetical bit operations: U( , O(, etc.
@@ -1177,8 +1208,8 @@ def _format_pointer(val32: int) -> str:
         0x81: "E",
         0x82: "A",
         0x83: "M",
-        0x84: "DB",
-        0x85: "DI",
+        0x84: "DBX",
+        0x85: "DIX",
         0x86: "L",
         0x87: "V",
     }
@@ -1211,8 +1242,10 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
     byte_addr = (operand_word >> 3) & 0x1FF
     bit_n = operand_word & 0x07
 
-    # BLD (program display, extended)
+    # BLD (program display, extended — clamp to signed 16-bit range)
     if b1 == 0x00:
+        if operand_word > 32767:
+            return DisassembledInsn(0, b"", "NOP", "0"), 4
         return DisassembledInsn(0, b"", "BLD", str(operand_word)), 4
 
     # Bit operations
@@ -1222,7 +1255,8 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         0x09: "=",   0x0A: "FP",  0x0B: "FN",
     }
     if b1 in bit_ops:
-        return DisassembledInsn(0, b"", bit_ops[b1], _area_bit(area_code, byte_addr, bit_n)), 4
+        m = bit_ops[b1]
+        return DisassembledInsn(0, b"", m, _area_bit(area_code, byte_addr, bit_n, m)), 4
 
     # Byte/Word/DWord load/transfer
     byte_addr_full = operand_word & 0x0FFF
@@ -1234,11 +1268,11 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
     if b1 in bwd_ops:
         mnem, width = bwd_ops[b1]
         if width == 1:
-            return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr_full)), 4
+            return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr_full, mnem)), 4
         elif width == 2:
-            return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr_full)), 4
+            return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr_full, mnem)), 4
         else:
-            return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full)), 4
+            return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full, mnem)), 4
 
     # Extended bit operations (0x40..0x4A, 0x58..0x62, 0x68..0x72, 0x78..0x82)
     ext_bit_ops = {
@@ -1256,7 +1290,8 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         0x80: "=",   0x81: "FP",  0x82: "FN",
     }
     if b1 in ext_bit_ops:
-        return DisassembledInsn(0, b"", ext_bit_ops[b1], _area_bit(area_code, byte_addr, bit_n)), 4
+        m = ext_bit_ops[b1]
+        return DisassembledInsn(0, b"", m, _area_bit(area_code, byte_addr, bit_n, m)), 4
 
     # Extended byte/word/dword operations
     ext_bwd_ops = {
@@ -1272,11 +1307,11 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
     if b1 in ext_bwd_ops:
         mnem, width = ext_bwd_ops[b1]
         if width == 1:
-            return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr_full)), 4
+            return DisassembledInsn(0, b"", mnem, _area_byte(area_code, byte_addr_full, mnem)), 4
         elif width == 2:
-            return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr_full)), 4
+            return DisassembledInsn(0, b"", mnem, _area_word(area_code, byte_addr_full, mnem)), 4
         else:
-            return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full)), 4
+            return DisassembledInsn(0, b"", mnem, _area_dword(area_code, byte_addr_full, mnem)), 4
 
     # Extended bit ops (0xC0..0xCA range with AR-based area)
     ext_bit_ops2 = {
@@ -1285,7 +1320,8 @@ def _decode_fb_extended(data: bytes, pos: int, length: int) -> Optional[Tuple[Di
         0xC8: "=",   0xC9: "FP",  0xCA: "FN",
     }
     if b1 in ext_bit_ops2:
-        return DisassembledInsn(0, b"", ext_bit_ops2[b1], _area_bit(area_code, byte_addr, bit_n)), 4
+        m = ext_bit_ops2[b1]
+        return DisassembledInsn(0, b"", m, _area_bit(area_code, byte_addr, bit_n, m)), 4
 
     return None
 
@@ -2035,29 +2071,33 @@ def _decode_01_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
     elif b1 == 0xB7:
         return DisassembledInsn(0, b"", "O", ""), 2
 
-    # Extended 4-byte forms: shift/rotate with count operand
+    # Extended 4-byte forms: shift/rotate with count operand.
+    # Sanity check: word ops max 15, dword ops max 31, INC/DEC max 255.
+    # Values outside these ranges indicate the bytes are not actually
+    # shift/rotate instructions (misidentification — likely a 2-byte
+    # 0x01 xx instruction followed by unrelated bytes).
     if pos + 3 < length:
         val16 = struct.unpack_from(">H", data, pos + 2)[0]
-        if b1 == 0x30:
+        if b1 == 0x30 and val16 <= 15:
             return DisassembledInsn(0, b"", "SLW", str(val16)), 4
-        elif b1 == 0x31:
+        elif b1 == 0x31 and val16 <= 15:
             return DisassembledInsn(0, b"", "SRW", str(val16)), 4
-        elif b1 == 0x32:
+        elif b1 == 0x32 and val16 <= 31:
             return DisassembledInsn(0, b"", "SLD", str(val16)), 4
-        elif b1 == 0x33:
+        elif b1 == 0x33 and val16 <= 31:
             return DisassembledInsn(0, b"", "SRD", str(val16)), 4
-        elif b1 == 0x34:
+        elif b1 == 0x34 and val16 <= 15:
             return DisassembledInsn(0, b"", "SSI", str(val16)), 4
-        elif b1 == 0x35:
+        elif b1 == 0x35 and val16 <= 31:
             return DisassembledInsn(0, b"", "SSD", str(val16)), 4
-        elif b1 == 0x36:
+        elif b1 == 0x36 and val16 <= 31:
             return DisassembledInsn(0, b"", "RLD", str(val16)), 4
-        elif b1 == 0x37:
+        elif b1 == 0x37 and val16 <= 31:
             return DisassembledInsn(0, b"", "RRD", str(val16)), 4
         # INC/DEC extended
-        elif b1 == 0x40:
+        elif b1 == 0x40 and val16 <= 255:
             return DisassembledInsn(0, b"", "INC", str(val16)), 4
-        elif b1 == 0x41:
+        elif b1 == 0x41 and val16 <= 255:
             return DisassembledInsn(0, b"", "DEC", str(val16)), 4
         # + (add constant to ACCU1)
         elif b1 == 0x44:
@@ -2067,6 +2107,8 @@ def _decode_01_misc(data: bytes, pos: int, length: int) -> Optional[Tuple[Disass
             signed_val = struct.unpack_from(">h", data, pos + 2)[0]
             return DisassembledInsn(0, b"", "+", str(signed_val)), 4
         elif b1 == 0x47:
+            if val16 > 32767:
+                return DisassembledInsn(0, b"", "NOP", "0"), 4
             return DisassembledInsn(0, b"", "BLD", str(val16)), 4
 
     return None
@@ -2209,9 +2251,16 @@ def assign_labels(insns: List[DisassembledInsn]) -> dict:
     """
     Scan for jump targets and assign symbolic labels.
     Returns a dict mapping byte offset -> label string.
+
+    Only assigns labels for targets that land on actual instruction
+    boundaries.  Jumps to non-boundary offsets keep their raw $XXXX
+    operand and are emitted as NOP 0 with a comment by the AWL writer.
     """
     label_map = {}
     label_count = 0
+
+    # Build set of instruction offsets for boundary check
+    insn_offsets = {insn.offset for insn in insns}
 
     # Collect all jump targets
     jump_mnemonics = {
@@ -2221,22 +2270,29 @@ def assign_labels(insns: List[DisassembledInsn]) -> dict:
     }
 
     for insn in insns:
-        if insn.mnemonic in jump_mnemonics and insn.operand.startswith("M"):
+        if insn.mnemonic in jump_mnemonics and insn.operand.startswith("$"):
             try:
                 target = int(insn.operand[1:], 16)
-                if target not in label_map:
+                # Only assign a label if target is a valid instruction boundary
+                if target in insn_offsets and target not in label_map:
                     label_map[target] = f"M{label_count:03d}"
                     label_count += 1
             except ValueError:
                 pass
 
-    # Update jump operands to use labels
+    # Update jump operands to use labels (only for valid targets)
     for insn in insns:
-        if insn.mnemonic in jump_mnemonics and insn.operand.startswith("M"):
+        if insn.mnemonic in jump_mnemonics and insn.operand.startswith("$"):
             try:
                 target = int(insn.operand[1:], 16)
                 if target in label_map:
                     insn.operand = label_map[target]
+                else:
+                    # Target doesn't land on instruction boundary —
+                    # convert to NOP to avoid parse errors
+                    insn.comment = f"jump to non-boundary 0x{target:04X}"
+                    insn.mnemonic = "NOP"
+                    insn.operand = "0"
             except ValueError:
                 pass
 

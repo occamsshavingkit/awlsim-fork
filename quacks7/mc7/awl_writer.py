@@ -93,6 +93,11 @@ def block_to_awl(block: ParsedBlock,
         # Skip block types we can't emit (VAT, etc.)
         return ""
 
+    # SFC/SFB are firmware system blocks — not user-authored AWL.
+    # awlsim implements them natively, so skip.
+    if bt in (BlockType.SFC, BlockType.SFB):
+        return ""
+
     # If original source text is available and requested, use it directly.
     # The source text is the complete AWL block definition as originally
     # authored in Step 7.
@@ -299,20 +304,20 @@ def write_block_to_file(block: ParsedBlock, output_dir: str,
 
 def write_symbol_table(symbol_table: SymbolTable, output_dir: str) -> str:
     """
-    Write the symbol table in Siemens .asc format.
+    Write the symbol table in Siemens ASC format (fixed-width, 130 chars/line).
 
-    Format: tab-separated fields:
-        "SYMBOLIC_NAME"\t"ABSOLUTE_ADDRESS"\t"DATA_TYPE"\t"COMMENT"
+    Format per line:  "126," + NAME(24) + ADDR(12) + TYPE(10) + COMMENT(80)
+    This is the native format that awlsim's SymTabParser_ASC expects.
     """
     os.makedirs(output_dir, exist_ok=True)
     filepath = os.path.join(output_dir, "symbols.asc")
 
-    with open(filepath, "w", encoding="utf-8") as f:
+    with open(filepath, "w", encoding="latin-1") as f:
         for entry in symbol_table.entries:
-            name = entry.name or ""
-            operand = (entry.operand or "").strip()
-            dtype = entry.data_type or ""
-            comment = entry.comment or ""
-            f.write(f'"{name}"\t"{operand}"\t"{dtype}"\t"{comment}"\n')
+            name = (entry.name or "")[:24].ljust(24)
+            operand = ((entry.operand or "").strip())[:12].ljust(12)
+            dtype = (entry.data_type or "")[:10].ljust(10)
+            comment = (entry.comment or "")[:80].ljust(80)
+            f.write(f"126,{name}{operand}{dtype}{comment}\n")
 
     return filepath

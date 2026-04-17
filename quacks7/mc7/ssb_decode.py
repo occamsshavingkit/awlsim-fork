@@ -242,13 +242,39 @@ def format_ssb_as_awl(sections: List[SSBSection], block_type: int,
         lines.append("\tEND_VAR")
         return "\r\n".join(lines)
 
+    # UDTs and DBs use STRUCT/END_STRUCT — collect all variables,
+    # renumbering to avoid name collisions across merged sections.
+    if block_type in (0, 10):  # BlockType.UDT or BlockType.DB
+        all_vars = []
+        for section in sections:
+            all_vars.extend(section.variables)
+        if all_vars:
+            lines.append("\tSTRUCT")
+            for i, var in enumerate(all_vars):
+                name = f"var_{i:04d}"
+                lines.append(f"\t\t{name} : {var.data_type};\t// @{var.byte_offset}.{var.bit_offset}")
+            lines.append("\tEND_STRUCT")
+        return "\r\n".join(lines)
+
+    # Renumber variables with a global counter so names are unique
+    # across all sections (awlsim requires unique names per block).
+    global_idx = 0
     for section in sections:
         if not section.variables:
             continue
 
+        # FCs don't have instance data (VAR) — skip if present
+        if block_type == 12 and section.section_type == "VAR":
+            continue
+
         lines.append(f"\t{section.section_type}")
         for var in section.variables:
-            lines.append(f"\t\t{var.name} : {var.data_type};\t// @{var.byte_offset}.{var.bit_offset}")
+            if section.section_type == "VAR_TEMP":
+                name = f"TEMP{global_idx}"
+            else:
+                name = f"var_{global_idx:04d}"
+            lines.append(f"\t\t{name} : {var.data_type};\t// @{var.byte_offset}.{var.bit_offset}")
+            global_idx += 1
         lines.append(f"\tEND_VAR")
 
     return "\r\n".join(lines)

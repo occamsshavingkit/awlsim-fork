@@ -222,5 +222,45 @@ class TestBlockTitleCompat(unittest.TestCase):
         _parse_awl(awl)
 
 
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestUDTStructCompat(unittest.TestCase):
+    """UDT blocks emit STRUCT/END_STRUCT and parse in awlsim."""
+
+    def test_udt_with_ssb_interface(self):
+        """UDT with SSB interface uses STRUCT, not VAR_INPUT."""
+        from quacks7.mc7.ssb_decode import SSBSection, SSBVariable, format_ssb_as_awl
+
+        # Simulate what format_ssb_as_awl produces for a UDT
+        sections = [SSBSection("VAR_INPUT", [
+            SSBVariable("field1", "BYTE", 0, 0),
+            SSBVariable("field2", "WORD", 1, 0),
+        ])]
+        result = format_ssb_as_awl(sections, block_type=0)  # 0 = UDT
+        self.assertIn("STRUCT", result)
+        self.assertNotIn("VAR_INPUT", result)
+        self.assertIn("END_STRUCT", result)
+
+        # Full block parse
+        header = BlockHeader(
+            block_type=BlockType.UDT, block_number=99,
+            mc7_length=0, local_data_len=0,
+        )
+        block = ParsedBlock(header=header, body=None)
+        # Manually build the AWL with the STRUCT section
+        awl_text = f"TYPE UDT 99\r\n{result}\r\nEND_TYPE"
+        _parse_awl(awl_text)
+
+    def test_sfb_sfb_blocks_skipped(self):
+        """SFC/SFB blocks produce empty AWL (not user code)."""
+        for bt in (BlockType.SFC, BlockType.SFB):
+            header = BlockHeader(
+                block_type=bt, block_number=1,
+                mc7_length=0, local_data_len=0,
+            )
+            block = ParsedBlock(header=header, body=None)
+            awl = block_to_awl(block, prefer_source=False)
+            self.assertEqual(awl, "", f"{bt.name} should produce empty AWL")
+
+
 if __name__ == "__main__":
     unittest.main()
