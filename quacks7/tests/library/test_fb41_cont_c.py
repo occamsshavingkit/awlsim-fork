@@ -116,36 +116,22 @@ def _build_sim():
 
 
 # ----------------------------------------------------------------------
-# AwlMemory exposes the whole backing bytearray via getDataBytes() with
-# no arguments; slice it directly for byte-level access.
+# AwlMemory.getDataBytes() returns a memcpy'd *copy* under Cython, so
+# writing to the returned bytearray does not mutate CPU memory. Use the
+# fetchPyBytes / storePyBytes helpers, which route through the real
+# fetch()/store() path and work identically under pure-Python and
+# Cython builds.
 # ----------------------------------------------------------------------
-def _bytes_read(mem, off, length):
-    raw = mem.getDataBytes()
-    return bytes(raw[off:off + length])
-
-
-def _bytes_write(mem, off, data):
-    raw = mem.getDataBytes()
-    data = bytes(data)
-    raw[off:off + len(data)] = data
-
-
 def _write_real(cpu, off, v):
-    _bytes_write(cpu.flags, off, struct.pack(">f", v))
+    cpu.flags.storePyBytes(off, 0, struct.pack(">f", v), 32)
 
 
 def _read_real(cpu, off):
-    return struct.unpack(">f", _bytes_read(cpu.flags, off, 4))[0]
+    return struct.unpack(">f", cpu.flags.fetchPyBytes(off, 0, 32))[0]
 
 
 def _set_bit(cpu, byte_offset, bit, value):
-    mem = cpu.flags
-    raw = mem.getDataBytes()
-    mask = 1 << bit
-    if value:
-        raw[byte_offset] |= mask
-    else:
-        raw[byte_offset] &= (~mask) & 0xFF
+    cpu.flags.storePyBytes(byte_offset, bit, b"\x01" if value else b"\x00", 1)
 
 
 def test_fb41_cont_c_converges_to_setpoint():
