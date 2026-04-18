@@ -39,12 +39,20 @@ from quacks7.bench import awl_gen, harness
 
 
 # Which client to use: try snap7 first, fall back.
+# snap7 >= 3.0 moved Areas/Area and broke the legacy v1 API the bench was
+# written against (snap7.types.Areas.MK/DB/PE/PA, client.connect(host, 0, 0)
+# defaulting to port 102). We detect v3 by probing for the removed
+# snap7.types module and fall back to our in-tree wire-compat client, which
+# targets the same Phase 3 codec and binds to our server's ephemeral port.
 def _pick_client():
     try:
         import snap7  # noqa: F401
-        return "snap7"
     except ImportError:
         return "fallback"
+    if not hasattr(snap7, "types"):
+        # snap7 >= 3.x — incompatible API layout for this bench. Fall back.
+        return "fallback"
+    return "snap7"
 
 
 _CLIENT_KIND = _pick_client()

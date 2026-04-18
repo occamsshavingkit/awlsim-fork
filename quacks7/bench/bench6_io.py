@@ -56,8 +56,9 @@ def _free_ports(n: int) -> List[int]:
 
 
 class _FakeSlaveMemory(object):
-    """Minimal ModbusServer memory — just a bytearray with the AwlMemory
-    fetch/store interface."""
+    """Minimal ModbusServer memory — bytearray with the AwlMemory
+    fetch/store/fetchPyBytes interface the Modbus server relies on.
+    """
 
     def __init__(self, n_bytes=256):
         self._buf = bytearray(n_bytes)
@@ -71,6 +72,18 @@ class _FakeSlaveMemory(object):
         n_bytes = width_bits // 8
         return make_AwlMemoryObject_fromBytes(
             bytes(self._buf[byte_off:byte_off + n_bytes]), width_bits)
+
+    def fetchPyBytes(self, byte_off, bit_off, width_bits):
+        """Zero-copy-ish byte read. The ModbusTcpServer fast path (Batch 2)
+        bypasses AwlMemoryObject and expects raw bytes, so the fake slave
+        memory must implement this or every holding-register read responds
+        with exception 0x04.
+        """
+        if width_bits == 1:
+            bit = (self._buf[byte_off] >> bit_off) & 1
+            return bytes((bit,))
+        n_bytes = width_bits // 8
+        return bytes(self._buf[byte_off:byte_off + n_bytes])
 
     def store(self, offset, mem_obj):
         from awlsim.core.memory import AwlMemoryObject_asBytes
