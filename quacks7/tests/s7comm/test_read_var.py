@@ -243,6 +243,41 @@ class CythonShapedDBLookupTest(unittest.TestCase):
         _, _, data = s7header.split(resp)
         self.assertEqual(data[0], RC_OBJECT_DOES_NOT_EXIST)
 
+    def test_permission_denied_returns_access_not_allowed(self):
+        # CODER-0032: pin the PERM_READ check on the allDBs() branch.
+        # CODER-0028 preserved the permission check shape from the old
+        # getDB path, but the regression suite only exercised it under
+        # the happy-path FakeCPU (line 212). With the Cython-shaped DB
+        # lookup, we must also confirm a write-only DB returns
+        # RC_ACCESS_NOT_ALLOWED (0x03), not RC_OBJECT_DOES_NOT_EXIST
+        # (0x0A) — the latter would mean the resolver short-circuited
+        # before reaching the permission check.
+        write_only = self.cpu.addDB(
+            2, byte_count=8, permissions=FakeDB.PERM_WRITE)
+        pdu = encode_request(0, [(TS_BYTE, 1, 2, AREA_DB, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], address.RC_ACCESS_NOT_ALLOWED)
+
+    def test_multi_db_discriminates_by_index(self):
+        # CODER-0032: pin the `if candidate.index == target` predicate
+        # in the allDBs() loop. Without index discrimination, the
+        # resolver would return the first DB encountered regardless of
+        # the requested db_number — silent data corruption.
+        db5 = self.cpu.addDB(5, byte_count=16)
+        db100 = self.cpu.addDB(100, byte_count=16)
+        db5.structInstance.memory.getDataBytes()[0:4] = b"\x05\x05\x05\x05"
+        db100.structInstance.memory.getDataBytes()[0:4] = b"\x64\x64\x64\x64"
+        # Read DB5 dword 0
+        pdu5 = encode_request(0, [(TS_DWORD, 1, 5, AREA_DB, 0, 0)])
+        _, _, data5 = s7header.split(handle(self.session, pdu5, self.cpu))
+        # Read DB100 dword 0
+        pdu100 = encode_request(0, [(TS_DWORD, 1, 100, AREA_DB, 0, 0)])
+        _, _, data100 = s7header.split(handle(self.session, pdu100, self.cpu))
+        # Each must return its own DB's bytes — not the first one's.
+        self.assertEqual(data5, b"\xff\x04\x00\x20\x05\x05\x05\x05")
+        self.assertEqual(data100, b"\xff\x04\x00\x20\x64\x64\x64\x64")
+
 
 class HandleBitReadsTest(unittest.TestCase):
     """Phase 3 acceptance criterion 4: bit-addressed reads."""
