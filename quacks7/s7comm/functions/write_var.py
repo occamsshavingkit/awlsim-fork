@@ -46,10 +46,17 @@ def _resolve_memory(cpu, item):
     if a == address.AREA_FLAGS:
         return cpu.flags, address.RC_SUCCESS
     if a == address.AREA_DB:
-        try:
-            db = cpu.getDB(item.db_number)
-        except (KeyError, AttributeError):
-            db = None
+        # cpu.getDB() is cdef-only in Cython builds (cpu.pxd.in:123),
+        # so cross-module Python lookup raises AttributeError and the
+        # Write silently returns rc=0x0A. Iterate allDBs() instead — it
+        # is a pure-Python def in both modes. Mirrors read_var.py:67-77
+        # (CODER-0028, audit F1).
+        db = None
+        target = item.db_number
+        for candidate in cpu.allDBs():
+            if candidate.index == target:
+                db = candidate
+                break
         if db is None:
             return None, address.RC_OBJECT_DOES_NOT_EXIST
         if (db.permissions & db.PERM_WRITE) == 0:

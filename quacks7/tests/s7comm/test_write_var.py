@@ -36,7 +36,11 @@ from quacks7.s7comm.functions.write_var import (
     handle,
 )
 from quacks7.s7comm.session import S7Session
-from quacks7.tests.s7comm.test_read_var import FakeCPU, FakeDB
+from quacks7.tests.s7comm.test_read_var import (
+    CythonShapedFakeCPU,
+    FakeCPU,
+    FakeDB,
+)
 
 
 class DecodeRequestTest(unittest.TestCase):
@@ -326,6 +330,43 @@ class EncodeBoundaryTest(unittest.TestCase):
                 self.cpu.flags.getDataBytes()[i * 2], i)
             self.assertEqual(
                 self.cpu.flags.getDataBytes()[i * 2 + 1], 0xFF - i)
+
+
+class CythonShapedDBWriteTest(unittest.TestCase):
+    """CODER-0030 regression (audit F1): the Write Var DB resolver must
+    use cpu.allDBs() rather than cpu.getDB(), because S7CPU.getDB is
+    cdef-only in Cython builds (cpu.pxd.in:123). Pre-fix, every Write
+    Var to a DB area returned rc=0x0A under AWLSIM_CYTHON=2 — silent
+    data loss for any S7comm client writing to a DB.
+    """
+
+    def setUp(self):
+        self.cpu = CythonShapedFakeCPU()
+        self.cpu.addDB(1, byte_count=64)
+        self.session = S7Session()
+
+    def test_db_write_succeeds_when_getDB_is_unavailable(self):
+        pdu = encode_request(0xBEEF, [
+            ((TS_DWORD, 1, 1, AREA_DB, 16, 0), b"\xde\xad\xbe\xef"),
+        ])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        # Pre-fix this returned data[0] == 0x0A (RC_OBJECT_DOES_NOT_EXIST)
+        # because the AttributeError raised by .getDB was swallowed.
+        self.assertEqual(data, bytes((RC_SUCCESS,)))
+        # Verify the bytes actually landed in the DB.
+        db = next(iter(self.cpu.allDBs()))
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[16:20]),
+            b"\xde\xad\xbe\xef")
+
+    def test_missing_db_still_returns_object_does_not_exist(self):
+        pdu = encode_request(0, [
+            ((TS_BYTE, 1, 99, AREA_DB, 0, 0), b"\x42"),
+        ])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data, bytes((RC_OBJECT_DOES_NOT_EXIST,)))
 
 
 if __name__ == "__main__":
