@@ -60,10 +60,16 @@ def _resolve_memory(cpu, item):
     if a == address.AREA_FLAGS:
         return cpu.flags, address.RC_SUCCESS
     if a == address.AREA_DB:
-        try:
-            db = cpu.getDB(item.db_number)
-        except (KeyError, AttributeError):
-            db = None
+        # cpu.getDB() is cdef-only in Cython builds (cpu.pxd.in:123),
+        # so cross-module Python lookup raises AttributeError. Iterate
+        # allDBs() instead — it is a pure-Python def in both modes.
+        # Mirrors the bench3 workaround at quacks7/bench/bench3_s7comm.py.
+        db = None
+        target = item.db_number
+        for candidate in cpu.allDBs():
+            if candidate.index == target:
+                db = candidate
+                break
         if db is None:
             return None, address.RC_OBJECT_DOES_NOT_EXIST
         if (db.permissions & db.PERM_READ) == 0:

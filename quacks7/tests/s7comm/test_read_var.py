@@ -53,7 +53,8 @@ class FakeDB(object):
     PERM_READ = 0x01
     PERM_WRITE = 0x02
 
-    def __init__(self, byte_count, permissions=PERM_READ | PERM_WRITE):
+    def __init__(self, index, byte_count, permissions=PERM_READ | PERM_WRITE):
+        self.index = index
         self.permissions = permissions
         self.structInstance = FakeStruct(byte_count)
 
@@ -61,9 +62,10 @@ class FakeDB(object):
 class FakeCPU(object):
     """Minimal CPU stand-in. Provides only what read_var.handle() touches.
 
-    Real S7CPU offers many more attributes; the read path only needs
-    inputs / outputs / flags (AwlMemory) and getDB(n) (returning an
-    object with structInstance.memory and permissions).
+    The read path needs inputs / outputs / flags (AwlMemory) and
+    allDBs() (yielding objects with .index, .permissions, and
+    .structInstance.memory). cpu.getDB() is cdef-only in Cython builds
+    so the resolver iterates allDBs() instead — see CODER-0028.
     """
 
     def __init__(self, n_inputs=64, n_outputs=64, n_flags=256):
@@ -73,18 +75,32 @@ class FakeCPU(object):
         self._dbs = {}
 
     def addDB(self, number, byte_count, **kwargs):
-        db = FakeDB(byte_count, **kwargs)
+        db = FakeDB(number, byte_count, **kwargs)
         self._dbs[number] = db
         return db
 
-    def getDB(self, index):
-        return self._dbs.get(index)
+    def allDBs(self):
+        yield from self._dbs.values()
 
     def writeFlagByte(self, byte_offset, value):
         self.flags.getDataBytes()[byte_offset] = value & 0xFF
 
     def writeInputByte(self, byte_offset, value):
         self.inputs.getDataBytes()[byte_offset] = value & 0xFF
+
+
+class CythonShapedFakeCPU(FakeCPU):
+    """FakeCPU variant that intentionally raises AttributeError on
+    cpu.getDB — mirroring the cdef-only shape Cython builds present.
+
+    Pins down CODER-0028: the resolver must NOT depend on a Python-
+    level getDB attribute. If a future change reintroduces a getDB
+    call, the regression tests in CythonShapedDBLookupTest fail.
+    """
+
+    @property
+    def getDB(self):
+        raise AttributeError("getDB is cdef-only in Cython builds")
 
 
 class DecodeRequestTest(unittest.TestCase):
@@ -198,6 +214,34 @@ class HandleDBReadsTest(unittest.TestCase):
         resp = handle(self.session, pdu, self.cpu)
         _, _, data = s7header.split(resp)
         self.assertEqual(data[0], address.RC_ACCESS_NOT_ALLOWED)
+
+
+class CythonShapedDBLookupTest(unittest.TestCase):
+    """CODER-0028 regression: the DB resolver must use cpu.allDBs()
+    rather than cpu.getDB(), because S7CPU.getDB is cdef-only in
+    Cython builds (cpu.pxd.in:123). Bench3 read-from-DB1 hit
+    rc=0x0A under AWLSIM_CYTHON=2 before this fix landed.
+    """
+
+    def setUp(self):
+        self.cpu = CythonShapedFakeCPU()
+        db1 = self.cpu.addDB(1, byte_count=64)
+        db1.structInstance.memory.getDataBytes()[16:20] = b"\xde\xad\xbe\xef"
+        self.session = S7Session()
+
+    def test_db_read_succeeds_when_getDB_is_unavailable(self):
+        pdu = encode_request(0xBEEF, [(TS_DWORD, 1, 1, AREA_DB, 16, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        # Pre-fix this returned data[0] == 0x0A (RC_OBJECT_DOES_NOT_EXIST)
+        # because the AttributeError raised by .getDB was swallowed.
+        self.assertEqual(data, b"\xff\x04\x00\x20\xde\xad\xbe\xef")
+
+    def test_missing_db_still_returns_object_does_not_exist(self):
+        pdu = encode_request(0, [(TS_BYTE, 1, 99, AREA_DB, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_OBJECT_DOES_NOT_EXIST)
 
 
 class HandleBitReadsTest(unittest.TestCase):
