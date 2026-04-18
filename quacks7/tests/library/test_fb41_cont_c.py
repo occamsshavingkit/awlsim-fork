@@ -12,18 +12,22 @@
 import struct
 import pytest
 
-# awlsim_loader shim to avoid a star-import race between core.cpu and
-# awlcompiler at module-import time. See test_ob35_cyclic for the same
-# pattern.
+# awlsim_loader shims rewrite awlsim.* → awlsim_cython.* under
+# AWLSIM_CYTHON=2. The library shim is required so AwlLibEntrySelection
+# resolves to the same class object that cpu.so was built against — a
+# direct `from awlsim.library.libselection import ...` returns the
+# pure-Python class, which fails the cpu.pyx:129 isinstance check
+# under Cython (the assert is checked in cpu.so's namespace, where
+# AwlLibEntrySelection comes from awlsim_cython.library.libselection).
 from awlsim_loader.common import *       # noqa: F401,F403
 from awlsim_loader.core import *         # noqa: F401,F403
 from awlsim_loader.awlcompiler import *  # noqa: F401,F403
+from awlsim_loader.library import *      # noqa: F401,F403
 
 # Pull the library catalog so AwlLib knows about FB 41 when the CPU
 # resolves the lib_selection. Importing the package triggers the
 # registration side-effects.
 import awlsim.library.iec  # noqa: F401
-from awlsim.library.libselection import AwlLibEntrySelection
 
 
 # The test harness loads one FB 41 instance (instance DB 41), drives PV
