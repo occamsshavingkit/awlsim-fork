@@ -38,19 +38,17 @@ from quacks7.bench import awl_gen, harness
 # the first request so the response lengths are stable.
 
 
-# Which client to use: try snap7 first, fall back.
-# snap7 >= 3.0 moved Areas/Area and broke the legacy v1 API the bench was
-# written against (snap7.types.Areas.MK/DB/PE/PA, client.connect(host, 0, 0)
-# defaulting to port 102). We detect v3 by probing for the removed
-# snap7.types module and fall back to our in-tree wire-compat client, which
-# targets the same Phase 3 codec and binds to our server's ephemeral port.
+# Which client to use: snap7 >= 3.0 (top-level snap7.Client / snap7.Area and
+# a tcp_port kwarg on connect() — lets us target the server's ephemeral
+# port), else our in-tree wire-compat fallback. The legacy snap7 v1 API is
+# not supported: v1's connect(host, rack, slot) hardcoded port 102, so it
+# could never reach this bench's ephemeral-port server anyway.
 def _pick_client():
     try:
-        import snap7  # noqa: F401
+        import snap7
     except ImportError:
         return "fallback"
-    if not hasattr(snap7, "types"):
-        # snap7 >= 3.x — incompatible API layout for this bench. Fall back.
+    if not hasattr(snap7, "Area") or not hasattr(snap7, "Client"):
         return "fallback"
     return "snap7"
 
@@ -232,23 +230,24 @@ def _start_server_and_cpu(program_bytes: bytes,
 def _get_client():
     if _CLIENT_KIND == "snap7":
         import snap7
-        return snap7.client.Client(), "snap7"
+        return snap7.Client(), "snap7"
     from quacks7.bench._fallback_client import FallbackClient
     return FallbackClient(timeout=1.0), "fallback"
 
 
-def _area_code(client, area: str) -> int:
+def _area_code(client, area: str):
+    """Return the area code the active client's read_area() expects.
+
+    snap7 v3 takes the snap7.Area enum directly (integer-valued: MK=131,
+    DB=132, PE=129, PA=130), which is wire-identical to the fallback's
+    AREA_* byte constants (0x83/0x84/0x81/0x82).
+    """
     if _CLIENT_KIND == "snap7":
         import snap7
-        if area == "M":
-            return snap7.types.Areas.MK
-        if area == "DB":
-            return snap7.types.Areas.DB
-        if area == "I":
-            return snap7.types.Areas.PE
-        if area == "Q":
-            return snap7.types.Areas.PA
-    # fallback
+        return {"M": snap7.Area.MK,
+                "DB": snap7.Area.DB,
+                "I": snap7.Area.PE,
+                "Q": snap7.Area.PA}[area]
     from quacks7.bench._fallback_client import AREA_M, AREA_DB, AREA_I, AREA_Q
     return {"M": AREA_M, "DB": AREA_DB, "I": AREA_I, "Q": AREA_Q}[area]
 
@@ -298,7 +297,9 @@ def run_one(scenario, n_requests: int, out_dir: str, mode: str,
         client, kind = _get_client()
         try:
             if kind == "snap7":
-                client.connect(host, 0, 0)
+                # snap7 v3: tcp_port kwarg targets our ephemeral port
+                # instead of the default S7 PLC port 102.
+                client.connect(host, 0, 0, tcp_port=port)
             else:
                 client.connect_to(host, port)
         except Exception as e:

@@ -49,7 +49,8 @@ class _ClientWorker(threading.Thread):
             client, kind = bench3_s7comm._get_client()
             area = bench3_s7comm._area_code(client, "M")
             if kind == "snap7":
-                client.connect(self.host, 0, 0)
+                # snap7 v3: target the server's ephemeral port, not 102.
+                client.connect(self.host, 0, 0, tcp_port=self.port)
             else:
                 client.connect_to(self.host, self.port)
             t_end = time.perf_counter() + self.duration_s
