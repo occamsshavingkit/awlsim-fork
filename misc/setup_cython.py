@@ -480,7 +480,12 @@ if cythonBuildPossible():
 			# First patch the files, the run the build
 			patchCythonModules(self.build_lib)
 
-			# FIXME: Parallel build currently does not work on Cython 3.x
+			# FIXME: Parallel build currently does not work on Cython 3.x.
+			# Empirical: Cython 3.0.8 + Python 3.12.3 raises
+			# `AttributeError: cython_sources` from cyBuildWrapper:431
+			# — self.cython_sources() is no longer exposed by Cython 3.x's
+			# build_ext. Fix would require adapting cyBuildWrapper to
+			# Cython 3.x's new API. Tested and verified by CODER-0037.
 			parallelBuild = False
 
 			if parallelBuild:
