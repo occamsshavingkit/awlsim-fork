@@ -2174,7 +2174,7 @@ class S7CPU(object): #+cdef
 				"is out of range "
 				"(imageSize=%d, storeOffset=%d)." % (
 				self.specs.nrInputs, byteOffset))
-		dataBytes = self.inputs.getRawDataBytes()[byteOffset] = data
+		self.inputs.getRawDataBytes()[byteOffset] = data
 
 	def fetch(self, operator, allowedWidths):					#@nocy
 		try:									#@nocy
