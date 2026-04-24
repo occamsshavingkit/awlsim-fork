@@ -74,7 +74,8 @@ project in QuackS7 is:
 2. Right-click the program folder → "Generate Source..."
 3. Select the blocks to export, name the source file, click OK
 4. Copy the resulting `.awl` source file to the machine running QuackS7
-5. Load via `quacks7-server --project myproject.awlpro --config quacks7.yaml`
+5. Load via `./awlsim-server myproject.awlpro` (config loading via
+   `quacks7.yaml` is work-in-progress; pass the project file positionally)
 
 This limitation is unavoidable without a public MC7 decoder. The advantage
 is that the AWL source is human-readable and diffable, which is often an
@@ -93,7 +94,7 @@ deployment is on Linux, with optional `PREEMPT_RT` for cycle times below 10 ms.
 ## Installation (development)
 
 ```bash
-git clone --recursive https://github.com/quacks7/awlsim.git
+git clone --recursive https://github.com/occamsshavingkit/awlsim.git
 cd awlsim
 sudo apt install python3-pyqt5 python3-cffi cython3 gcc python3-dev
 ./maintenance/build.sh
@@ -103,27 +104,32 @@ sudo apt install python3-pyqt5 python3-cffi cython3 gcc python3-dev
 ## Running a project
 
 ```bash
-# From the directory containing your .awlpro and quacks7.yaml:
-./quacks7-server --project myproject.awlpro --config quacks7.yaml
+# From the directory containing your .awlpro project file:
+./awlsim-server myproject.awlpro
 ```
+
+The server listens on `localhost:4151` by default (awlsim's native protocol).
+The S7comm TCP/102 server and YAML config (`quacks7.yaml`) are
+work-in-progress; see `quacks7/` for the in-development layer.
 
 Then connect STEP 7 (or Snap7, or any other S7 client) to TCP port 102.
 
 ## Documentation
 
-- [`docs/00-project-overview.md`](docs/00-project-overview.md) — vision, scope, success criteria
-- [`docs/01-gap-analysis.md`](docs/01-gap-analysis.md) — what awlsim has, what's missing
-- [`docs/02-architecture.md`](docs/02-architecture.md) — component layout, threading, file structure
-- [`docs/03-sfc-sfb-priority.md`](docs/03-sfc-sfb-priority.md) — prioritized backlog of system blocks
-- [`docs/04-interrupt-dispatcher.md`](docs/04-interrupt-dispatcher.md) — interrupt OB design
-- [`docs/05-s7comm-server.md`](docs/05-s7comm-server.md) — S7comm server design
-- [`docs/06-s7comm-protocol-v1.md`](docs/06-s7comm-protocol-v1.md) — annotated protocol reference
-- [`docs/07-config-schema.md`](docs/07-config-schema.md) — YAML config schema
+Project-overview, gap-analysis, architecture, SFC/SFB backlog,
+interrupt-dispatcher, S7comm server, S7comm protocol, and config-schema
+documentation are forthcoming. Design discussion currently lives in the
+QuackS7 meta-repo alongside this fork.
+
+See `UPSTREAMING.md` for the fork-to-upstream PR hygiene convention and
+the list of branches staged for offer-back to `mbuesch/awlsim`.
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the upstream-vs-fork contribution
-policy, code style, and how to run tests.
+A `CONTRIBUTING.md` covering the upstream-vs-fork contribution policy,
+code style, and test-run procedure is forthcoming. In the meantime, see
+`UPSTREAMING.md` for how fork work is partitioned from would-be-upstream
+work.
 
 ## License
 
