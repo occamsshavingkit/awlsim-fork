@@ -19,7 +19,20 @@ __pycache__/
 /dist/
 /MANIFEST
 
-/awlsim_cython
+# Cython build-artifact trees (regenerable; per walter audit 2026-04-25)
+/awlsim_cython/
+/awlsim_loader_cython/
+/awlsimhw_debug_cython/
+/awlsimhw_dummy_cython/
+/awlsimhw_linuxcnc_cython/
+/awlsimhw_pixtend_cython/
+/awlsimhw_pyprofibus_cython/
+/awlsimhw_rpigpio_cython/
+
+# Pytest coverage DB (per walter audit 2026-04-25)
+/.coverage
+/.coverage.*
+
 /pyprofibus
 
 # Siemens reference documentation — stored locally in docs/siemens/ for
