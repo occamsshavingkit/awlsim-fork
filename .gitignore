@@ -38,3 +38,4 @@ __pycache__/
 # Siemens reference documentation — stored locally in docs/siemens/ for
 # research; never committed (copyrighted, not GPL-compatible).
 docs/siemens/
+/quacks7_cython/
