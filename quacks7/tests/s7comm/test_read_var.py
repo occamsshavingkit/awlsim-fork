@@ -97,9 +97,11 @@ class FakeCPU(object):
     """Minimal CPU stand-in. Provides only what read_var.handle() touches.
 
     The read path needs inputs / outputs / flags (AwlMemory) and
-    allDBs() (yielding objects with .index, .permissions, and
-    .structInstance.memory). cpu.getDB() is cdef-only in Cython builds
-    so the resolver iterates allDBs() instead — see CODER-0028.
+    ``getDB(index) -> DB | None`` (yielding objects with .index,
+    .permissions, and .structInstance.memory). Post commit 3a8c7a85
+    cpu.getDB is cpdef (Python-callable in both build modes) so the
+    resolver calls it directly; allDBs() is retained as a helper for
+    tests that iterate the registered DBs.
 
     For COUNTER / TIMER reads (UB-0032), the read path also touches
     ``cpu.counters`` and ``cpu.timers`` as indexable lists of objects
@@ -123,6 +125,9 @@ class FakeCPU(object):
     def allDBs(self):
         yield from self._dbs.values()
 
+    def getDB(self, index):
+        return self._dbs.get(index)
+
     def writeFlagByte(self, byte_offset, value):
         self.flags.getDataBytes()[byte_offset] = value & 0xFF
 
@@ -131,17 +136,17 @@ class FakeCPU(object):
 
 
 class CythonShapedFakeCPU(FakeCPU):
-    """FakeCPU variant that intentionally raises AttributeError on
-    cpu.getDB — mirroring the cdef-only shape Cython builds present.
+    """FakeCPU variant pinning the post-cpdef-promotion contract:
+    cpu.getDB is Python-callable by design, returns the DB for the
+    requested index or None if absent.
 
-    Pins down CODER-0028: the resolver must NOT depend on a Python-
-    level getDB attribute. If a future change reintroduces a getDB
-    call, the regression tests in CythonShapedDBLookupTest fail.
+    Pins the resolver-uses-direct-getDB invariant: returns success on
+    present+permitted DB, RC_ACCESS_NOT_ALLOWED on permission denial,
+    RC_OBJECT_DOES_NOT_EXIST on absent DB (via getDB returning None).
+    Inherits the plain ``getDB(self, index)`` from FakeCPU — the
+    post-promotion contract is "cpu.getDB(index) returns DB or None",
+    not a property.
     """
-
-    @property
-    def getDB(self):
-        raise AttributeError("getDB is cdef-only in Cython builds")
 
 
 class DecodeRequestTest(unittest.TestCase):
@@ -258,10 +263,13 @@ class HandleDBReadsTest(unittest.TestCase):
 
 
 class CythonShapedDBLookupTest(unittest.TestCase):
-    """CODER-0028 regression: the DB resolver must use cpu.allDBs()
-    rather than cpu.getDB(), because S7CPU.getDB is cdef-only in
-    Cython builds (cpu.pxd.in:123). Bench3 read-from-DB1 hit
-    rc=0x0A under AWLSIM_CYTHON=2 before this fix landed.
+    """Post-cpdef-promotion (commit 3a8c7a85) regression: the DB
+    resolver calls cpu.getDB(idx) directly; the getter is cpdef
+    (Python-callable) under both build modes. Returns success on
+    present+permitted DB, permission-denied on read-protected DBs,
+    object-does-not-exist on absent DBs; does not silently swallow
+    exceptions. The prior allDBs() iteration workaround is no longer
+    needed.
     """
 
     def setUp(self):
@@ -270,12 +278,10 @@ class CythonShapedDBLookupTest(unittest.TestCase):
         db1.structInstance.memory.getDataBytes()[16:20] = b"\xde\xad\xbe\xef"
         self.session = S7Session()
 
-    def test_db_read_succeeds_when_getDB_is_unavailable(self):
+    def test_db_read_succeeds_via_cpdef_getDB(self):
         pdu = encode_request(0xBEEF, [(TS_DWORD, 1, 1, AREA_DB, 16, 0)])
         resp = handle(self.session, pdu, self.cpu)
         _, _, data = s7header.split(resp)
-        # Pre-fix this returned data[0] == 0x0A (RC_OBJECT_DOES_NOT_EXIST)
-        # because the AttributeError raised by .getDB was swallowed.
         self.assertEqual(data, b"\xff\x04\x00\x20\xde\xad\xbe\xef")
 
     def test_missing_db_still_returns_object_does_not_exist(self):
@@ -285,14 +291,10 @@ class CythonShapedDBLookupTest(unittest.TestCase):
         self.assertEqual(data[0], RC_OBJECT_DOES_NOT_EXIST)
 
     def test_permission_denied_returns_access_not_allowed(self):
-        # CODER-0032: pin the PERM_READ check on the allDBs() branch.
-        # CODER-0028 preserved the permission check shape from the old
-        # getDB path, but the regression suite only exercised it under
-        # the happy-path FakeCPU (line 212). With the Cython-shaped DB
-        # lookup, we must also confirm a write-only DB returns
-        # RC_ACCESS_NOT_ALLOWED (0x03), not RC_OBJECT_DOES_NOT_EXIST
-        # (0x0A) — the latter would mean the resolver short-circuited
-        # before reaching the permission check.
+        # Pin the PERM_READ check on the direct-getter branch: a
+        # write-only DB must return RC_ACCESS_NOT_ALLOWED (0x03), not
+        # RC_OBJECT_DOES_NOT_EXIST (0x0A) — the latter would mean the
+        # resolver short-circuited before reaching the permission check.
         write_only = self.cpu.addDB(
             2, byte_count=8, permissions=FakeDB.PERM_WRITE)
         pdu = encode_request(0, [(TS_BYTE, 1, 2, AREA_DB, 0, 0)])
@@ -301,10 +303,10 @@ class CythonShapedDBLookupTest(unittest.TestCase):
         self.assertEqual(data[0], address.RC_ACCESS_NOT_ALLOWED)
 
     def test_multi_db_discriminates_by_index(self):
-        # CODER-0032: pin the `if candidate.index == target` predicate
-        # in the allDBs() loop. Without index discrimination, the
-        # resolver would return the first DB encountered regardless of
-        # the requested db_number — silent data corruption.
+        # Pin that cpu.getDB(n) returns the DB whose index matches n —
+        # not the first DB encountered. Without index discrimination
+        # the resolver would silently corrupt data by returning an
+        # arbitrary DB's bytes for any read request.
         db5 = self.cpu.addDB(5, byte_count=16)
         db100 = self.cpu.addDB(100, byte_count=16)
         db5.structInstance.memory.getDataBytes()[0:4] = b"\x05\x05\x05\x05"

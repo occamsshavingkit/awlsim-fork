@@ -333,11 +333,12 @@ class EncodeBoundaryTest(unittest.TestCase):
 
 
 class CythonShapedDBWriteTest(unittest.TestCase):
-    """CODER-0030 regression (audit F1): the Write Var DB resolver must
-    use cpu.allDBs() rather than cpu.getDB(), because S7CPU.getDB is
-    cdef-only in Cython builds (cpu.pxd.in:123). Pre-fix, every Write
-    Var to a DB area returned rc=0x0A under AWLSIM_CYTHON=2 — silent
-    data loss for any S7comm client writing to a DB.
+    """Post-cpdef-promotion (commit 3a8c7a85) regression: the Write Var
+    DB resolver calls cpu.getDB(idx) directly; the getter is cpdef
+    (Python-callable) under both build modes. Returns success on
+    present+permitted DB, RC_OBJECT_DOES_NOT_EXIST on absent DB; does
+    not silently swallow exceptions. The prior allDBs() iteration
+    workaround is no longer needed.
     """
 
     def setUp(self):
@@ -345,14 +346,12 @@ class CythonShapedDBWriteTest(unittest.TestCase):
         self.cpu.addDB(1, byte_count=64)
         self.session = S7Session()
 
-    def test_db_write_succeeds_when_getDB_is_unavailable(self):
+    def test_db_write_succeeds_via_cpdef_getDB(self):
         pdu = encode_request(0xBEEF, [
             ((TS_DWORD, 1, 1, AREA_DB, 16, 0), b"\xde\xad\xbe\xef"),
         ])
         resp = handle(self.session, pdu, self.cpu)
         _, _, data = s7header.split(resp)
-        # Pre-fix this returned data[0] == 0x0A (RC_OBJECT_DOES_NOT_EXIST)
-        # because the AttributeError raised by .getDB was swallowed.
         self.assertEqual(data, bytes((RC_SUCCESS,)))
         # Verify the bytes actually landed in the DB.
         db = next(iter(self.cpu.allDBs()))

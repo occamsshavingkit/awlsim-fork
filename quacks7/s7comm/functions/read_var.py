@@ -47,15 +47,12 @@ class ReadVarError(Exception):
 def _resolve_db_by_index(cpu, target):
     """Look up a DB by its index. Returns the DB object or None.
 
-    Iterates ``cpu.allDBs()`` instead of calling ``cpu.getDB()``: the
-    latter is cdef-only in Cython builds (cpu.pxd.in:123) so cross-
-    module Python lookup raises AttributeError. ``allDBs()`` is pure-
-    Python in both modes (CODER-0028).
+    Calls ``cpu.getDB(target)`` directly. The getter was promoted from
+    cdef to cpdef in commit 3a8c7a85, making it Python-callable in both
+    build modes; the prior ``allDBs()`` iteration workaround is no
+    longer needed.
     """
-    for candidate in cpu.allDBs():
-        if candidate.index == target:
-            return candidate
-    return None
+    return cpu.getDB(target)
 
 
 def _resolve_memory(cpu, item):
@@ -68,7 +65,7 @@ def _resolve_memory(cpu, item):
       0x81 INPUTS (I)            — backing: ``cpu.inputs``
       0x82 OUTPUTS (Q)           — backing: ``cpu.outputs``
       0x83 FLAGS (M)             — backing: ``cpu.flags``
-      0x84 DATA BLOCK (DB)       — backing: ``cpu.allDBs()`` lookup
+      0x84 DATA BLOCK (DB)       — backing: ``cpu.getDB()`` lookup
       0x85 INSTANCE DB (DI)      — treated as DB with explicit
                                    ``item.db_number``; ``RC_INVALID_ADDRESS``
                                    when no DB number is supplied (no
