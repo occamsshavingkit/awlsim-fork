@@ -1463,30 +1463,14 @@ class S7CPU(object): #+cdef
 			# compliant with real CPUs, but it probably is sane behavior.
 			self.__runOB(startupOb)
 
-		# Real Siemens CPUs write a 0x13xx STARTUP entry to the
-		# diagnostic buffer when entering RUN from cold start. STEP 7's
-		# "Module Information -> Diagnostic Buffer" dialog reads this
-		# back via SFC 51 / SZL 0x00A0; without the entry, the dialog
-		# shows an empty buffer post-startup. Use 0x1381 ("STARTUP,
-		# OB100 entered" — the most-cited 0x13xx STARTUP code,
-		# mask-test compatible with AC-WP-005.1's 0x13xx pattern).
-		# INFO1/INFO2 carry no defined semantic for STARTUP per
-		# ADR-0082; default to zero. (UB-0028.)
-		appendDiagBufferEntry(
-			eventId=0x1381,
-			priorityClass=1,
-			obNumber=100,
-			info1Word=0x0000,
-			info2DWord=0x00000000,
-		)
-
 		# UB-0029: STARTUP->RUN mode-transition entry. Real Siemens
 		# CPUs write 0x4302 ("Mode transition from STARTUP to RUN",
 		# SFC_e Vol 2/2 §35.5 p. 773) once OB100/OB102 completes and
 		# the CPU enters cyclic RUN. Priority class 1 / OB1 are the
-		# RUN context. Real CPUs write both the 0x13xx STARTUP entry
-		# and the 0x4302 mode-transition entry at this boundary, so
-		# we keep the UB-0028 0x1381 write above and add 0x4302 here.
+		# RUN context. Per customer ruling 2026-04-30 (gamma — UB-0028
+		# retraction), the 0x1381 STARTUP request-code write was
+		# removed; 0x4302 is the canonical completion-time mode-
+		# transition entry for STARTUP->RUN per §35.5.
 		appendDiagBufferEntry(
 			eventId=0x4302,
 			priorityClass=1,
