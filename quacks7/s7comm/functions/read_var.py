@@ -44,13 +44,52 @@ class ReadVarError(Exception):
     """Malformed Read Var PDU (PDU-level, not per-item)."""
 
 
+def _resolve_db_by_index(cpu, target):
+    """Look up a DB by its index. Returns the DB object or None.
+
+    Iterates ``cpu.allDBs()`` instead of calling ``cpu.getDB()``: the
+    latter is cdef-only in Cython builds (cpu.pxd.in:123) so cross-
+    module Python lookup raises AttributeError. ``allDBs()`` is pure-
+    Python in both modes (CODER-0028).
+    """
+    for candidate in cpu.allDBs():
+        if candidate.index == target:
+            return candidate
+    return None
+
+
 def _resolve_memory(cpu, item):
-    """Resolve ``item.area`` to a source memory object.
+    """Resolve ``item.area`` to a source memory object for byte/word/
+    dword reads of the seven v1 area codes.
+
+    Covered area codes (per ADR-0085 § "Function: Read Var" item-spec
+    table, byte 8):
+
+      0x81 INPUTS (I)            — backing: ``cpu.inputs``
+      0x82 OUTPUTS (Q)           — backing: ``cpu.outputs``
+      0x83 FLAGS (M)             — backing: ``cpu.flags``
+      0x84 DATA BLOCK (DB)       — backing: ``cpu.allDBs()`` lookup
+      0x85 INSTANCE DB (DI)      — treated as DB with explicit
+                                   ``item.db_number``; ``RC_INVALID_ADDRESS``
+                                   when no DB number is supplied (no
+                                   ``current_instance`` concept exists in
+                                   the standalone S7comm server context —
+                                   real CPUs use the active FB instance,
+                                   we don't have one outside an AWL run).
+      0x1C COUNTER (C)           — handled out-of-band by ``_read_one``
+                                   (BCD-encoded counter table read).
+      0x1D TIMER (T)             — handled out-of-band by ``_read_one``
+                                   (S5T-with-base-encoded timer read).
 
     Returns ``(memory, return_code)``. On success ``return_code`` is
     ``RC_SUCCESS`` and ``memory`` is the backing AwlMemory. On failure
     ``memory`` is None and ``return_code`` is the per-item error byte
     to emit in the response.
+
+    Note: COUNTER and TIMER reads do NOT route through this function.
+    ``_read_one`` dispatches them directly to ``_read_counter_item`` /
+    ``_read_timer_item`` because the values are list-of-objects, not a
+    contiguous AwlMemory backing store.
     """
     a = item.area
     if a == address.AREA_INPUTS:
@@ -60,23 +99,111 @@ def _resolve_memory(cpu, item):
     if a == address.AREA_FLAGS:
         return cpu.flags, address.RC_SUCCESS
     if a == address.AREA_DB:
-        # cpu.getDB() is cdef-only in Cython builds (cpu.pxd.in:123),
-        # so cross-module Python lookup raises AttributeError. Iterate
-        # allDBs() instead — it is a pure-Python def in both modes.
-        # Mirrors the bench3 workaround at quacks7/bench/bench3_s7comm.py.
-        db = None
-        target = item.db_number
-        for candidate in cpu.allDBs():
-            if candidate.index == target:
-                db = candidate
-                break
+        db = _resolve_db_by_index(cpu, item.db_number)
         if db is None:
             return None, address.RC_OBJECT_DOES_NOT_EXIST
         if (db.permissions & db.PERM_READ) == 0:
             return None, address.RC_ACCESS_NOT_ALLOWED
         return db.structInstance.memory, address.RC_SUCCESS
-    # DI / L / peripheral / timer / counter: not yet in v1.
+    if a == address.AREA_DI:
+        # External S7comm has no concept of "the current FB instance"
+        # — the active-instance pointer only exists during an AWL
+        # call sequence inside the simulator. Pragmatic v1 behaviour:
+        # if the request supplies a non-zero DB number, treat it as a
+        # plain DB read (matches real CPUs when DI is addressed by
+        # explicit number). With db_number == 0, surface
+        # RC_INVALID_ADDRESS — there is no current instance to fall
+        # back to in the standalone server context.
+        if item.db_number == 0:
+            return None, address.RC_INVALID_ADDRESS
+        db = _resolve_db_by_index(cpu, item.db_number)
+        if db is None:
+            return None, address.RC_OBJECT_DOES_NOT_EXIST
+        if (db.permissions & db.PERM_READ) == 0:
+            return None, address.RC_ACCESS_NOT_ALLOWED
+        return db.structInstance.memory, address.RC_SUCCESS
+    # L / peripheral / unknown: not yet in v1. COUNTER / TIMER are
+    # handled by _read_one before reaching this function.
     return None, address.RC_DATA_TYPE_UNSUPPORTED
+
+
+def _encode_counter_bcd(value):
+    """Encode a counter value (0..999) as 2 BCD bytes, big-endian.
+
+    Wire format per S7 standard: 4 nibbles thousands/hundreds/tens/units
+    masked to 0..999 (counters cap at 999). awlsim's
+    ``Counter.getValueBCD()`` returns the same packing in a uint16,
+    which we serialize big-endian. Values outside 0..999 are clamped
+    to 0x0999 — counters can't physically exceed 999, but a defensive
+    cap avoids garbage on the wire.
+    """
+    if value < 0:
+        value = 0
+    elif value > 999:
+        value = 999
+    a = value % 10
+    b = (value // 10) % 10
+    c = (value // 100) % 10
+    bcd = a | (b << 4) | (c << 8)
+    return bytes(((bcd >> 8) & 0xFF, bcd & 0xFF))
+
+
+def _encode_timer_s5t(s5t_with_base):
+    """Encode a 16-bit S5T-with-timebase value as 2 wire bytes, big-
+    endian.
+
+    awlsim's ``Timer.getTimevalS5TwithBase()`` already produces the
+    S7 wire format: bits 12-13 = timebase (0=10ms, 1=100ms, 2=1s,
+    3=10s), bits 0-11 = BCD value 0..999, bits 14-15 = 0. We just
+    serialize big-endian.
+    """
+    return bytes(((s5t_with_base >> 8) & 0xFF, s5t_with_base & 0xFF))
+
+
+def _read_counter_item(cpu, item):
+    """Read N COUNTER values starting at counter index ``item.byte_offset``.
+
+    Each counter encodes as 2 BCD bytes, so element_count counters
+    produce ``2 * element_count`` payload bytes. Returns
+    ``(return_code, data_bytes)``.
+    """
+    try:
+        counters = cpu.counters
+    except AttributeError:
+        return address.RC_INVALID_ADDRESS, b""
+    n = item.element_count
+    start = item.byte_offset
+    if n <= 0 or start < 0:
+        return address.RC_INVALID_ADDRESS, b""
+    if start + n > len(counters):
+        return address.RC_INVALID_ADDRESS, b""
+    out = bytearray()
+    for idx in range(start, start + n):
+        out += _encode_counter_bcd(counters[idx].getValueBin())
+    return address.RC_SUCCESS, bytes(out)
+
+
+def _read_timer_item(cpu, item):
+    """Read N TIMER values starting at timer index ``item.byte_offset``.
+
+    Each timer encodes as 2 bytes (S5T-with-base) so element_count
+    timers produce ``2 * element_count`` payload bytes. Returns
+    ``(return_code, data_bytes)``.
+    """
+    try:
+        timers = cpu.timers
+    except AttributeError:
+        return address.RC_INVALID_ADDRESS, b""
+    n = item.element_count
+    start = item.byte_offset
+    if n <= 0 or start < 0:
+        return address.RC_INVALID_ADDRESS, b""
+    if start + n > len(timers):
+        return address.RC_INVALID_ADDRESS, b""
+    out = bytearray()
+    for idx in range(start, start + n):
+        out += _encode_timer_s5t(timers[idx].getTimevalS5TwithBase())
+    return address.RC_SUCCESS, bytes(out)
 
 
 def _read_one(cpu, item):
@@ -85,6 +212,14 @@ def _read_one(cpu, item):
     On error ``data_bytes`` is empty and the return code maps to one of
     the standard per-item error codes.
     """
+    # COUNTER / TIMER are list-of-objects, not memory-backed. They
+    # bypass the memory-backed fast path entirely. ``byte_offset`` is
+    # the counter/timer index; ``element_count`` is how many to read.
+    if item.area == address.AREA_COUNTER:
+        return _read_counter_item(cpu, item)
+    if item.area == address.AREA_TIMER:
+        return _read_timer_item(cpu, item)
+
     memory, rc = _resolve_memory(cpu, item)
     if rc != address.RC_SUCCESS:
         return rc, b""

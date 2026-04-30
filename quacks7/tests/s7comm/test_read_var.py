@@ -16,9 +16,12 @@ from awlsim.core.memory import AwlMemory
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import address, read_var
 from quacks7.s7comm.functions.address import (
+    AREA_COUNTER,
     AREA_DB,
+    AREA_DI,
     AREA_FLAGS,
     AREA_INPUTS,
+    AREA_LOCAL,
     AREA_OUTPUTS,
     AREA_TIMER,
     RC_DATA_TYPE_INCONSISTENT,
@@ -59,6 +62,37 @@ class FakeDB(object):
         self.structInstance = FakeStruct(byte_count)
 
 
+class FakeCounter(object):
+    """Stand-in for awlsim.core.counters.Counter.
+
+    The Read Var COUNTER path only calls ``getValueBin()`` (binary count
+    0..999 — the resolver does the BCD packing). Mirrors the awlsim
+    cdef class's surface for our test purposes.
+    """
+
+    def __init__(self, value=0):
+        self._value = value
+
+    def getValueBin(self):
+        return self._value
+
+
+class FakeTimer(object):
+    """Stand-in for awlsim.core.timers.Timer.
+
+    The Read Var TIMER path only calls ``getTimevalS5TwithBase()``,
+    which on the real awlsim Timer returns the S5T BCD value OR'd with
+    the timebase shifted into bits 12-13. We pre-bake that 16-bit word
+    here.
+    """
+
+    def __init__(self, s5t_with_base=0x0000):
+        self._s5t = s5t_with_base
+
+    def getTimevalS5TwithBase(self):
+        return self._s5t
+
+
 class FakeCPU(object):
     """Minimal CPU stand-in. Provides only what read_var.handle() touches.
 
@@ -66,12 +100,19 @@ class FakeCPU(object):
     allDBs() (yielding objects with .index, .permissions, and
     .structInstance.memory). cpu.getDB() is cdef-only in Cython builds
     so the resolver iterates allDBs() instead — see CODER-0028.
+
+    For COUNTER / TIMER reads (UB-0032), the read path also touches
+    ``cpu.counters`` and ``cpu.timers`` as indexable lists of objects
+    exposing ``getValueBin()`` / ``getTimevalS5TwithBase()`` in turn.
     """
 
-    def __init__(self, n_inputs=64, n_outputs=64, n_flags=256):
+    def __init__(self, n_inputs=64, n_outputs=64, n_flags=256,
+                 n_counters=0, n_timers=0):
         self.inputs = AwlMemory(n_inputs)
         self.outputs = AwlMemory(n_outputs)
         self.flags = AwlMemory(n_flags)
+        self.counters = [FakeCounter() for _ in range(n_counters)]
+        self.timers = [FakeTimer() for _ in range(n_timers)]
         self._dbs = {}
 
     def addDB(self, number, byte_count, **kwargs):
@@ -327,7 +368,10 @@ class HandleErrorPathsTest(unittest.TestCase):
         self.assertEqual(data[0], RC_INVALID_ADDRESS)
 
     def test_unsupported_area_returns_data_type_unsupported(self):
-        pdu = encode_request(0, [(TS_WORD, 1, 0, AREA_TIMER, 0, 0)])
+        # AREA_LOCAL (0x86) is the canonical "still not in v1" area.
+        # AREA_TIMER (0x1D) used to be the unsupported sentinel here
+        # but is now covered by _read_one's TIMER dispatch.
+        pdu = encode_request(0, [(TS_WORD, 1, 0, AREA_LOCAL, 0, 0)])
         resp = handle(self.session, pdu, self.cpu)
         _, _, data = s7header.split(resp)
         self.assertEqual(data[0], RC_DATA_TYPE_UNSUPPORTED)
@@ -584,6 +628,200 @@ class ReadVarFastPathTest(unittest.TestCase):
                 data[4:], expected_payload,
                 "ts=0x%02X byte_off=%d: fast-path payload differs "
                 "from fetchPyBytes" % (ts, byte_off))
+
+
+class HandleDIReadsTest(unittest.TestCase):
+    """UB-0032: AREA_DI (0x85) routes to the named DB.
+
+    External S7comm has no notion of "the current FB instance" — that
+    pointer only exists during an AWL call sequence. Pragmatic v1
+    behaviour: DI with an explicit non-zero ``db_number`` resolves like
+    AREA_DB. DI with ``db_number == 0`` returns RC_INVALID_ADDRESS.
+    """
+
+    def setUp(self):
+        self.cpu = FakeCPU()
+        db1 = self.cpu.addDB(1, byte_count=64)
+        db1.structInstance.memory.getDataBytes()[0:4] = b"\xDE\xAD\xBE\xEF"
+        self.session = S7Session()
+
+    def test_read_var_DI_returns_instance_db_value(self):
+        # DI(db=1) should byte-exact match the DB's bytes.
+        pdu = encode_request(0x0001, [(TS_DWORD, 1, 1, AREA_DI, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        # rc=0xFF, transport=0x04, length=32 bits, 4 bytes payload
+        self.assertEqual(data, b"\xff\x04\x00\x20\xDE\xAD\xBE\xEF")
+
+    def test_read_var_DI_no_db_number_returns_invalid_address(self):
+        # No current-instance concept in standalone server; db_number=0
+        # surfaces RC_INVALID_ADDRESS, NOT RC_DATA_TYPE_UNSUPPORTED.
+        pdu = encode_request(0, [(TS_BYTE, 1, 0, AREA_DI, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_read_var_DI_missing_db_returns_object_does_not_exist(self):
+        pdu = encode_request(0, [(TS_BYTE, 1, 99, AREA_DI, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_OBJECT_DOES_NOT_EXIST)
+
+    def test_read_var_DI_protected_db_returns_access_denied(self):
+        self.cpu.addDB(2, byte_count=8, permissions=FakeDB.PERM_WRITE)
+        pdu = encode_request(0, [(TS_BYTE, 1, 2, AREA_DI, 0, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], address.RC_ACCESS_NOT_ALLOWED)
+
+
+class HandleCounterReadsTest(unittest.TestCase):
+    """UB-0032: AREA_COUNTER (0x1C) returns 2-byte BCD per counter.
+
+    Wire format per S7 standard: 4 nibbles thousands/hundreds/tens/units
+    (counters cap at 999 so the high nibble is always 0). awlsim
+    represents counters as a list of Counter objects on ``cpu.counters``.
+    """
+
+    def setUp(self):
+        self.cpu = FakeCPU(n_counters=8)
+        # Pre-load known values: C0=0, C1=42, C2=999, C3=100
+        self.cpu.counters[0] = FakeCounter(0)
+        self.cpu.counters[1] = FakeCounter(42)
+        self.cpu.counters[2] = FakeCounter(999)
+        self.cpu.counters[3] = FakeCounter(100)
+        self.session = S7Session()
+
+    def _read_counter(self, index, count=1):
+        pdu = encode_request(
+            0, [(address.TS_COUNTER, count, 0, AREA_COUNTER, index, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        return data
+
+    def test_read_var_COUNTER_returns_BCD_value(self):
+        # C1 = 42 decimal → BCD 0x0042 → bytes 0x00 0x42
+        data = self._read_counter(1, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        # length is 16 bits = 1 element × 16 width_bits
+        self.assertEqual(data[2:4], b"\x00\x10")
+        self.assertEqual(data[4:6], b"\x00\x42")
+
+    def test_read_var_COUNTER_zero_value(self):
+        data = self._read_counter(0, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], b"\x00\x00")
+
+    def test_read_var_COUNTER_max_value(self):
+        # C2 = 999 → BCD 0x0999 → bytes 0x09 0x99
+        data = self._read_counter(2, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], b"\x09\x99")
+
+    def test_read_var_COUNTER_hundred(self):
+        # C3 = 100 → BCD 0x0100 → bytes 0x01 0x00
+        data = self._read_counter(3, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], b"\x01\x00")
+
+    def test_read_var_COUNTER_multi_element_read(self):
+        # Read C0..C3 in one shot — payload is 4 × 2 bytes.
+        data = self._read_counter(0, count=4)
+        self.assertEqual(data[0], RC_SUCCESS)
+        # Wire payload: C0=0000, C1=0042, C2=0999, C3=0100
+        self.assertEqual(data[4:12], b"\x00\x00\x00\x42\x09\x99\x01\x00")
+
+    def test_read_var_COUNTER_index_out_of_range(self):
+        # Only 8 counters in fixture; index 50 is past the end.
+        data = self._read_counter(50, count=1)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_read_var_COUNTER_count_runs_off_end(self):
+        # 5-element read from C5 needs C5..C9, but only 8 exist (C0..C7).
+        data = self._read_counter(5, count=5)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_read_var_COUNTER_no_counter_table_returns_invalid_address(self):
+        # CPU without counters at all — AttributeError swallowed,
+        # surface as RC_INVALID_ADDRESS.
+        cpu_no_counters = FakeCPU()  # n_counters=0 default
+        pdu = encode_request(
+            0, [(address.TS_COUNTER, 1, 0, AREA_COUNTER, 0, 0)])
+        resp = handle(self.session, pdu, cpu_no_counters)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+
+class HandleTimerReadsTest(unittest.TestCase):
+    """UB-0032: AREA_TIMER (0x1D) returns 2-byte S5T-with-base per timer.
+
+    Wire format per S7 standard: bits 14-15 = 0, bits 12-13 = timebase
+    (0=10ms, 1=100ms, 2=1s, 3=10s), bits 0-11 = BCD value 0..999.
+    awlsim represents timers as a list on ``cpu.timers`` and exposes
+    ``getTimevalS5TwithBase()`` returning that 16-bit word directly.
+    """
+
+    def setUp(self):
+        self.cpu = FakeCPU(n_timers=8)
+        # T0 = idle (0x0000)
+        # T1 = 100ms timebase, BCD 250 → 0x1250
+        # T2 = 1s timebase,    BCD 999 → 0x2999
+        # T3 = 10s timebase,   BCD 5   → 0x3005
+        self.cpu.timers[0] = FakeTimer(0x0000)
+        self.cpu.timers[1] = FakeTimer(0x1250)
+        self.cpu.timers[2] = FakeTimer(0x2999)
+        self.cpu.timers[3] = FakeTimer(0x3005)
+        self.session = S7Session()
+
+    def _read_timer(self, index, count=1):
+        pdu = encode_request(
+            0, [(address.TS_TIMER, count, 0, AREA_TIMER, index, 0)])
+        resp = handle(self.session, pdu, self.cpu)
+        _, _, data = s7header.split(resp)
+        return data
+
+    def test_read_var_TIMER_returns_BCD_value_with_time_base(self):
+        # T1 = 0x1250 → bytes 0x12 0x50.
+        # Upper 4 bits of byte 0 = 0x1 = 100ms timebase.
+        data = self._read_timer(1, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[2:4], b"\x00\x10")
+        self.assertEqual(data[4:6], b"\x12\x50")
+
+    def test_read_var_TIMER_idle_timer_zero(self):
+        data = self._read_timer(0, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], b"\x00\x00")
+
+    def test_read_var_TIMER_one_second_base_max_value(self):
+        # T2 = 1s base, value 999 → 0x2999
+        data = self._read_timer(2, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], b"\x29\x99")
+
+    def test_read_var_TIMER_ten_second_base(self):
+        # T3 = 10s base, value 5 → 0x3005
+        data = self._read_timer(3, count=1)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:6], b"\x30\x05")
+
+    def test_read_var_TIMER_multi_element_read(self):
+        # Read T0..T3 in one shot — payload is 4 × 2 bytes.
+        data = self._read_timer(0, count=4)
+        self.assertEqual(data[0], RC_SUCCESS)
+        self.assertEqual(data[4:12], b"\x00\x00\x12\x50\x29\x99\x30\x05")
+
+    def test_read_var_TIMER_index_out_of_range(self):
+        data = self._read_timer(50, count=1)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
+
+    def test_read_var_TIMER_no_timer_table_returns_invalid_address(self):
+        cpu_no_timers = FakeCPU()  # n_timers=0 default
+        pdu = encode_request(
+            0, [(address.TS_TIMER, 1, 0, AREA_TIMER, 0, 0)])
+        resp = handle(self.session, pdu, cpu_no_timers)
+        _, _, data = s7header.split(resp)
+        self.assertEqual(data[0], RC_INVALID_ADDRESS)
 
 
 if __name__ == "__main__":
