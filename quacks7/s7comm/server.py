@@ -178,6 +178,17 @@ class S7commServer(object):
         except OSError:
             return
         sock.setblocking(False)
+        # Per ADR-0084 § "Subtleties" #7: enable TCP keepalive on the
+        # accepted socket so dead peers get reaped on the M1 connection-
+        # liveness band (30 s idle / 5 s probe interval / 3 probes).
+        # SO_KEEPALIVE is portable; the TCP_KEEP* trio is Linux-only,
+        # gated on hasattr so non-Linux platforms still get the
+        # SO_KEEPALIVE-on path with OS defaults for IDLE/INTVL/CNT.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):  # Linux
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         conn = _Connection(sock, peer)
         self._connections[conn.fileno] = conn
 
