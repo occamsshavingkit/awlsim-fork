@@ -1439,6 +1439,27 @@ class S7CPU(object): #+cdef
 			# is sane behavior.
 			self.__runOB(ob100)
 
+		# Real Siemens CPUs write a 0x13xx STARTUP entry to the
+		# diagnostic buffer when entering RUN from cold start. STEP 7's
+		# "Module Information -> Diagnostic Buffer" dialog reads this
+		# back via SFC 51 / SZL 0x00A0; without the entry, the dialog
+		# shows an empty buffer post-startup. Use 0x1381 ("STARTUP,
+		# OB100 entered" — the most-cited 0x13xx STARTUP code,
+		# mask-test compatible with AC-WP-005.1's 0x13xx pattern).
+		# INFO1/INFO2 carry no defined semantic for STARTUP per
+		# ADR-0082; default to zero. Lazy import keeps the cpu.py
+		# top-level import surface unchanged.
+		from awlsim.core.systemblocks.system_diag_buffer import (
+			appendDiagBufferEntry,
+		)
+		appendDiagBufferEntry(
+			eventId=0x1381,
+			priorityClass=1,
+			obNumber=100,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
+
 	# Run one cycle of the user program
 #@cy	@cython.cdivision(True)
 	def runCycle(self): #+cdef
