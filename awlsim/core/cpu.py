@@ -105,23 +105,31 @@ class S7Prog(object):
 		self.pendingLibSelections = []
 		self.symbolTable.clear()
 
+	# RawAwl* types live in awlsim.awlcompiler.tokenizer; importing them at
+	# module top-level creates a circular import (tokenizer → core.datatypes
+	# → core/__init__ → core.main → core.cpu). Lazy-import inside the asserts.
 	def addRawDB(self, rawDB):
+		from awlsim.awlcompiler.tokenizer import RawAwlDB
 		assert(isinstance(rawDB, RawAwlDB))
 		self.pendingRawDBs.append(rawDB)
 
 	def addRawFB(self, rawFB):
+		from awlsim.awlcompiler.tokenizer import RawAwlFB
 		assert(isinstance(rawFB, RawAwlFB))
 		self.pendingRawFBs.append(rawFB)
 
 	def addRawFC(self, rawFC):
+		from awlsim.awlcompiler.tokenizer import RawAwlFC
 		assert(isinstance(rawFC, RawAwlFC))
 		self.pendingRawFCs.append(rawFC)
 
 	def addRawOB(self, rawOB):
+		from awlsim.awlcompiler.tokenizer import RawAwlOB
 		assert(isinstance(rawOB, RawAwlOB))
 		self.pendingRawOBs.append(rawOB)
 
 	def addRawUDT(self, rawUDT):
+		from awlsim.awlcompiler.tokenizer import RawAwlUDT
 		assert(isinstance(rawUDT, RawAwlUDT))
 		self.pendingRawUDTs.append(rawUDT)
 
@@ -608,7 +616,7 @@ class S7CPU(object): #+cdef
 
 	def getUDT(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef UDT getUDT(self, uint16_t index):
+#@cy	cpdef UDT getUDT(self, uint16_t index):
 		"""Get a UDT block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -620,7 +628,7 @@ class S7CPU(object): #+cdef
 
 	def getDB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef DB getDB(self, uint16_t index):
+#@cy	cpdef DB getDB(self, uint16_t index):
 		"""Get a DB block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -632,7 +640,7 @@ class S7CPU(object): #+cdef
 
 	def getOB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getOB(self, uint16_t index):
+#@cy	cpdef CodeBlock getOB(self, uint16_t index):
 		"""Get an OB block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -644,7 +652,7 @@ class S7CPU(object): #+cdef
 
 	def getFC(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getFC(self, uint16_t index):
+#@cy	cpdef CodeBlock getFC(self, uint16_t index):
 		"""Get an FC block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -656,7 +664,7 @@ class S7CPU(object): #+cdef
 
 	def getFB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getFB(self, uint16_t index):
+#@cy	cpdef CodeBlock getFB(self, uint16_t index):
 		"""Get an FB block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -668,7 +676,7 @@ class S7CPU(object): #+cdef
 
 	def getSFC(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getSFC(self, int32_t index):
+#@cy	cpdef CodeBlock getSFC(self, int32_t index):
 		"""Get an SFC block.
 		"""
 #@cy		cdef int32_t sfcsAlloc
@@ -687,7 +695,7 @@ class S7CPU(object): #+cdef
 
 	def getSFB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getSFB(self, int32_t index):
+#@cy	cpdef CodeBlock getSFB(self, int32_t index):
 		"""Get an SFC block.
 		"""
 #@cy		cdef int32_t sfbsAlloc
@@ -1977,7 +1985,7 @@ class S7CPU(object): #+cdef
 		self.diRegister, self.dbRegister = self.dbRegister, self.diRegister
 
 	def getAccu(self, index): #@nocy
-#@cy	cdef Accu getAccu(self, uint32_t index):
+#@cy	cpdef Accu getAccu(self, uint32_t index):
 		if index == 1:
 			return self.accu1
 		elif index == 2:
@@ -1990,7 +1998,7 @@ class S7CPU(object): #+cdef
 		raise AwlSimError("Invalid ACCU offset") #@nocov
 
 	def getAR(self, index): #@nocy
-#@cy	cdef Addressregister getAR(self, uint32_t index):
+#@cy	cpdef Addressregister getAR(self, uint32_t index):
 		if index == 1:
 			return self.ar1
 		elif index == 2:
@@ -1998,13 +2006,13 @@ class S7CPU(object): #+cdef
 		raise AwlSimError("Invalid AR offset") #@nocov
 
 	def getTimer(self, index): #@nocy
-#@cy	cdef Timer getTimer(self, uint32_t index):
+#@cy	cpdef Timer getTimer(self, uint32_t index):
 		if index >= len_u32(self.timers):
 			raise AwlSimError("Fetched invalid timer %d" % index) #@nocov
 		return self.timers[index]
 
 	def getCounter(self, index): #@nocy
-#@cy	cdef Counter getCounter(self, uint32_t index):
+#@cy	cpdef Counter getCounter(self, uint32_t index):
 		if index >= len_u32(self.counters):
 			raise AwlSimError("Fetched invalid counter %d" % index) #@nocov
 		return self.counters[index]

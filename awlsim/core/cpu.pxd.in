@@ -119,13 +119,13 @@ cdef class S7CPU(object):
 	cdef public object lstackMulti
 	cdef public uint32_t __preemptCheckMask
 
-	cdef UDT getUDT(self, uint16_t index)
-	cdef DB getDB(self, uint16_t index)
-	cdef CodeBlock getOB(self, uint16_t index)
-	cdef CodeBlock getFC(self, uint16_t index)
-	cdef CodeBlock getFB(self, uint16_t index)
-	cdef CodeBlock getSFC(self, int32_t index)
-	cdef CodeBlock getSFB(self, int32_t index)
+	cpdef UDT getUDT(self, uint16_t index)
+	cpdef DB getDB(self, uint16_t index)
+	cpdef CodeBlock getOB(self, uint16_t index)
+	cpdef CodeBlock getFC(self, uint16_t index)
+	cpdef CodeBlock getFB(self, uint16_t index)
+	cpdef CodeBlock getSFC(self, int32_t index)
+	cpdef CodeBlock getSFB(self, int32_t index)
 
 	cdef void setMcrActive(self, _Bool active)
 	cdef _Bool mcrIsOn(self)
@@ -202,10 +202,10 @@ cdef class S7CPU(object):
 	cdef run_AUF(self, AwlOperator dbOper)
 	cdef void run_TDB(self)
 
-	cdef Accu getAccu(self, uint32_t index)
-	cdef Addressregister getAR(self, uint32_t index)
-	cdef Timer getTimer(self, uint32_t index)
-	cdef Counter getCounter(self, uint32_t index)
+	cpdef Accu getAccu(self, uint32_t index)
+	cpdef Addressregister getAR(self, uint32_t index)
+	cpdef Timer getTimer(self, uint32_t index)
+	cpdef Counter getCounter(self, uint32_t index)
 
 	cdef int32_t labelIdxToRelJump(self, uint32_t labelIndex)
 	cdef void jumpToLabel(self, uint32_t labelIndex)
