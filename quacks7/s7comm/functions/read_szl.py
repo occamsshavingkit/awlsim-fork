@@ -38,7 +38,7 @@ TRANSPORT_OCTET_STRING = 0x09
 # Userdata error codes (per 06_S7COMM_PROTOCOL_V1.md Error semantics
 # and Wireshark s7comm_szl.c ref).
 SZL_ERROR_NONE = 0x0000
-SZL_ERROR_NOT_AVAILABLE = 0xD401  # "address out of range / not available"
+SZL_ERROR_FUNCTION_NOT_SUPPORTED = 0xD202  # "function not supported"
 
 
 class ReadSzlError(Exception):
@@ -166,7 +166,7 @@ def handle(session, request_pdu, catalog, config):
             szl_id=szl_id, szl_index=szl_index,
             lenthdr=0, records=[],
             sequence=sub.sequence,
-            error_code=SZL_ERROR_NOT_AVAILABLE)
+            error_code=SZL_ERROR_FUNCTION_NOT_SUPPORTED)
 
     lenthdr = catalog.record_length(szl_id)
     if result is None:

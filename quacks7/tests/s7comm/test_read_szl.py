@@ -17,7 +17,7 @@ from quacks7.s7comm.functions.read_szl import (
     RETURN_CODE_ITEM_NOT_AVAILABLE,
     RETURN_CODE_SUCCESS,
     SZL_ERROR_NONE,
-    SZL_ERROR_NOT_AVAILABLE,
+    SZL_ERROR_FUNCTION_NOT_SUPPORTED,
     TRANSPORT_OCTET_STRING,
     ReadSzlError,
     decode_request,
@@ -240,7 +240,7 @@ class ReadSzlResponseTest(unittest.TestCase):
         pdu = encode_response(
             pdu_ref=0, szl_id=0x99FF, szl_index=0,
             lenthdr=0, records=[],
-            error_code=SZL_ERROR_NOT_AVAILABLE)
+            error_code=SZL_ERROR_FUNCTION_NOT_SUPPORTED)
         _, _, data = s7header.split(pdu)
         self.assertEqual(data[0], RETURN_CODE_ITEM_NOT_AVAILABLE)
         self.assertEqual(data[1], TRANSPORT_OCTET_STRING)
@@ -296,20 +296,27 @@ class ReadSzlHandleTest(unittest.TestCase):
         handle(sess, req, cat, FakeCpuConfig())
         self.assertGreater(sess.last_activity, 0.0)
 
-    def test_handle_unknown_szl_returns_not_available(self):
+    def test_handle_unknown_szl_returns_function_not_supported(self):
+        # Per ADR-0085 § "Common error codes": unknown SZL ID must yield
+        # class 0xD2 / code 0x02 (function not supported), not 0xD4/0x01
+        # (address out of range). Closes UB-0031.
         sess, cat = self._fresh()
-        req = encode_request(pdu_ref=1, szl_id=0xDEAD, szl_index=0)
+        req = encode_request(pdu_ref=1, szl_id=0xFFFF, szl_index=0x0001)
         resp = handle(sess, req, cat, FakeCpuConfig())
 
         _, sub_bytes, data = s7header.split(resp)
         sub = userdata.decode(sub_bytes)
-        self.assertEqual(sub.error_code, SZL_ERROR_NOT_AVAILABLE)
+        self.assertEqual(sub.error_code, SZL_ERROR_FUNCTION_NOT_SUPPORTED)
+        self.assertEqual(sub.error_code, 0xD202)
+        # Class byte (high) = 0xD2, code byte (low) = 0x02.
+        self.assertEqual((sub.error_code >> 8) & 0xFF, 0xD2)
+        self.assertEqual(sub.error_code & 0xFF, 0x02)
         self.assertEqual(data[0], RETURN_CODE_ITEM_NOT_AVAILABLE)
         # Response must still echo the requested SZL_ID/INDEX, with N_DR = 0.
         payload = data[4:]
         szl_id, szl_index, _, n_dr = struct.unpack(">HHHH", payload[:8])
-        self.assertEqual(szl_id, 0xDEAD)
-        self.assertEqual(szl_index, 0)
+        self.assertEqual(szl_id, 0xFFFF)
+        self.assertEqual(szl_index, 0x0001)
         self.assertEqual(n_dr, 0)
 
     def test_handle_known_szl_unsupported_index_returns_zero_records(self):
