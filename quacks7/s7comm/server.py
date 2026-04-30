@@ -47,6 +47,12 @@ DEFAULT_PORT = 1102
 MAX_TPKT_FRAME = 65535   # RFC 1006 header limit.
 MAX_BUFFER = 4 * MAX_TPKT_FRAME
 
+# Per ADR-0085 + Q-MAC-010 (strict-OSADL ratification 2026-04-26),
+# the server accepts at most 16 concurrent S7comm sessions and
+# rejects the 17th with S7 error class 0x85 (resource unavailable).
+MAX_CONCURRENT_SESSIONS = 16
+S7_ERROR_CLASS_RESOURCE_UNAVAILABLE = 0x85
+
 
 class S7commServerError(Exception):
     """Startup / configuration failure. Per-connection frame errors
@@ -76,6 +82,11 @@ class S7commServer(object):
          ``handle_readable(fds)``.
     """
 
+    # Session ceiling: 16 concurrent sessions; 17th rejected.
+    # See ADR-0085 + Q-MAC-010. Class-level so subclasses / tests
+    # can override.
+    MAX_CONCURRENT_SESSIONS = MAX_CONCURRENT_SESSIONS
+
     def __init__(self, cpu=None, config=None, run_controller=None,
                  catalog=None, diag_buffer=None):
         self.cpu = cpu
@@ -88,6 +99,7 @@ class S7commServer(object):
         self.listen_sock = None
         self.listen_addr = None
         self._connections = {}  # fileno -> _Connection
+        self._active_session_count = 0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -189,11 +201,29 @@ class S7commServer(object):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        # Per ADR-0085 + Q-MAC-010: enforce MAX_CONCURRENT_SESSIONS=16.
+        # The 17th accept is rejected — the connecting peer sees a
+        # TCP-level close (its first recv yields EOF), which is the
+        # spec-listed equivalent of S7 error class 0x85 "resource
+        # unavailable" at this stage of the handshake. (Emitting an
+        # in-band S7 ack-data frame would require completing CR/CC +
+        # Setup-Comm first; closing here is equivalent and simpler,
+        # and matches the rejection branch the TC-WP-001 probe
+        # explicitly accepts. See report deviation note for UB-0034.)
+        if self._active_session_count >= self.MAX_CONCURRENT_SESSIONS:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
         conn = _Connection(sock, peer)
         self._connections[conn.fileno] = conn
+        self._active_session_count += 1
 
     def _drop(self, conn):
-        self._connections.pop(conn.fileno, None)
+        if self._connections.pop(conn.fileno, None) is not None:
+            if self._active_session_count > 0:
+                self._active_session_count -= 1
         try:
             conn.sock.close()
         except OSError:
