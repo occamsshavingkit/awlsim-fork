@@ -48,6 +48,9 @@ class SFCm3(SFC): #+cdef
 			raise MaintenanceRequest(MaintenanceRequest.TYPE_SHUTDOWN,
 						 "SFC -3 shutdown request")
 		elif shutdownType == 2:
+			# UB-0029: write the RUN->STOP mode-transition entry
+			# (0x4304) before raising the STOP request.
+			self.cpu.writeStopModeTransitionEntry()
 			raise MaintenanceRequest(MaintenanceRequest.TYPE_STOP,
 						 "SFC -3 stop request")
 		else:

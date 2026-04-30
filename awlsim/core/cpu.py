@@ -1423,21 +1423,45 @@ class S7CPU(object): #+cdef
 
 		self.initClockMemState(force=True)
 
-		# Run startup OB
+		# Resolve which startup OB will dispatch. Cold-start OB102 is
+		# only used on 4xx-series CPUs; warm-start OB100 is the
+		# fallback. The chosen OB number is also used as the
+		# obNumber byte of the STOP->STARTUP mode-transition entry
+		# below, so it has to be computed before the OB runs.
 		ob102 = self.getOB(102)
 		ob100 = self.getOB(100)
 		if ob102 and self.is4accu:
-			# Cold start.
-			# This is only done on 4xx-series CPUs.
-			self.__runOB(ob102)
+			startupOb, startupObNumber = ob102, 102
 		elif ob100:
-			# Warm start.
-			# This really is a cold start, because remanent
-			# resources were reset. However we could not execute
-			# OB 102, so this is a fallback.
-			# This is not 100% compliant with real CPUs, but it probably
-			# is sane behavior.
-			self.__runOB(ob100)
+			startupOb, startupObNumber = ob100, 100
+		else:
+			startupOb, startupObNumber = None, 100
+
+		# UB-0029: STOP->STARTUP mode-transition entry. Real Siemens
+		# CPUs write 0x4301 ("Mode transition from STOP to STARTUP",
+		# SFC_e Vol 2/2 §35.5 p. 773) to the diagnostic buffer at the
+		# moment the CPU leaves STOP and enters STARTUP, BEFORE the
+		# startup OB dispatches. Priority class 27 is the warm/hot/
+		# cold restart class shared by OB100/OB101/OB102 (Vol 1 ToC
+		# §1). INFO1/INFO2 carry no defined semantic for mode
+		# transitions per §35.5; default to zero.
+		from awlsim.core.systemblocks.system_diag_buffer import (
+			appendDiagBufferEntry,
+		)
+		appendDiagBufferEntry(
+			eventId=0x4301,
+			priorityClass=27,
+			obNumber=startupObNumber,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
+
+		# Run startup OB
+		if startupOb is not None:
+			# Warm start (OB100) really behaves as a cold start here,
+			# because remanent resources were reset. This is not 100%
+			# compliant with real CPUs, but it probably is sane behavior.
+			self.__runOB(startupOb)
 
 		# Real Siemens CPUs write a 0x13xx STARTUP entry to the
 		# diagnostic buffer when entering RUN from cold start. STEP 7's
@@ -1447,15 +1471,48 @@ class S7CPU(object): #+cdef
 		# OB100 entered" — the most-cited 0x13xx STARTUP code,
 		# mask-test compatible with AC-WP-005.1's 0x13xx pattern).
 		# INFO1/INFO2 carry no defined semantic for STARTUP per
-		# ADR-0082; default to zero. Lazy import keeps the cpu.py
-		# top-level import surface unchanged.
-		from awlsim.core.systemblocks.system_diag_buffer import (
-			appendDiagBufferEntry,
-		)
+		# ADR-0082; default to zero. (UB-0028.)
 		appendDiagBufferEntry(
 			eventId=0x1381,
 			priorityClass=1,
 			obNumber=100,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
+
+		# UB-0029: STARTUP->RUN mode-transition entry. Real Siemens
+		# CPUs write 0x4302 ("Mode transition from STARTUP to RUN",
+		# SFC_e Vol 2/2 §35.5 p. 773) once OB100/OB102 completes and
+		# the CPU enters cyclic RUN. Priority class 1 / OB1 are the
+		# RUN context. Real CPUs write both the 0x13xx STARTUP entry
+		# and the 0x4302 mode-transition entry at this boundary, so
+		# we keep the UB-0028 0x1381 write above and add 0x4302 here.
+		appendDiagBufferEntry(
+			eventId=0x4302,
+			priorityClass=1,
+			obNumber=1,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
+
+	# UB-0029: RUN -> STOP mode-transition entry. Called from the
+	# operator-induced STOP path (SFC 46 "STP" and SFC -3 type 2).
+	# Real Siemens CPUs write 0x4304 ("STOP caused by PG STOP
+	# operation or by SFB 20 'STOP'", SFC_e Vol 2/2 §35.5 p. 773) at
+	# the entry into STOP. Fault-induced STOP variants (0x4540 ..
+	# 0x49A8 per §35.5, ~70 codes) are out of scope for this commit
+	# and remain unhooked; future work can wire them per simulated-
+	# fault path. obNumber=0 reflects that no OB is associated with
+	# the STOP transition itself; priority class 1 reflects we are
+	# transitioning out of the RUN context.
+	def writeStopModeTransitionEntry(self):
+		from awlsim.core.systemblocks.system_diag_buffer import (
+			appendDiagBufferEntry,
+		)
+		appendDiagBufferEntry(
+			eventId=0x4304,
+			priorityClass=1,
+			obNumber=0,
 			info1Word=0x0000,
 			info2DWord=0x00000000,
 		)
