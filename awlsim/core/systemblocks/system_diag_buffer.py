@@ -39,6 +39,8 @@
 from __future__ import division, absolute_import, print_function, unicode_literals
 from awlsim.common.compat import *
 
+import collections
+
 from awlsim.core.systemblocks.system_clock_state import (
 	datetime_to_dt_bytes,
 	getCurrentDateTime,
@@ -47,6 +49,7 @@ from awlsim.core.systemblocks.system_clock_state import (
 
 __all__ = [
 	"DIAG_BUFFER_ENTRY_SIZE",
+	"DIAG_BUFFER_CAPACITY",
 	"appendDiagBufferEntry",
 	"getDiagBuffer",
 	"resetDiagBuffer",
@@ -56,19 +59,27 @@ __all__ = [
 # Every entry is exactly 20 bytes per SFC_e ch 13.4.
 DIAG_BUFFER_ENTRY_SIZE = 20
 
+# Diag buffer is a 100-entry ring with FIFO eviction (oldest dropped) per
+# ADR-0085 § "Diagnostic buffer entry format". 100 matches the default
+# size on a typical S7-400 CPU; real hardware exposes this as a
+# configurable parameter, but the default is the relevant figure here.
+DIAG_BUFFER_CAPACITY = 100
+
 # Module-level diag buffer. Newest entries appended at the end. Readers
 # that want "most recent first" (SZL 0x01A0) should iterate in reverse.
-_diagBuffer = []  # type: list
+# Bounded deque: appending past DIAG_BUFFER_CAPACITY evicts the oldest
+# entry from the left, matching the documented S7 ring semantics.
+_diagBuffer = collections.deque(maxlen=DIAG_BUFFER_CAPACITY)
 
 
 def getDiagBuffer():
-	"""Return the raw diag-buffer list. Callers must not mutate."""
+	"""Return the raw diag-buffer deque. Callers must not mutate."""
 	return _diagBuffer
 
 
 def resetDiagBuffer():
 	"""Drop all diag-buffer entries. Intended for test setup only."""
-	del _diagBuffer[:]
+	_diagBuffer.clear()
 
 
 def appendDiagBufferEntry(eventId, priorityClass, obNumber,
