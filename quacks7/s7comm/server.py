@@ -94,7 +94,7 @@ class S7commServer(object):
         self.config = config
         self.run_controller = (run_controller
                                if run_controller is not None
-                               else plc_control.PlcRunController())
+                               else plc_control.PlcRunController(cpu=cpu))
         self.catalog = catalog if catalog is not None else default_catalog()
         self.diag_buffer = diag_buffer
         self.listen_sock = None

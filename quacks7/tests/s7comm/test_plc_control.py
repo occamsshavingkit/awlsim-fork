@@ -10,11 +10,14 @@
 #
 
 import unittest
+import struct
 
+from awlsim.common.blockinfo import BlockInfo
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions.plc_control import (
     CONTROL_FUNCTION,
     PI_COLD_START,
+    PI_DELETE,
     PI_MEMORY_RESET,
     PI_WARM_RESTART,
     PlcControlError,
@@ -32,6 +35,57 @@ from quacks7.s7comm.functions.plc_control import (
     handle_stop,
 )
 from quacks7.s7comm.session import S7Session
+
+
+def _control_pi_request(pdu_ref, service_name, parameter_block):
+    tag = service_name.encode("ascii")
+    param = (
+        struct.pack(">B6xBH", CONTROL_FUNCTION, 0xFD, len(parameter_block))
+        + parameter_block
+        + bytes((len(tag),))
+        + tag)
+    header = s7header.encode_job(pdu_ref, len(param), 0)
+    return header + param
+
+
+def _delete_id(type_code, block_number, filesystem=b"P"):
+    return type_code + ("%05d" % block_number).encode("ascii") + filesystem
+
+
+def _delete_request(pdu_ref, identifiers):
+    parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
+    return _control_pi_request(pdu_ref, PI_DELETE, parameter_block)
+
+
+class FakeDeleteCpu(object):
+
+    def __init__(self, blocks):
+        self.blocks = set(blocks)
+        self.removed = []
+
+    def getBlockInfos(self, getOBInfo=False, getFCInfo=False,
+                      getFBInfo=False, getDBInfo=False, getUDTInfo=False):
+        wants = set()
+        if getOBInfo:
+            wants.add(BlockInfo.TYPE_OB)
+        if getFCInfo:
+            wants.add(BlockInfo.TYPE_FC)
+        if getFBInfo:
+            wants.add(BlockInfo.TYPE_FB)
+        if getDBInfo:
+            wants.add(BlockInfo.TYPE_DB)
+        if getUDTInfo:
+            wants.add(BlockInfo.TYPE_UDT)
+        return [BlockInfo(block_type, block_number)
+                for block_type, block_number in sorted(self.blocks)
+                if block_type in wants]
+
+    def removeBlock(self, block_info, sanityChecks=True):
+        key = (block_info.blockType, block_info.blockIndex)
+        if key not in self.blocks:
+            raise KeyError(key)
+        self.blocks.remove(key)
+        self.removed.append((key, sanityChecks))
 
 
 class PlcRunControllerTest(unittest.TestCase):
@@ -62,6 +116,13 @@ class PlcRunControllerTest(unittest.TestCase):
         c.memory_reset()
         self.assertEqual(c.state, PlcRunController.STATE_MEMRESET)
         self.assertFalse(c.is_running)
+
+    def test_delete_blocks_routes_to_cpu(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_DB, 7)})
+        c = PlcRunController(cpu=cpu)
+        c.delete_blocks([BlockInfo(BlockInfo.TYPE_DB, 7)])
+        self.assertEqual(cpu.removed,
+                         [((BlockInfo.TYPE_DB, 7), False)])
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +289,84 @@ class DecodeControlRequestTest(unittest.TestCase):
         with self.assertRaises(PlcControlError):
             decode_control_request(bytes(bad))
 
+    def test_delete_db_only_request_decodes_block_identifier(self):
+        pdu = _delete_request(0x0D01, [_delete_id(b"0B", 123)])
+
+        header, request = decode_control_request(pdu)
+
+        self.assertEqual(header.pdu_ref, 0x0D01)
+        self.assertEqual(request, PI_DELETE)
+        self.assertEqual(len(request.block_identifiers), 1)
+        self.assertEqual(request.block_identifiers[0].block_type,
+                         BlockInfo.TYPE_DB)
+        self.assertEqual(request.block_identifiers[0].block_number, 123)
+        self.assertEqual(request.block_identifiers[0].filesystem, b"P")
+
+    def test_delete_mixed_type_request_decodes_all_identifiers(self):
+        pdu = _delete_request(0, [
+            _delete_id(b"0A", 1),
+            _delete_id(b"0B", 2),
+            _delete_id(b"0D", 3),
+            _delete_id(b"0F", 4),
+        ])
+
+        _header, request = decode_control_request(pdu)
+
+        self.assertEqual(
+            [(ident.block_type, ident.block_number)
+             for ident in request.block_identifiers],
+            [(BlockInfo.TYPE_OB, 1),
+             (BlockInfo.TYPE_DB, 2),
+             (BlockInfo.TYPE_FC, 3),
+             (BlockInfo.TYPE_FB, 4)])
+
+    def test_delete_request_with_count_mismatch_is_rejected(self):
+        parameter_block = (
+            bytes((2, 0x00))
+            + _delete_id(b"0B", 1))
+        pdu = _control_pi_request(0, PI_DELETE, parameter_block)
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_with_empty_list_is_rejected(self):
+        pdu = _delete_request(0, [])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_with_duplicate_identifier_is_rejected(self):
+        pdu = _delete_request(0, [
+            _delete_id(b"0B", 1),
+            _delete_id(b"0B", 1),
+        ])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_with_noncanonical_identifier_is_rejected(self):
+        pdu = _delete_request(0, [_delete_id(b"0b", 1, filesystem=b"p")])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_over_sixteen_blocks_is_rejected(self):
+        parameter_block = (
+            bytes((17, 0x00))
+            + b"".join(_delete_id(b"0B", i) for i in range(17)))
+        pdu = _control_pi_request(0, PI_DELETE, parameter_block)
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_accepts_sixteen_blocks(self):
+        pdu = _delete_request(
+            0, [_delete_id(b"0B", i) for i in range(16)])
+
+        _header, request = decode_control_request(pdu)
+
+        self.assertEqual(len(request.block_identifiers), 16)
+
 
 class EncodeControlResponseTest(unittest.TestCase):
 
@@ -271,6 +410,77 @@ class HandleControlTest(unittest.TestCase):
         pdu = encode_control_request(0, PI_WARM_RESTART)
         handle_control(self.session, pdu, self.controller)
         self.assertGreaterEqual(self.session.last_activity, before)
+
+    def test_delete_db_only_request_removes_db(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_DB, 12)})
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0x0D10, [_delete_id(b"0B", 12)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertEqual(cpu.removed,
+                         [((BlockInfo.TYPE_DB, 12), False)])
+        header, _, _ = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertEqual(header.pdu_ref, 0x0D10)
+
+    def test_delete_ob_only_request_removes_ob(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_OB, 1)})
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0, [_delete_id(b"0A", 1)])
+
+        handle_control(self.session, pdu, controller)
+
+        self.assertEqual(cpu.removed,
+                         [((BlockInfo.TYPE_OB, 1), False)])
+
+    def test_delete_mixed_type_request_removes_each_existing_block(self):
+        blocks = {
+            (BlockInfo.TYPE_OB, 1),
+            (BlockInfo.TYPE_DB, 2),
+            (BlockInfo.TYPE_FC, 3),
+            (BlockInfo.TYPE_FB, 4),
+        }
+        cpu = FakeDeleteCpu(blocks)
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0, [
+            _delete_id(b"0A", 1),
+            _delete_id(b"0B", 2),
+            _delete_id(b"0D", 3),
+            _delete_id(b"0F", 4),
+        ])
+
+        handle_control(self.session, pdu, controller)
+
+        self.assertEqual(
+            [item[0] for item in cpu.removed],
+            [(BlockInfo.TYPE_OB, 1),
+             (BlockInfo.TYPE_DB, 2),
+             (BlockInfo.TYPE_FC, 3),
+             (BlockInfo.TYPE_FB, 4)])
+
+    def test_delete_missing_block_reports_error_and_removes_existing_blocks(self):
+        cpu = FakeDeleteCpu({
+            (BlockInfo.TYPE_DB, 1),
+            (BlockInfo.TYPE_DB, 2),
+        })
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0, [
+            _delete_id(b"0B", 1),
+            _delete_id(b"0B", 99),
+            _delete_id(b"0B", 2),
+        ])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertEqual(
+            cpu.removed,
+            [((BlockInfo.TYPE_DB, 1), False),
+             ((BlockInfo.TYPE_DB, 2), False)])
+        self.assertEqual(cpu.blocks, set())
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
 
 
 class StopThenWarmRestartRoundTripTest(unittest.TestCase):

@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 
+from awlsim.common.blockinfo import BlockInfo
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
 from quacks7.s7comm.functions import (
     address,
@@ -105,9 +106,35 @@ class FakeCpu(object):
         self.outputs = FakeMemory(32)
         self.flags = FakeMemory(32)
         self._dbs = {}
+        self.blocks = set()
+        self.removed_blocks = []
 
     def getDB(self, number):
         return self._dbs.get(number)
+
+    def getBlockInfos(self, getOBInfo=False, getFCInfo=False,
+                      getFBInfo=False, getDBInfo=False, getUDTInfo=False):
+        wants = set()
+        if getOBInfo:
+            wants.add(BlockInfo.TYPE_OB)
+        if getFCInfo:
+            wants.add(BlockInfo.TYPE_FC)
+        if getFBInfo:
+            wants.add(BlockInfo.TYPE_FB)
+        if getDBInfo:
+            wants.add(BlockInfo.TYPE_DB)
+        if getUDTInfo:
+            wants.add(BlockInfo.TYPE_UDT)
+        return [BlockInfo(block_type, block_number)
+                for block_type, block_number in sorted(self.blocks)
+                if block_type in wants]
+
+    def removeBlock(self, block_info, sanityChecks=True):
+        key = (block_info.blockType, block_info.blockIndex)
+        if key not in self.blocks:
+            raise KeyError(key)
+        self.blocks.remove(key)
+        self.removed_blocks.append((key, sanityChecks))
 
 
 class FakeCpuConfig(object):
@@ -174,6 +201,27 @@ class _SocketClient(object):
         return bytes(buf)
 
 
+def _control_pi_request(pdu_ref, service_name, parameter_block):
+    tag = service_name.encode("ascii")
+    param = (
+        struct.pack(">B6xBH", plc_control.CONTROL_FUNCTION, 0xFD,
+                    len(parameter_block))
+        + parameter_block
+        + bytes((len(tag),))
+        + tag)
+    header = s7header.encode_job(pdu_ref, len(param), 0)
+    return header + param
+
+
+def _delete_id(type_code, block_number, filesystem=b"P"):
+    return type_code + ("%05d" % block_number).encode("ascii") + filesystem
+
+
+def _delete_request(pdu_ref, identifiers):
+    parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
+    return _control_pi_request(pdu_ref, plc_control.PI_DELETE, parameter_block)
+
+
 class S7CommServerIntegrationTest(unittest.TestCase):
     """Full CR → CC → Setup → ReadVar → WriteVar → ReadSZL → Stop →
     Control conversation over a real TCP socket.
@@ -195,6 +243,19 @@ class S7CommServerIntegrationTest(unittest.TestCase):
         thread.stop()
         thread.join(timeout=2.0)
         server.close()
+
+    def _connect_ready_client(self, host, port):
+        client = _SocketClient(host, port)
+        cr = cotp.CotpConnect(
+            pdu_type=cotp.COTP_PDU_CR,
+            dst_ref=0x0000, src_ref=0x0001,
+            src_tsap=b"\x01\x00", dst_tsap=b"\x01\x02")
+        client.exchange(tpkt.encode(cotp.encode_connect(cr)))
+        setup_req = setup_comm.encode_request(
+            pdu_ref=0x0100,
+            max_amq_calling=8, max_amq_called=8, pdu_length=480)
+        client.exchange(tpkt.encode(cotp.encode_dt(setup_req)))
+        return client
 
     # ------------------------------------------------------------------
 
@@ -306,6 +367,109 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                 self.assertEqual(
                     server.run_controller.state,
                     plc_control.PlcRunController.STATE_RUN)
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_delete_removes_block_through_default_server_controller(self):
+        server, thread, host, port, cpu = self._start_server()
+        cpu.blocks.add((BlockInfo.TYPE_DB, 7))
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                delete_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        _delete_request(0x0700, [_delete_id(b"0B", 7)]))))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(delete_ack))
+                header = s7header.decode(s7_ack)
+
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                self.assertNotIn((BlockInfo.TYPE_DB, 7), cpu.blocks)
+                self.assertEqual(cpu.removed_blocks,
+                                 [((BlockInfo.TYPE_DB, 7), False)])
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_malformed_delete_returns_error_without_deleting_or_dropping(self):
+        server, thread, host, port, cpu = self._start_server()
+        cpu.blocks.add((BlockInfo.TYPE_DB, 7))
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                malformed = _delete_request(0x0701, [
+                    _delete_id(b"0B", 7),
+                    _delete_id(b"0B", 7),
+                ])
+                delete_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(malformed)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(delete_ack))
+                header = s7header.decode(s7_ack)
+                _header, param, data = s7header.split(s7_ack)
+
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                self.assertNotEqual(header.error_class, 0)
+                self.assertEqual(param, b"")
+                self.assertEqual(data, b"")
+                self.assertIn((BlockInfo.TYPE_DB, 7), cpu.blocks)
+                self.assertEqual(cpu.removed_blocks, [])
+
+                ctl_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        plc_control.encode_control_request(
+                            pdu_ref=0x0702,
+                            pi_service=plc_control.PI_WARM_RESTART))))
+                s7_ctl_ack, _ = cotp.decode_dt(tpkt.decode(ctl_ack))
+                self.assertEqual(
+                    s7header.decode(s7_ctl_ack).msg_type,
+                    s7header.S7_TYPE_ACK_DATA)
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_missing_delete_reports_error_removes_siblings_and_keeps_socket(self):
+        server, thread, host, port, cpu = self._start_server()
+        cpu.blocks.update({
+            (BlockInfo.TYPE_DB, 1),
+            (BlockInfo.TYPE_DB, 2),
+        })
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                delete_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        _delete_request(0x0703, [
+                            _delete_id(b"0B", 1),
+                            _delete_id(b"0B", 99),
+                            _delete_id(b"0B", 2),
+                        ]))))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(delete_ack))
+                header = s7header.decode(s7_ack)
+                _header, param, data = s7header.split(s7_ack)
+
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                self.assertNotEqual(header.error_class, 0)
+                self.assertNotEqual(header.error_code, 0)
+                self.assertEqual(param, b"")
+                self.assertEqual(data, b"")
+                self.assertEqual(cpu.blocks, set())
+                self.assertEqual(
+                    cpu.removed_blocks,
+                    [((BlockInfo.TYPE_DB, 1), False),
+                     ((BlockInfo.TYPE_DB, 2), False)])
+
+                ctl_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        plc_control.encode_control_request(
+                            pdu_ref=0x0704,
+                            pi_service=plc_control.PI_WARM_RESTART))))
+                s7_ctl_ack, _ = cotp.decode_dt(tpkt.decode(ctl_ack))
+                self.assertEqual(
+                    s7header.decode(s7_ctl_ack).msg_type,
+                    s7header.S7_TYPE_ACK_DATA)
             finally:
                 client.close()
         finally:
