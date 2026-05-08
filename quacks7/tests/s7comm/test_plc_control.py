@@ -76,38 +76,48 @@ def _ready_session():
     return session
 
 
-def _raw_db_payload(block_number=999, payload=b"\xa5\x5a"):
+def _raw_db_payload(block_number=999, payload=b"\xa5\x5a",
+                    interface=b"\x5a\x00\x05\xe7\x03\x05\x00\x01"
+                              b"\x00\x11\x04\x01\x02\x0c"):
     raw = bytearray(88)
+    raw[0:2] = b"pp"
+    raw[2:5] = b"\x01\x01\x05"
     raw[5] = 0x0A
     raw[6:8] = struct.pack(">H", block_number)
     raw[8:12] = struct.pack(">I", len(raw))
-    raw[32:36] = struct.pack(">I", 2)
-    raw[0x32:0x32 + len(payload)] = payload
+    raw[28:30] = struct.pack(">H", len(interface))
+    raw[32:36] = struct.pack(">I", len(payload))
+    data_start = 36 + len(interface)
+    raw[36:data_start] = interface
+    raw[data_start:data_start + len(payload)] = payload
     return bytes(raw)
 
 
 def _stage_pending_db(session, block_number=999, raw=None, deadline=None,
-                      staged_block_type=block_download.BLOCK_TYPE_DB):
+                      staged_block_type=block_download.BLOCK_TYPE_DB,
+                      decoded_data=b"\xa5\x5a"):
     if raw is None:
-        raw = _raw_db_payload(block_number=block_number)
+        raw = _raw_db_payload(
+            block_number=block_number, payload=decoded_data)
     pending = session.begin_download(
         block_type=block_download.BLOCK_TYPE_DB,
         block_number=block_number,
         filename=(b"_0B" + ("%05d" % block_number).encode("ascii") + b"P"),
         filesystem=b"P",
         expected_load_memory_length=len(raw),
-        expected_mc7_length=2)
+        expected_mc7_length=len(decoded_data))
     if deadline is not None:
         pending.deadline = deadline
     pending.pending_activation_state = PendingActivationState(
         block_type=staged_block_type,
         block_number=block_number,
         filename=pending.filename,
-        raw_bytes=raw,
+        decoded_data_bytes=decoded_data,
+        interface_bytes=raw[36:50],
         expected_load_memory_length=len(raw),
         observed_load_memory_length=len(raw),
-        expected_mc7_length=2,
-        observed_mc7_length=2)
+        expected_mc7_length=len(decoded_data),
+        observed_mc7_length=len(decoded_data))
     return pending
 
 
@@ -152,6 +162,16 @@ class FakeActivationCpu(object):
 
     def getDB(self, number):
         return self._dbs.get(number)
+
+
+class FakeFailingActivationCpu(FakeActivationCpu):
+
+    def addDB(self, db):
+        self._dbs[db.index] = db
+        raise RuntimeError("simulated addDB failure")
+
+    def removeBlock(self, block_info, sanityChecks=True):
+        self._dbs.pop(block_info.blockIndex, None)
 
 
 class PlcRunControllerTest(unittest.TestCase):
@@ -611,10 +631,11 @@ class HandleControlTest(unittest.TestCase):
         self.assertNotEqual(header.error_class, 0)
         self.assertNotEqual(header.error_code, 0)
 
-    def test_insert_activates_staged_db_as_linear_memory(self):
+    def test_insert_activates_staged_db_from_decoded_bytes(self):
         cpu = FakeActivationCpu()
         controller = PlcRunController(cpu=cpu)
-        _stage_pending_db(self.session, block_number=999)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
         pdu = _insert_request(0x0E10, [_delete_id(b"0B", 999)])
 
         resp = handle_control(self.session, pdu, controller)
@@ -623,7 +644,7 @@ class HandleControlTest(unittest.TestCase):
         self.assertIsNotNone(db)
         self.assertEqual(
             bytes(db.structInstance.memory.getDataBytes()[:2]),
-            b"\xa5\x5a")
+            b"\x11\x22")
         self.assertIsNone(self.session.pending_download)
         header, _, _ = s7header.split(resp)
         self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
@@ -635,14 +656,16 @@ class HandleControlTest(unittest.TestCase):
         controller = PlcRunController(cpu=cpu)
         _stage_pending_db(
             self.session, block_number=999,
-            raw=_raw_db_payload(block_number=999, payload=b"\x11\x22"))
+            raw=_raw_db_payload(block_number=999, payload=b"\x11\x22"),
+            decoded_data=b"\x11\x22")
         pdu = _insert_request(0x0E1B, [_delete_id(b"0B", 999)])
         handle_control(self.session, pdu, controller)
         self.assertIsNone(self.session.pending_download)
 
         _stage_pending_db(
             self.session, block_number=999,
-            raw=_raw_db_payload(block_number=999, payload=b"\xa5\x5a"))
+            raw=_raw_db_payload(block_number=999, payload=b"\xa5\x5a"),
+            decoded_data=b"\xa5\x5a")
         pending_out = bytearray(b"queued-job")
 
         resp = handle_control(
@@ -657,6 +680,59 @@ class HandleControlTest(unittest.TestCase):
         header, _, _ = s7header.split(resp)
         self.assertNotEqual(header.error_class, 0)
         self.assertNotEqual(header.error_code, 0)
+
+    def test_insert_rejects_malformed_decoded_state_and_clears_staged_db(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        staged = self.session.pending_download.pending_activation_state
+        staged.decoded_data_bytes = None
+        pdu = _insert_request(0x0E21, [_delete_id(b"0B", 999)])
+        pending_out = bytearray(b"queued-job")
+
+        resp = handle_control(
+            self.session, pdu, controller, pending_out=pending_out)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        self.assertEqual(pending_out, bytearray())
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_catches_install_exception_and_clears_staged_db(self):
+        cpu = FakeFailingActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        pdu = _insert_request(0x0E23, [_delete_id(b"0B", 999)])
+        pending_out = bytearray(b"queued-job")
+
+        resp = handle_control(
+            self.session, pdu, controller, pending_out=pending_out)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        self.assertEqual(pending_out, bytearray())
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_does_not_activate_staged_db_from_another_session(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        other_session = _ready_session()
+        _stage_pending_db(other_session, block_number=999)
+        pdu = _insert_request(0x0E22, [_delete_id(b"0B", 999)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNotNone(other_session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
 
     def test_insert_rejects_missing_staged_activation(self):
         cpu = FakeActivationCpu()
@@ -836,18 +912,38 @@ class HandleControlTest(unittest.TestCase):
         self.assertIsNotNone(
             self.session.pending_download.pending_activation_state)
 
-    def test_malformed_legacy_control_does_not_clear_staged_activation(self):
+    def test_malformed_legacy_control_clears_staged_activation(self):
         _stage_pending_db(self.session, block_number=999)
         malformed = bytearray(encode_control_request(0x0E18, PI_WARM_RESTART))
         malformed[-1] = ord("X")
+        pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(self.session, bytes(malformed), self.controller)
+        resp = handle_control(
+            self.session, bytes(malformed), self.controller,
+            pending_out=pending_out)
 
         header, _, _ = s7header.split(resp)
         self.assertNotEqual(header.error_class, 0)
-        self.assertIsNotNone(self.session.pending_download)
-        self.assertIsNotNone(
-            self.session.pending_download.pending_activation_state)
+        self.assertIsNone(self.session.pending_download)
+        self.assertEqual(pending_out, bytearray())
+
+    def test_malformed_legacy_control_prevents_later_stale_insert(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        malformed = bytearray(encode_control_request(0x0E24, PI_WARM_RESTART))
+        malformed[-1] = ord("X")
+        handle_control(self.session, bytes(malformed), controller)
+
+        resp = handle_control(
+            self.session,
+            _insert_request(0x0E25, [_delete_id(b"0B", 999)]),
+            controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
 
 
 class StopThenWarmRestartRoundTripTest(unittest.TestCase):

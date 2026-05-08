@@ -49,6 +49,85 @@ from quacks7.mc7.model import (
 )
 
 
+LIVE_DB_LOAD_MEMORY_HEADER_LENGTH = 36
+LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH = 36
+
+
+class LiveDbLoadMemoryDecodeError(ValueError):
+    """Malformed live DB load-memory image."""
+
+
+class LiveDbLoadMemory(object):
+    """Decoded live DB load-memory bytes awaiting activation."""
+
+    __slots__ = (
+        "db_number",
+        "load_memory_length",
+        "interface_length",
+        "data_length",
+        "interface_bytes",
+        "data_bytes",
+    )
+
+    def __init__(self, db_number, load_memory_length, interface_length,
+                 data_length, interface_bytes, data_bytes):
+        self.db_number = db_number
+        self.load_memory_length = load_memory_length
+        self.interface_length = interface_length
+        self.data_length = data_length
+        self.interface_bytes = interface_bytes
+        self.data_bytes = data_bytes
+
+
+def decode_live_db_load_memory(raw_bytes, expected_block_number,
+                               expected_load_memory_length,
+                               expected_data_length):
+    """Decode a DB live-download load-memory image.
+
+    The live DB image is a fixed 36-byte header, a variable interface
+    section, the initial DB data bytes, and a 36-byte trailing
+    load-memory footer. All declared bounds are checked before slicing.
+    """
+    raw = bytes(raw_bytes)
+    raw_len = len(raw)
+    if raw_len != expected_load_memory_length:
+        raise LiveDbLoadMemoryDecodeError("DB load-memory length mismatch")
+    if raw_len < LIVE_DB_LOAD_MEMORY_HEADER_LENGTH:
+        raise LiveDbLoadMemoryDecodeError("DB load-memory header truncated")
+
+    observed_load_length = struct.unpack_from(">I", raw, 8)[0]
+    observed_block_number = struct.unpack_from(">H", raw, 6)[0]
+    interface_length = struct.unpack_from(">H", raw, 28)[0]
+    data_length = struct.unpack_from(">I", raw, 32)[0]
+
+    if raw[0:2] != b"pp":
+        raise LiveDbLoadMemoryDecodeError("DB load-memory signature mismatch")
+    if raw[5] != BlockType.DB or observed_block_number != expected_block_number:
+        raise LiveDbLoadMemoryDecodeError("DB load-memory identity mismatch")
+    if observed_load_length != expected_load_memory_length:
+        raise LiveDbLoadMemoryDecodeError("DB load-memory declared length mismatch")
+    if data_length != expected_data_length:
+        raise LiveDbLoadMemoryDecodeError("DB data length mismatch")
+    if interface_length <= 0:
+        raise LiveDbLoadMemoryDecodeError("DB interface section missing")
+
+    interface_start = LIVE_DB_LOAD_MEMORY_HEADER_LENGTH
+    data_start = interface_start + interface_length
+    data_end = data_start + data_length
+    if data_start > raw_len or data_end > raw_len:
+        raise LiveDbLoadMemoryDecodeError("DB section bounds impossible")
+    if raw_len - data_end != LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH:
+        raise LiveDbLoadMemoryDecodeError("DB section footer length mismatch")
+
+    return LiveDbLoadMemory(
+        db_number=observed_block_number,
+        load_memory_length=observed_load_length,
+        interface_length=interface_length,
+        data_length=data_length,
+        interface_bytes=raw[interface_start:data_start],
+        data_bytes=raw[data_start:data_end])
+
+
 # ---------------------------------------------------------------------------
 # Low-level dBASE III reader
 # ---------------------------------------------------------------------------

@@ -323,12 +323,10 @@ def _decode_control_service_name(request_pdu):
         raise PlcControlError("PLC Control service name is not ASCII")
 
 
-def _malformed_control_could_insert_staged_download(
+def _malformed_control_should_clear_staged_download(
         session, request_pdu, service_name):
     if service_name == PI_INSERT:
         return True
-    if service_name is not None:
-        return False
     pending = session.pending_download
     if pending is None or pending.pending_activation_state is None:
         return False
@@ -340,7 +338,7 @@ def _malformed_control_could_insert_staged_download(
         return False
     if param[0] != CONTROL_FUNCTION:
         return False
-    return PI_INSERT.encode("ascii") in bytes(param[CONTROL_HEADER_SIZE:])
+    return True
 
 
 def _decode_legacy_pi_service(pi_block):
@@ -503,16 +501,19 @@ def _activate_pending_db_download(session, cpu, identifier, pending_out=None):
     if not _pending_db_download_identifier_matches(pending, staged, identifier):
         return False
 
-    raw = bytes(staged.raw_bytes)
-    if len(raw) < 0x32:
+    try:
+        db_image = bytes(staged.decoded_data_bytes)
+    except (TypeError, ValueError):
         return False
-    if not _install_linear_db(cpu, identifier.block_number, raw[0x32:]):
+    if len(db_image) != staged.observed_mc7_length:
+        return False
+    if not _install_linear_db(cpu, identifier.block_number, db_image):
         return False
     LOG.warning(
         "live_block_download_activated peer=%r block_type=0x%02X "
         "block_number=%d bytes=%d",
         session.peer_address, staged.block_type, staged.block_number,
-        len(raw))
+        len(db_image))
     block_download.clear_download_exchange(session, pending_out)
     return True
 
@@ -545,20 +546,50 @@ def _install_linear_db(cpu, db_number, image):
             return True
         except TypeError:
             pass
+        except Exception:
+            _rollback_partial_db(cpu, db_number)
+            LOG.exception(
+                "live_block_download_activation_failed block_number=%d",
+                db_number)
+            return False
 
     if add_db is None:
         return False
     try:
-        created = add_db(db_number, byte_count=len(image))
-    except TypeError:
-        created = add_db(db_number, len(image))
-    get_db = getattr(cpu, "getDB", None)
-    if created is None and get_db is not None:
-        created = get_db(db_number)
-    if created is None:
-        return True
-    _write_db_image(created, image)
+        try:
+            created = add_db(db_number, byte_count=len(image))
+        except TypeError:
+            created = add_db(db_number, len(image))
+        get_db = getattr(cpu, "getDB", None)
+        if created is None and get_db is not None:
+            created = get_db(db_number)
+        if created is not None:
+            _write_db_image(created, image)
+    except Exception:
+        _rollback_partial_db(cpu, db_number)
+        LOG.exception(
+            "live_block_download_activation_failed block_number=%d",
+            db_number)
+        return False
     return True
+
+
+def _rollback_partial_db(cpu, db_number):
+    block_info = BlockInfo(BlockInfo.TYPE_DB, db_number)
+    remove_block = getattr(cpu, "removeBlock", None)
+    if remove_block is not None:
+        try:
+            _call_remove_block(cpu, block_info)
+            return
+        except Exception:
+            LOG.exception(
+                "live_block_download_activation_rollback_failed "
+                "block_number=%d",
+                db_number)
+
+    dbs = getattr(cpu, "_dbs", None)
+    if isinstance(dbs, dict):
+        dbs.pop(db_number, None)
 
 
 def _db_exists_for_activation(cpu, db_number):
@@ -627,7 +658,7 @@ def handle_control(
         header, request = decode_control_request(request_pdu)
     except PlcControlError:
         header = s7header.decode(request_pdu)
-        if _malformed_control_could_insert_staged_download(
+        if _malformed_control_should_clear_staged_download(
                 session, request_pdu, service_name):
             block_download.clear_download_exchange(
                 session, pending_out, "insert_malformed")
