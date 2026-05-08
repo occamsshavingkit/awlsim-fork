@@ -31,8 +31,8 @@ DEFAULT_MAX_AMQ_CALLED = 1
 class PendingDownload(object):
     """Per-session live block-download state.
 
-    Later 0x1B/0x1C slices append to ``arrived_bytes`` and fill the
-    outstanding PDU references; this S1 slice only creates the record.
+    0x1B / 0x1C slices append to ``arrived_bytes`` and fill the
+    outstanding PDU references.
     """
     __slots__ = (
         "block_type",

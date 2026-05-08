@@ -347,6 +347,12 @@ class S7commServer(object):
                         session, s7_pdu, self.cpu)
             return None
 
+        if header.msg_type == s7header.S7_TYPE_ACK_DATA:
+            if not session.is_ready:
+                return None
+            return block_download.handle_download_block_ack_data(
+                session, s7_pdu)
+
         return None
 
     def _download_load_memory_ceiling(self):

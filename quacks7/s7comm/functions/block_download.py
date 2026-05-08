@@ -4,14 +4,19 @@
 #
 # This slice accepts the PG-originated Request Download job and records
 # enough per-session state for the later PLC-originated 0x1B/0x1C
-# exchange. Payload transfer and DB activation intentionally land later.
+# exchange. This slice adds the PLC-originated 0x1B job and PG Ack_Data
+# payload accumulation. DB activation intentionally lands later.
 #
+
+import struct
+import time
 
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
 
 
 REQUEST_DOWNLOAD_FUNCTION = 0x1A
+DOWNLOAD_BLOCK_FUNCTION = 0x1B
 
 BLOCK_TYPE_OB = block_list.BLOCK_TYPE_OB
 BLOCK_TYPE_DB = block_list.BLOCK_TYPE_DB
@@ -23,6 +28,8 @@ BLOCK_TYPE_SFB = block_list.BLOCK_TYPE_SFB
 
 S7_ERROR_CLASS_APP = 0x81
 S7_ERROR_CODE_UNSUPPORTED = 0x04
+S7_ERROR_CLASS_SESSION = 0xD4
+S7_ERROR_CODE_INVALID_STATE = 0x01
 
 # S7-300/400 DBs are conventionally capped at 64 KiB minus overhead.
 # Keep the default conservative; tests and future config plumbing can
@@ -42,6 +49,10 @@ _DOWNLOAD_TYPE_MAP = {
 
 class BlockDownloadError(Exception):
     """Malformed Request Download PDU."""
+
+
+class DownloadBlockAckDataError(Exception):
+    """Malformed or unexpected Download Block Ack-Data PDU."""
 
 
 class RequestDownloadParam(object):
@@ -76,6 +87,34 @@ def encode_error_response(pdu_ref, error_class=S7_ERROR_CLASS_APP,
         pdu_ref, 0, 0,
         error_class=error_class,
         error_code=error_code)
+
+
+def encode_invalid_state_response(pdu_ref):
+    return encode_error_response(
+        pdu_ref,
+        error_class=S7_ERROR_CLASS_SESSION,
+        error_code=S7_ERROR_CODE_INVALID_STATE)
+
+
+def encode_download_block_job(session, pdu_ref):
+    pending = session.pending_download
+    if (pending is None
+            or pending.outstanding_download_pdu_ref is not None
+            or pending.requested_payload_offset
+            >= pending.expected_load_memory_length):
+        raise DownloadBlockAckDataError("No pending download chunk to request")
+
+    param = _encode_block_control_param(
+        DOWNLOAD_BLOCK_FUNCTION, pending.filename)
+    pending.outstanding_download_pdu_ref = pdu_ref
+    session.touch()
+    return s7header.encode_job(pdu_ref, len(param), 0) + param
+
+
+def _encode_block_control_param(function, filename):
+    return (struct.pack(">BBHIB", function, 0x00, 0x0000, 0x00000000,
+                        len(filename))
+            + filename)
 
 
 def decode_request(request_pdu):
@@ -230,3 +269,76 @@ def handle(session, request_pdu,
         expected_load_memory_length=request.load_memory_length,
         expected_mc7_length=request.mc7_length)
     return encode_response(header.pdu_ref)
+
+
+def handle_download_block_ack_data(session, ack_data_pdu):
+    try:
+        header, param, data = s7header.split(ack_data_pdu)
+        parameter_status, payload = _decode_download_block_ack_data(
+            header, param, data)
+        pending = _matching_pending_download(session, header.pdu_ref)
+        accumulated_length = len(pending.arrived_bytes) + len(payload)
+        if accumulated_length > pending.expected_load_memory_length:
+            raise DownloadBlockAckDataError("Download block payload too large")
+        if accumulated_length == pending.expected_load_memory_length:
+            if parameter_status != 0x00:
+                raise DownloadBlockAckDataError(
+                    "Download block final status malformed")
+        elif parameter_status != 0x01:
+            raise DownloadBlockAckDataError(
+                "Download block nonterminal status malformed")
+    except (DownloadBlockAckDataError, s7header.S7HeaderError):
+        pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
+        session.clear_pending_download()
+        session.touch()
+        return encode_invalid_state_response(pdu_ref)
+
+    pending.arrived_bytes.extend(payload)
+    pending.requested_payload_offset += len(payload)
+    pending.outstanding_download_pdu_ref = None
+    session.touch()
+    return None
+
+
+def _decode_download_block_ack_data(header, param, data):
+    if header.msg_type != s7header.S7_TYPE_ACK_DATA:
+        raise DownloadBlockAckDataError(
+            "Download Block response must be Ack-Data")
+    if header.error_class or header.error_code:
+        raise DownloadBlockAckDataError(
+            "Download Block Ack-Data carries error status")
+    if (len(param) != 2
+            or param[0] != DOWNLOAD_BLOCK_FUNCTION
+            or param[1] not in (0x00, 0x01)):
+        raise DownloadBlockAckDataError(
+            "Download Block Ack-Data parameter malformed")
+    if len(data) < 4:
+        raise DownloadBlockAckDataError(
+            "Download Block Ack-Data envelope truncated")
+    payload_len = struct.unpack(">H", data[:2])[0]
+    if data[2:4] != b"\x00\xfb":
+        raise DownloadBlockAckDataError(
+            "Download Block Ack-Data envelope control malformed")
+    payload = data[4:]
+    if payload_len != len(payload):
+        raise DownloadBlockAckDataError(
+            "Download Block Ack-Data payload length mismatch")
+    return param[1], payload
+
+
+def _matching_pending_download(session, pdu_ref):
+    pending = session.pending_download
+    if pending is None:
+        raise DownloadBlockAckDataError("No pending download")
+    if pending.deadline is not None and time.monotonic() > pending.deadline:
+        raise DownloadBlockAckDataError("Download Block Ack-Data timed out")
+    if pending.outstanding_download_pdu_ref != pdu_ref:
+        raise DownloadBlockAckDataError("Download Block PDU reference mismatch")
+    return pending
+
+
+def _best_effort_pdu_ref(pdu):
+    try:
+        return s7header.decode(pdu).pdu_ref
+    except s7header.S7HeaderError:
+        return 0
