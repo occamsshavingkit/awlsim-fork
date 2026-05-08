@@ -583,6 +583,33 @@ class HandleControlTest(unittest.TestCase):
         self.assertEqual(header.error_class, 0)
         self.assertEqual(header.pdu_ref, 0x0E10)
 
+    def test_insert_rejects_existing_db_without_overwriting_or_clearing_staged_db(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999,
+            raw=_raw_db_payload(block_number=999, payload=b"\x11\x22"))
+        pdu = _insert_request(0x0E1B, [_delete_id(b"0B", 999)])
+        handle_control(self.session, pdu, controller)
+        self.assertIsNone(self.session.pending_download)
+
+        _stage_pending_db(
+            self.session, block_number=999,
+            raw=_raw_db_payload(block_number=999, payload=b"\xa5\x5a"))
+
+        resp = handle_control(self.session, pdu, controller)
+
+        db = cpu.getDB(999)
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[:2]),
+            b"\x11\x22")
+        pending = self.session.pending_download
+        self.assertIsNotNone(pending)
+        self.assertIsNotNone(pending.pending_activation_state)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+
     def test_insert_rejects_missing_staged_activation(self):
         cpu = FakeActivationCpu()
         controller = PlcRunController(cpu=cpu)

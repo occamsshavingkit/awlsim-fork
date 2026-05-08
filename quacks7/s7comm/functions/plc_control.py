@@ -486,6 +486,9 @@ def _db_download_filenames(block_number, filesystem):
 def _install_linear_db(cpu, db_number, image):
     if cpu is None:
         return False
+    if _db_exists_for_activation(cpu, db_number):
+        return False
+
     db = _make_linear_db(db_number, image)
     add_db = getattr(cpu, "addDB", None)
     if add_db is not None:
@@ -495,24 +498,38 @@ def _install_linear_db(cpu, db_number, image):
         except TypeError:
             pass
 
-    get_db = getattr(cpu, "getDB", None)
-    existing = get_db(db_number) if get_db is not None else None
-    if existing is not None:
-        _write_db_image(existing, image)
-        return True
-
     if add_db is None:
         return False
     try:
         created = add_db(db_number, byte_count=len(image))
     except TypeError:
         created = add_db(db_number, len(image))
+    get_db = getattr(cpu, "getDB", None)
     if created is None and get_db is not None:
         created = get_db(db_number)
     if created is None:
         return True
     _write_db_image(created, image)
     return True
+
+
+def _db_exists_for_activation(cpu, db_number):
+    get_db = getattr(cpu, "getDB", None)
+    if get_db is not None:
+        existing = get_db(db_number)
+        if existing is not None:
+            return True
+
+    get_block_infos = getattr(cpu, "getBlockInfos", None)
+    if get_block_infos is None:
+        return False
+    try:
+        infos = get_block_infos(**_BLOCK_INFO_FLAGS[BlockInfo.TYPE_DB])
+    except TypeError:
+        return False
+    return any(info.blockType == BlockInfo.TYPE_DB
+               and info.blockIndex == db_number
+               for info in infos)
 
 
 def _make_linear_db(db_number, image):
