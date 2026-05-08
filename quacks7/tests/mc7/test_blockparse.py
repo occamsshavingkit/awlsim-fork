@@ -15,6 +15,8 @@ import unittest
 
 from quacks7.mc7.blockparse import (
     DBaseReader,
+    LiveDbLoadMemoryDecodeError,
+    decode_live_db_load_memory,
     read_baustein_catalog,
     read_subblk_records,
     parse_container_blocks,
@@ -123,6 +125,30 @@ def _make_dbt(block_size, memo_blocks):
 def _pad(s: str, length: int) -> bytes:
     """Pad a string to fixed length with spaces (dBASE field format)."""
     return s.encode("latin-1").ljust(length)[:length]
+
+
+def _live_db_payload(block_number=999, data=b"\xa5\x5a",
+                     interface=b"\x5a\x00\x05\xe7\x03\x05\x00\x01"
+                               b"\x00\x11\x04\x01\x02\x0c",
+                     load_memory_length=88):
+    raw = bytearray(load_memory_length)
+    raw[0:2] = b"pp"
+    raw[2:5] = b"\x01\x01\x05"
+    raw[5] = BlockType.DB
+    raw[6:8] = struct.pack(">H", block_number)
+    raw[8:12] = struct.pack(">I", load_memory_length)
+    raw[28:30] = struct.pack(">H", len(interface))
+    raw[32:36] = struct.pack(">I", len(data))
+    data_start = 36 + len(interface)
+    raw[36:data_start] = interface
+    raw[data_start:data_start + len(data)] = data
+    return bytes(raw)
+
+
+DB110_RETAINED_LOAD_MEMORY = bytes.fromhex(
+    "70700101050a006e000000500000000001e747f73c6301d57f103c6300080000"
+    "000000000a0a0000000000000000000000000000000000000000000000000000"
+    "00000000010001c30000000000000000")
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +381,74 @@ class TestParseContainerBlocks(unittest.TestCase):
     def test_missing_directory(self):
         blocks = parse_container_blocks("/nonexistent/path")
         self.assertEqual(len(blocks), 0)
+
+
+class TestLiveDbLoadMemoryDecode(unittest.TestCase):
+
+    def test_decode_live_db_load_memory_returns_decoded_data_not_raw_tail(self):
+        raw = _live_db_payload(data=b"\xa5\x5a")
+
+        decoded = decode_live_db_load_memory(
+            raw, expected_block_number=999,
+            expected_load_memory_length=88, expected_data_length=2)
+
+        self.assertEqual(decoded.db_number, 999)
+        self.assertEqual(decoded.load_memory_length, 88)
+        self.assertEqual(decoded.interface_length, 14)
+        self.assertEqual(decoded.data_length, 2)
+        self.assertEqual(decoded.interface_bytes, raw[36:50])
+        self.assertEqual(decoded.data_bytes, b"\xa5\x5a")
+        self.assertNotEqual(decoded.data_bytes, raw[0x32:])
+
+    def test_decode_live_db_load_memory_accepts_retained_zero_data_db110(self):
+        decoded = decode_live_db_load_memory(
+            DB110_RETAINED_LOAD_MEMORY, expected_block_number=110,
+            expected_load_memory_length=80, expected_data_length=0)
+
+        self.assertEqual(decoded.db_number, 110)
+        self.assertEqual(decoded.load_memory_length, 80)
+        self.assertEqual(decoded.interface_length, 8)
+        self.assertEqual(decoded.data_length, 0)
+        self.assertEqual(
+            decoded.interface_bytes,
+            bytes.fromhex("0a0a000000000000"))
+        self.assertEqual(decoded.data_bytes, b"")
+
+    def test_decode_live_db_load_memory_rejects_shifted_body_boundary(self):
+        raw = bytearray(_live_db_payload(data=b"\xa5\x5a"))
+        raw[28:30] = struct.pack(">H", 8)
+
+        with self.assertRaises(LiveDbLoadMemoryDecodeError):
+            decode_live_db_load_memory(
+                bytes(raw), expected_block_number=999,
+                expected_load_memory_length=88, expected_data_length=2)
+
+    def test_decode_live_db_load_memory_rejects_impossible_section_bounds(self):
+        raw = bytearray(_live_db_payload(data=b"\xa5\x5a"))
+        raw[28:30] = struct.pack(">H", 80)
+
+        with self.assertRaises(LiveDbLoadMemoryDecodeError):
+            decode_live_db_load_memory(
+                bytes(raw), expected_block_number=999,
+                expected_load_memory_length=88, expected_data_length=2)
+
+    def test_decode_live_db_load_memory_rejects_large_inconsistent_bounds(self):
+        raw = bytearray(_live_db_payload(load_memory_length=65534))
+        raw[28:30] = struct.pack(">H", 65500)
+
+        with self.assertRaises(LiveDbLoadMemoryDecodeError):
+            decode_live_db_load_memory(
+                bytes(raw), expected_block_number=999,
+                expected_load_memory_length=65534, expected_data_length=2)
+
+    def test_decode_live_db_load_memory_rejects_header_identity_mismatch(self):
+        raw = bytearray(_live_db_payload(data=b"\xa5\x5a"))
+        raw[5] = BlockType.FB
+
+        with self.assertRaises(LiveDbLoadMemoryDecodeError):
+            decode_live_db_load_memory(
+                bytes(raw), expected_block_number=999,
+                expected_load_memory_length=88, expected_data_length=2)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@ import struct
 import time
 import logging
 
+from quacks7.mc7.blockparse import (
+    LiveDbLoadMemoryDecodeError,
+    decode_live_db_load_memory,
+)
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
 from quacks7.s7comm.session import PendingActivationState
@@ -344,7 +348,7 @@ def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None):
         header, param, data = s7header.split(ack_data_pdu)
         pending = _matching_pending_download_ended(session, header.pdu_ref)
         _decode_download_ended_ack_data(header, param, data)
-        pending.pending_activation_state = _validate_raw_db_payload(pending)
+        pending.pending_activation_state = _decode_db_activation_payload(pending)
     except (DownloadEndedAckDataError, s7header.S7HeaderError):
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
         clear_download_exchange(session, pending_out, "download_ended_ack")
@@ -424,32 +428,31 @@ def _matching_pending_download_ended(session, pdu_ref):
     return pending
 
 
-def _validate_raw_db_payload(pending):
+def _decode_db_activation_payload(pending):
     raw = bytes(pending.arrived_bytes)
     expected_load_length = pending.expected_load_memory_length
     expected_mc7_length = pending.expected_mc7_length
-    if len(raw) != expected_load_length or len(raw) < 36:
-        raise DownloadEndedAckDataError("Raw DB payload length mismatch")
-
-    observed_load_length = struct.unpack(">I", raw[8:12])[0]
-    observed_mc7_length = struct.unpack(">I", raw[32:36])[0]
-    observed_block_number = struct.unpack(">H", raw[6:8])[0]
-    if observed_load_length != expected_load_length:
-        raise DownloadEndedAckDataError("Raw DB load length mismatch")
-    if observed_mc7_length != expected_mc7_length:
-        raise DownloadEndedAckDataError("Raw DB MC7 length mismatch")
-    if raw[5] != 0x0A or observed_block_number != pending.block_number:
-        raise DownloadEndedAckDataError("Raw DB block identity mismatch")
+    try:
+        decoded = decode_live_db_load_memory(
+            raw,
+            expected_block_number=pending.block_number,
+            expected_load_memory_length=expected_load_length,
+            expected_data_length=expected_mc7_length)
+    except LiveDbLoadMemoryDecodeError as exc:
+        raise DownloadEndedAckDataError(str(exc))
+    except Exception as exc:
+        raise DownloadEndedAckDataError(str(exc))
 
     return PendingActivationState(
         block_type=pending.block_type,
         block_number=pending.block_number,
         filename=pending.filename,
-        raw_bytes=raw,
+        decoded_data_bytes=decoded.data_bytes,
+        interface_bytes=decoded.interface_bytes,
         expected_load_memory_length=expected_load_length,
-        observed_load_memory_length=observed_load_length,
+        observed_load_memory_length=decoded.load_memory_length,
         expected_mc7_length=expected_mc7_length,
-        observed_mc7_length=observed_mc7_length)
+        observed_mc7_length=decoded.data_length)
 
 
 def _best_effort_pdu_ref(pdu):

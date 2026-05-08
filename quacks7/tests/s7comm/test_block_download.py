@@ -97,12 +97,23 @@ def _download_ended_ack_data_pdu(pdu_ref, param=None, data=b"",
 
 
 def _raw_db_payload(load_memory_length=88, mc7_length=2,
-                    block_number=999, block_kind=0x0A):
+                    block_number=999, block_kind=0x0A,
+                    data=None,
+                    interface=b"\x5a\x00\x05\xe7\x03\x05\x00\x01"
+                              b"\x00\x11\x04\x01\x02\x0c"):
+    if data is None:
+        data = bytes((0xA5, 0x5A))[:mc7_length].ljust(mc7_length, b"\x00")
     raw = bytearray(load_memory_length)
+    raw[0:2] = b"pp"
+    raw[2:5] = b"\x01\x01\x05"
     raw[5] = block_kind
     raw[6:8] = struct.pack(">H", block_number)
     raw[8:12] = struct.pack(">I", load_memory_length)
+    raw[28:30] = struct.pack(">H", len(interface))
     raw[32:36] = struct.pack(">I", mc7_length)
+    data_start = 36 + len(interface)
+    raw[36:data_start] = interface
+    raw[data_start:data_start + len(data)] = data
     return bytes(raw)
 
 
@@ -713,7 +724,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
         with self.assertRaises(block_download.DownloadBlockAckDataError):
             block_download.encode_download_ended_job(session, pdu_ref=0x4501)
 
-    def test_download_ended_ack_data_stages_raw_payload(self):
+    def test_download_ended_ack_data_stages_decoded_payload(self):
         session = _ready_session()
         raw = _raw_db_payload()
         block_download.handle(session, _request_download_pdu())
@@ -734,7 +745,8 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(staged.block_type, block_download.BLOCK_TYPE_DB)
         self.assertEqual(staged.block_number, 999)
         self.assertEqual(staged.filename, b"_0B00999P")
-        self.assertEqual(staged.raw_bytes, raw)
+        self.assertEqual(staged.decoded_data_bytes, b"\xa5\x5a")
+        self.assertEqual(staged.interface_bytes, raw[36:50])
         self.assertEqual(staged.expected_load_memory_length, 88)
         self.assertEqual(staged.observed_load_memory_length, 88)
         self.assertEqual(staged.expected_mc7_length, 2)
@@ -797,6 +809,46 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(
             header.error_code, block_download.S7_ERROR_CODE_BLOCK_CONSISTENCY)
         self.assertIsNone(session.pending_download)
+
+    def test_download_ended_ack_data_rejects_shifted_db_body_boundary(self):
+        session = _ready_session()
+        raw = bytearray(_raw_db_payload())
+        raw[28:30] = struct.pack(">H", 0)
+        block_download.handle(session, _request_download_pdu())
+        block_download.encode_download_block_job(session, pdu_ref=0x4300)
+        block_download.handle_download_block_ack_data(
+            session, _download_block_ack_data_pdu(0x4300, bytes(raw)))
+        block_download.encode_download_ended_job(session, pdu_ref=0x4500)
+
+        resp = block_download.handle_download_ended_ack_data(
+            session, _download_ended_ack_data_pdu(0x4500))
+
+        header, _param, _data = s7header.split(resp)
+        self.assertEqual(
+            header.error_code, block_download.S7_ERROR_CODE_BLOCK_CONSISTENCY)
+        self.assertIsNone(session.pending_download)
+
+    def test_download_ended_ack_data_cleans_up_decoder_exception(self):
+        session = _ready_session()
+        pending_out = bytearray(b"queued-job")
+        raw = _raw_db_payload()
+        block_download.handle(session, _request_download_pdu())
+        block_download.encode_download_block_job(session, pdu_ref=0x4300)
+        block_download.handle_download_block_ack_data(
+            session, _download_block_ack_data_pdu(0x4300, raw))
+        block_download.encode_download_ended_job(session, pdu_ref=0x4500)
+
+        with patch.object(block_download, "decode_live_db_load_memory",
+                          side_effect=RuntimeError("parser exploded")):
+            resp = block_download.handle_download_ended_ack_data(
+                session, _download_ended_ack_data_pdu(0x4500),
+                pending_out=pending_out)
+
+        header, _param, _data = s7header.split(resp)
+        self.assertEqual(
+            header.error_code, block_download.S7_ERROR_CODE_BLOCK_CONSISTENCY)
+        self.assertIsNone(session.pending_download)
+        self.assertEqual(pending_out, bytearray())
 
     def test_download_ended_ack_data_rejects_incomplete_raw_payload(self):
         session = _ready_session()
@@ -865,7 +917,8 @@ class RequestDownloadHandleTest(unittest.TestCase):
 
         self.assertIsNone(resp)
         self.assertEqual(
-            session.pending_download.pending_activation_state.raw_bytes, raw)
+            session.pending_download.pending_activation_state.decoded_data_bytes,
+            b"\xa5\x5a")
 
 
 if __name__ == "__main__":

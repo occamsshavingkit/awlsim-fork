@@ -287,13 +287,20 @@ def _download_ended_ack_data_pdu(pdu_ref):
     return s7header.encode_ack_data(pdu_ref, len(param), 0) + param
 
 
-def _raw_db_payload(block_number=999, payload=b"\xa5\x5a"):
+def _raw_db_payload(block_number=999, payload=b"\xa5\x5a",
+                    interface=b"\x5a\x00\x05\xe7\x03\x05\x00\x01"
+                              b"\x00\x11\x04\x01\x02\x0c"):
     raw = bytearray(88)
+    raw[0:2] = b"pp"
+    raw[2:5] = b"\x01\x01\x05"
     raw[5] = 0x0A
     raw[6:8] = struct.pack(">H", block_number)
     raw[8:12] = struct.pack(">I", len(raw))
-    raw[32:36] = struct.pack(">I", 2)
-    raw[0x32:0x32 + len(payload)] = payload
+    raw[28:30] = struct.pack(">H", len(interface))
+    raw[32:36] = struct.pack(">I", len(payload))
+    data_start = 36 + len(interface)
+    raw[36:data_start] = interface
+    raw[data_start:data_start + len(payload)] = payload
     return bytes(raw)
 
 
@@ -355,7 +362,8 @@ class S7CommServerIntegrationTest(unittest.TestCase):
             block_type=block_download.BLOCK_TYPE_DB,
             block_number=block_number,
             filename=pending.filename,
-            raw_bytes=raw,
+            decoded_data_bytes=b"\xa5\x5a",
+            interface_bytes=raw[36:50],
             expected_load_memory_length=len(raw),
             observed_load_memory_length=len(raw),
             expected_mc7_length=2,
@@ -686,6 +694,16 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                     session.pending_download.pending_activation_state)
                 self.assertIsNone(cpu.getDB(999))
 
+                pre_rv_req = read_var.encode_request(
+                    pdu_ref=0x0902,
+                    items=[(address.TS_BYTE, 2, 999,
+                            address.AREA_DB, 0, 0)])
+                pre_rv_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(pre_rv_req)))
+                pre_s7_read, _ = cotp.decode_dt(tpkt.decode(pre_rv_ack))
+                _, _, pre_data = s7header.split(pre_s7_read)
+                self.assertEqual(pre_data[0], address.RC_OBJECT_DOES_NOT_EXIST)
+
                 insert_ack = client.exchange(tpkt.encode(cotp.encode_dt(
                     _insert_request(0x0901, [_delete_id(b"0B", 999)]))))
                 insert_s7, _ = cotp.decode_dt(tpkt.decode(insert_ack))
@@ -693,6 +711,17 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                 self.assertEqual(insert_header.error_class, 0)
                 self.assertIsNone(session.pending_download)
                 self.assertIsNotNone(cpu.getDB(999))
+
+                post_rv_req = read_var.encode_request(
+                    pdu_ref=0x0903,
+                    items=[(address.TS_BYTE, 2, 999,
+                            address.AREA_DB, 0, 0)])
+                post_rv_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(post_rv_req)))
+                post_s7_read, _ = cotp.decode_dt(tpkt.decode(post_rv_ack))
+                _, _, post_data = s7header.split(post_s7_read)
+                self.assertEqual(post_data[0], address.RC_SUCCESS)
+                self.assertEqual(post_data[4:6], b"\xa5\x5a")
             finally:
                 client.close()
         finally:
