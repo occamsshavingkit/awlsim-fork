@@ -48,6 +48,8 @@ DEFAULT_BACKLOG = 5
 DEFAULT_PORT = 1102
 MAX_TPKT_FRAME = 65535   # RFC 1006 header limit.
 MAX_BUFFER = 4 * MAX_TPKT_FRAME
+MAX_PENDING_DOWNLOAD_OUT_JOBS = 1
+MAX_PENDING_DOWNLOAD_OUT_BYTES = 4096
 LOG = logging.getLogger(__name__)
 _MISSING = object()
 
@@ -229,6 +231,9 @@ class S7commServer(object):
         self._active_session_count += 1
 
     def _drop(self, conn):
+        if conn.session.pending_download is not None or conn.pending_out:
+            block_download.clear_download_exchange(
+                conn.session, conn.pending_out, "connection_closed")
         if self._connections.pop(conn.fileno, None) is not None:
             if self._active_session_count > 0:
                 self._active_session_count -= 1
@@ -257,10 +262,13 @@ class S7commServer(object):
                 frame = self._peel_frame(conn.buffer)
                 if frame is None:
                     break
-                response = self._dispatch(conn.session, frame)
+                response = self._dispatch(conn, frame)
                 if response:
                     conn.sock.sendall(response)
-        except (tpkt.TPKTError, cotp.COTPError, OSError, ValueError, KeyError):
+                self._queue_pending_download_jobs(conn)
+                self._send_pending_out(conn)
+        except (tpkt.TPKTError, cotp.COTPError, s7header.S7HeaderError,
+                OSError, ValueError, KeyError):
             self._drop(conn)
 
     @staticmethod
@@ -284,10 +292,11 @@ class S7commServer(object):
     # Dispatch
     # ------------------------------------------------------------------
 
-    def _dispatch(self, session, tpkt_frame):
+    def _dispatch(self, conn, tpkt_frame):
         """Turn one full TPKT frame into a response TPKT frame (or b'')."""
         cotp_bytes = tpkt.decode(tpkt_frame)
         cotp_type = cotp.pdu_type(cotp_bytes)
+        session = conn.session
 
         if cotp_type == cotp.COTP_PDU_CR:
             cr = cotp.decode_connect(cotp_bytes)
@@ -299,7 +308,8 @@ class S7commServer(object):
 
         if cotp_type == cotp.COTP_PDU_DT:
             s7_pdu, _last = cotp.decode_dt(cotp_bytes)
-            response_s7 = self._dispatch_s7(session, s7_pdu)
+            response_s7 = self._dispatch_s7(
+                session, s7_pdu, pending_out=conn.pending_out)
             if response_s7 is None:
                 return b""
             return tpkt.encode(cotp.encode_dt(response_s7, last_data_unit=True))
@@ -307,7 +317,7 @@ class S7commServer(object):
         # CC from a client, DR/DC/ED — not accepted.
         return b""
 
-    def _dispatch_s7(self, session, s7_pdu):
+    def _dispatch_s7(self, session, s7_pdu, pending_out=None):
         header = s7header.decode(s7_pdu)
 
         if header.msg_type == s7header.S7_TYPE_JOB:
@@ -325,7 +335,8 @@ class S7commServer(object):
                     return block_download.encode_error_response(header.pdu_ref)
                 return block_download.handle(
                     session, s7_pdu,
-                    max_load_memory_bytes=self._download_load_memory_ceiling())
+                    max_load_memory_bytes=self._download_load_memory_ceiling(),
+                    pending_out=pending_out)
             if function == read_var.READ_VAR_FUNCTION:
                 return read_var.handle(session, s7_pdu, self.cpu)
             if function == write_var.WRITE_VAR_FUNCTION:
@@ -337,7 +348,8 @@ class S7commServer(object):
                 return plc_control.handle_control(
                     session, s7_pdu, self.run_controller,
                     allow_live_block_download=(
-                        self._allow_live_block_download()))
+                        self._allow_live_block_download()),
+                    pending_out=pending_out)
             return None
 
         if header.msg_type == s7header.S7_TYPE_USERDATA:
@@ -365,18 +377,56 @@ class S7commServer(object):
             if pending is not None:
                 if pending.outstanding_download_ended_pdu_ref == header.pdu_ref:
                     return block_download.handle_download_ended_ack_data(
-                        session, s7_pdu)
+                        session, s7_pdu, pending_out=pending_out)
                 if pending.outstanding_download_pdu_ref == header.pdu_ref:
                     return block_download.handle_download_block_ack_data(
-                        session, s7_pdu)
+                        session, s7_pdu, pending_out=pending_out)
                 if (pending.outstanding_download_ended_pdu_ref is not None
                         and pending.outstanding_download_pdu_ref is None):
                     return block_download.handle_download_ended_ack_data(
-                        session, s7_pdu)
+                        session, s7_pdu, pending_out=pending_out)
             return block_download.handle_download_block_ack_data(
-                session, s7_pdu)
+                session, s7_pdu, pending_out=pending_out)
 
         return None
+
+    def _queue_pending_download_jobs(self, conn):
+        pending = conn.session.pending_download
+        if pending is None or pending.pending_activation_state is not None:
+            return
+        if (pending.outstanding_download_pdu_ref is not None
+                or pending.outstanding_download_ended_pdu_ref is not None):
+            return
+
+        try:
+            avoid = ()
+            if pending.request_pdu_ref is not None:
+                avoid = (pending.request_pdu_ref,)
+            pdu_ref = conn.session.next_pdu_reference(avoid=avoid)
+            if len(pending.arrived_bytes) < pending.expected_load_memory_length:
+                s7_pdu = block_download.encode_download_block_job(
+                    conn.session, pdu_ref)
+            else:
+                s7_pdu = block_download.encode_download_ended_job(
+                    conn.session, pdu_ref)
+            frame = tpkt.encode(cotp.encode_dt(s7_pdu, last_data_unit=True))
+        except block_download.DownloadBlockAckDataError:
+            block_download.clear_download_exchange(
+                conn.session, conn.pending_out, "queue_transition")
+            return
+
+        if ((conn.pending_out and MAX_PENDING_DOWNLOAD_OUT_JOBS <= 1)
+                or len(frame) > MAX_PENDING_DOWNLOAD_OUT_BYTES):
+            block_download.clear_download_exchange(
+                conn.session, conn.pending_out, "outbound_queue_limit")
+            return
+        conn.pending_out.extend(frame)
+
+    def _send_pending_out(self, conn):
+        if not conn.pending_out:
+            return
+        conn.sock.sendall(bytes(conn.pending_out))
+        del conn.pending_out[:]
 
     def _download_load_memory_ceiling(self):
         if self.config is None:

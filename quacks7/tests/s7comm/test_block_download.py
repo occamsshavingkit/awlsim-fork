@@ -10,7 +10,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from quacks7.s7comm import s7header
+from quacks7.s7comm import cotp, s7header, tpkt
 from quacks7.s7comm.functions import block_download
 from quacks7.s7comm.server import S7commServer
 from quacks7.s7comm.session import S7Session
@@ -24,6 +24,15 @@ class _ListHandler(logging.Handler):
 
     def emit(self, record):
         self.records.append(record)
+
+
+class _CloseOnlySocket(object):
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
 
 
 def _request_download_pdu(pdu_ref=0x2600, type_code=b"0B",
@@ -224,6 +233,33 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(data, b"")
         self.assertIsNone(session.pending_download)
 
+    def test_preallocation_rejects_are_audited_without_pending_state(self):
+        cases = [
+            ("unsupported_block_type", _request_download_pdu(type_code=b"0A"),
+             {}),
+            ("resource_limit", _request_download_pdu(
+                type_code=b"0B", load_memory_length=89, mc7_length=2),
+             {"max_load_memory_bytes": 88}),
+            ("malformed_request",
+             s7header.encode_job(
+                 0x2600, 1, 0) + bytes((
+                     block_download.REQUEST_DOWNLOAD_FUNCTION,)),
+             {}),
+        ]
+        for reason, req, kwargs in cases:
+            session = _ready_session()
+            with self.subTest(reason=reason):
+                with self.assertLogs(
+                        "quacks7.s7comm.functions.block_download",
+                        level="WARNING") as logs:
+                    block_download.handle(session, req, **kwargs)
+
+            self.assertTrue(any(
+                "live_block_download_rejected" in line
+                and ("reason=%s" % reason) in line
+                for line in logs.output))
+            self.assertIsNone(session.pending_download)
+
     def test_server_dispatch_routes_function_0x1a(self):
         server = S7commServer(config=_enabled_config())
         session = _ready_session()
@@ -236,13 +272,151 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(param, bytes((block_download.REQUEST_DOWNLOAD_FUNCTION,)))
         self.assertIsNotNone(session.pending_download)
 
+    def test_session_allocates_server_owned_pdu_refs(self):
+        session = _ready_session()
+
+        first = session.next_pdu_reference()
+        second = session.next_pdu_reference()
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, first + 1)
+
+    def test_cleanup_clears_pending_state_and_queued_download_jobs(self):
+        session = _ready_session()
+        block_download.handle(session, _request_download_pdu())
+        pending = session.pending_download
+        pending.outstanding_download_pdu_ref = 0x4300
+        pending.outstanding_download_ended_pdu_ref = 0x4500
+        pending.pending_activation_state = object()
+        pending_out = bytearray(b"queued-job")
+
+        block_download.clear_download_exchange(session, pending_out)
+
+        self.assertIsNone(session.pending_download)
+        self.assertEqual(pending_out, bytearray())
+
+    def test_server_drop_normal_close_without_download_state_is_quiet(self):
+        logger = logging.getLogger(
+            "quacks7.s7comm.functions.block_download")
+        handler = _ListHandler()
+        logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.WARNING)
+        try:
+            server = S7commServer()
+            session = _ready_session()
+            sock = _CloseOnlySocket()
+            conn = SimpleNamespace(
+                sock=sock, fileno=123, peer=session.peer_address,
+                session=session, pending_out=bytearray())
+            server._connections[conn.fileno] = conn
+            server._active_session_count = 1
+
+            server._drop(conn)
+        finally:
+            logger.setLevel(old_level)
+            logger.removeHandler(handler)
+
+        self.assertTrue(sock.closed)
+        self.assertNotIn(conn.fileno, server._connections)
+        self.assertEqual(server._active_session_count, 0)
+        self.assertFalse(any(
+            "live_block_download_rejected" in record.getMessage()
+            for record in handler.records))
+
+    def test_server_drop_clears_and_logs_queued_download_bytes(self):
+        logger = logging.getLogger(
+            "quacks7.s7comm.functions.block_download")
+        handler = _ListHandler()
+        logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.WARNING)
+        try:
+            server = S7commServer()
+            session = _ready_session()
+            pending_out = bytearray(b"queued-job")
+            conn = SimpleNamespace(
+                sock=_CloseOnlySocket(), fileno=123,
+                peer=session.peer_address, session=session,
+                pending_out=pending_out)
+            server._connections[conn.fileno] = conn
+            server._active_session_count = 1
+
+            server._drop(conn)
+        finally:
+            logger.setLevel(old_level)
+            logger.removeHandler(handler)
+
+        self.assertEqual(pending_out, bytearray())
+        self.assertTrue(any(
+            "live_block_download_rejected" in record.getMessage()
+            and "reason=connection_closed" in record.getMessage()
+            for record in handler.records))
+
+    def test_server_queues_download_block_job_with_distinct_server_ref(self):
+        server = S7commServer(config=_enabled_config())
+        session = _ready_session()
+        block_download.handle(
+            session, _request_download_pdu(pdu_ref=0x4000))
+        conn = SimpleNamespace(session=session, pending_out=bytearray())
+
+        server._queue_pending_download_jobs(conn)
+
+        s7_pdu, _last = cotp.decode_dt(tpkt.decode(bytes(conn.pending_out)))
+        header, param, data = s7header.split(s7_pdu)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_JOB)
+        self.assertNotEqual(header.pdu_ref, 0x4000)
+        self.assertEqual(param[0], block_download.DOWNLOAD_BLOCK_FUNCTION)
+        self.assertEqual(data, b"")
+
+    def test_server_drain_drops_malformed_s7_in_cotp_and_cleans_state(self):
+        class FakeSocket(object):
+            def __init__(self, payload):
+                self.payload = payload
+                self.closed = False
+                self.sent = []
+
+            def recv(self, _size):
+                payload = self.payload
+                self.payload = b""
+                return payload
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+            def close(self):
+                self.closed = True
+
+        malformed_s7 = b"\x33" + b"\x01\x00\x00\x00\x01\x00\x00\x00\x00"
+        frame = tpkt.encode(cotp.encode_dt(malformed_s7))
+        server = S7commServer(config=_enabled_config())
+        session = _ready_session()
+        block_download.handle(session, _request_download_pdu())
+        pending_out = bytearray(b"queued-job")
+        sock = FakeSocket(frame)
+        conn = SimpleNamespace(
+            sock=sock, fileno=123, peer=session.peer_address,
+            session=session, buffer=bytearray(), pending_out=pending_out)
+        server._connections[conn.fileno] = conn
+        server._active_session_count = 1
+
+        server._drain(conn)
+
+        self.assertTrue(sock.closed)
+        self.assertNotIn(conn.fileno, server._connections)
+        self.assertEqual(server._active_session_count, 0)
+        self.assertIsNone(session.pending_download)
+        self.assertEqual(pending_out, bytearray())
+
     def test_server_dispatch_rejects_0x1a_by_default_before_handler(self):
         server = S7commServer()
         session = _ready_session()
         req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0B")
+        pending_out = bytearray()
 
         with patch.object(block_download, "handle") as handle:
-            resp = server._dispatch_s7(session, req)
+            resp = server._dispatch_s7(
+                session, req, pending_out=pending_out)
 
         handle.assert_not_called()
         header, param, data = s7header.split(resp)
@@ -252,6 +426,8 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(param, b"")
         self.assertEqual(data, b"")
         self.assertIsNone(session.pending_download)
+        self.assertEqual(session.server_pdu_reference, 0x4000)
+        self.assertEqual(pending_out, bytearray())
 
     def test_server_dispatch_returns_error_for_malformed_request_download(self):
         server = S7commServer(config=_enabled_config())

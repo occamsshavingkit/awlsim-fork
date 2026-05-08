@@ -191,6 +191,28 @@ class _SocketClient(object):
     def send_no_reply(self, frame):
         self.sock.sendall(frame)
 
+    def send_bytes(self, data):
+        self.sock.sendall(data)
+
+    def recv_frames_from_stream(self, count, max_chunk=7):
+        frames = []
+        buf = bytearray()
+        while len(frames) < count:
+            while len(buf) < tpkt.TPKT_HEADER_SIZE:
+                chunk = self.sock.recv(max_chunk)
+                if not chunk:
+                    raise ConnectionError("Short recv")
+                buf.extend(chunk)
+            total = tpkt.parse_header(bytes(buf[:tpkt.TPKT_HEADER_SIZE]))
+            while len(buf) < total:
+                chunk = self.sock.recv(min(max_chunk, total - len(buf)))
+                if not chunk:
+                    raise ConnectionError("Short recv")
+                buf.extend(chunk)
+            frames.append(bytes(buf[:total]))
+            del buf[:total]
+        return frames
+
     def _recv_one_frame(self):
         header = self._recv_exact(tpkt.TPKT_HEADER_SIZE)
         total = tpkt.parse_header(header)
@@ -231,6 +253,38 @@ def _delete_request(pdu_ref, identifiers):
 def _insert_request(pdu_ref, identifiers):
     parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
     return _control_pi_request(pdu_ref, plc_control.PI_INSERT, parameter_block)
+
+
+def _request_download_pdu(pdu_ref, block_number=999,
+                          load_memory_length=88, mc7_length=2):
+    filename = (b"_0B"
+                + ("%05d" % block_number).encode("ascii") + b"P")
+    length_part = (b"0"
+                   + ("%06d" % load_memory_length).encode("ascii")
+                   + ("%06d" % mc7_length).encode("ascii"))
+    param = (
+        struct.pack(
+            ">BBHIB",
+            block_download.REQUEST_DOWNLOAD_FUNCTION,
+            0x00,
+            0x0000,
+            0x00000000,
+            len(filename))
+        + filename
+        + bytes((len(length_part),))
+        + length_part)
+    return s7header.encode_job(pdu_ref, len(param), 0) + param
+
+
+def _download_block_ack_data_pdu(pdu_ref, payload, parameter_status=0x00):
+    param = bytes((block_download.DOWNLOAD_BLOCK_FUNCTION, parameter_status))
+    data = struct.pack(">H", len(payload)) + b"\x00\xfb" + payload
+    return s7header.encode_ack_data(pdu_ref, len(param), len(data)) + param + data
+
+
+def _download_ended_ack_data_pdu(pdu_ref):
+    param = bytes((block_download.DOWNLOAD_ENDED_FUNCTION,))
+    return s7header.encode_ack_data(pdu_ref, len(param), 0) + param
 
 
 def _raw_db_payload(block_number=999, payload=b"\xa5\x5a"):
@@ -558,6 +612,92 @@ class S7CommServerIntegrationTest(unittest.TestCase):
         finally:
             self._stop(server, thread)
 
+    def test_server_driven_db_download_exchange_uses_stream_framing(self):
+        server, thread, host, port, cpu = self._start_server()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                raw = _raw_db_payload(block_number=999)
+                request = tpkt.encode(cotp.encode_dt(
+                    _request_download_pdu(0x0900, block_number=999)))
+
+                client.send_bytes(request[:5])
+                time.sleep(0.05)
+                client.send_bytes(request[5:])
+                ack_frame, job_frame = client.recv_frames_from_stream(
+                    2, max_chunk=3)
+
+                ack_s7, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+                ack_header, ack_param, _ack_data = s7header.split(ack_s7)
+                self.assertEqual(ack_header.pdu_ref, 0x0900)
+                self.assertEqual(ack_param, bytes((
+                    block_download.REQUEST_DOWNLOAD_FUNCTION,)))
+
+                job_s7, _ = cotp.decode_dt(tpkt.decode(job_frame))
+                job_header, job_param, job_data = s7header.split(job_s7)
+                self.assertEqual(job_header.msg_type, s7header.S7_TYPE_JOB)
+                self.assertNotEqual(job_header.pdu_ref, 0x0900)
+                self.assertEqual(job_param[0],
+                                 block_download.DOWNLOAD_BLOCK_FUNCTION)
+                self.assertEqual(job_data, b"")
+
+                client.send_bytes(tpkt.encode(cotp.encode_dt(
+                    _download_block_ack_data_pdu(
+                        job_header.pdu_ref, raw[:44],
+                        parameter_status=0x01))))
+                next_job_frame = client.recv_frames_from_stream(
+                    1, max_chunk=2)[0]
+                next_job_s7, _ = cotp.decode_dt(tpkt.decode(next_job_frame))
+                next_job_header, next_job_param, _next_job_data = (
+                    s7header.split(next_job_s7))
+                self.assertEqual(next_job_header.msg_type,
+                                 s7header.S7_TYPE_JOB)
+                self.assertNotEqual(
+                    next_job_header.pdu_ref, job_header.pdu_ref)
+                self.assertEqual(next_job_param[0],
+                                 block_download.DOWNLOAD_BLOCK_FUNCTION)
+
+                client.send_bytes(tpkt.encode(cotp.encode_dt(
+                    _download_block_ack_data_pdu(
+                        next_job_header.pdu_ref, raw[44:],
+                        parameter_status=0x00))))
+                ended_frame = client.recv_frames_from_stream(1, max_chunk=2)[0]
+                ended_s7, _ = cotp.decode_dt(tpkt.decode(ended_frame))
+                ended_header, ended_param, ended_data = s7header.split(ended_s7)
+                self.assertEqual(ended_header.msg_type, s7header.S7_TYPE_JOB)
+                self.assertNotEqual(
+                    ended_header.pdu_ref, next_job_header.pdu_ref)
+                self.assertEqual(ended_param[0],
+                                 block_download.DOWNLOAD_ENDED_FUNCTION)
+                self.assertEqual(ended_data, b"")
+
+                client.send_bytes(tpkt.encode(cotp.encode_dt(
+                    _download_ended_ack_data_pdu(ended_header.pdu_ref))))
+                session = self._single_session(server)
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    pending = session.pending_download
+                    if (pending is not None
+                            and pending.pending_activation_state is not None):
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(session.pending_download)
+                self.assertIsNotNone(
+                    session.pending_download.pending_activation_state)
+                self.assertIsNone(cpu.getDB(999))
+
+                insert_ack = client.exchange(tpkt.encode(cotp.encode_dt(
+                    _insert_request(0x0901, [_delete_id(b"0B", 999)]))))
+                insert_s7, _ = cotp.decode_dt(tpkt.decode(insert_ack))
+                insert_header = s7header.decode(insert_s7)
+                self.assertEqual(insert_header.error_class, 0)
+                self.assertIsNone(session.pending_download)
+                self.assertIsNotNone(cpu.getDB(999))
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
     def test_malformed_insert_returns_error_and_keeps_socket_usable(self):
         server, thread, host, port, _cpu = self._start_server()
         try:
@@ -624,6 +764,39 @@ class ServerFramingTest(unittest.TestCase):
                 self.assertEqual(cc.pdu_type, cotp.COTP_PDU_CC)
             finally:
                 sock.close()
+        finally:
+            thread.stop()
+            thread.join(timeout=2.0)
+            server.close()
+
+    def test_coalesced_inbound_tpkts_are_dispatched_in_order(self):
+        server, thread, host, port = self._start_server()
+        try:
+            client = _SocketClient(host, port)
+            try:
+                cr = tpkt.encode(cotp.encode_connect(cotp.CotpConnect(
+                    pdu_type=cotp.COTP_PDU_CR,
+                    dst_ref=0, src_ref=1,
+                    src_tsap=b"\x01\x00", dst_tsap=b"\x01\x02")))
+                setup_req = setup_comm.encode_request(
+                    pdu_ref=0x0100,
+                    max_amq_calling=8, max_amq_called=8, pdu_length=480)
+                client.send_bytes(cr + tpkt.encode(cotp.encode_dt(setup_req)))
+
+                cc_frame, setup_ack_frame = client.recv_frames_from_stream(
+                    2, max_chunk=5)
+
+                cc = cotp.decode_connect(tpkt.decode(cc_frame))
+                self.assertEqual(cc.pdu_type, cotp.COTP_PDU_CC)
+                setup_ack_s7, _ = cotp.decode_dt(tpkt.decode(setup_ack_frame))
+                header, param, _data = s7header.split(setup_ack_s7)
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                self.assertEqual(header.pdu_ref, 0x0100)
+                negotiated = setup_comm.decode_param(param)
+                self.assertGreaterEqual(
+                    negotiated.pdu_length, setup_comm.MIN_PDU_LENGTH)
+            finally:
+                client.close()
         finally:
             thread.stop()
             thread.join(timeout=2.0)

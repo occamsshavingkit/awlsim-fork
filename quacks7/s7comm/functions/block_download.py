@@ -10,6 +10,7 @@
 
 import struct
 import time
+import logging
 
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
@@ -38,6 +39,7 @@ S7_ERROR_CODE_BLOCK_CONSISTENCY = 0x0A
 # Keep the default conservative; tests and future config plumbing can
 # pass a different ceiling explicitly.
 DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING = 65534
+LOG = logging.getLogger(__name__)
 
 _DOWNLOAD_TYPE_MAP = {
     b"0A": BLOCK_TYPE_OB,
@@ -265,31 +267,37 @@ def _is_ascii_digits(data):
     return all(0x30 <= b <= 0x39 for b in data)
 
 
+def clear_download_exchange(session, pending_out=None, reason=None):
+    session.clear_pending_download()
+    if pending_out is not None:
+        del pending_out[:]
+    if reason is not None:
+        LOG.warning(
+            "live_block_download_rejected peer=%r reason=%s",
+            session.peer_address, reason)
+
+
 def handle(session, request_pdu,
            max_load_memory_bytes=DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING,
-           max_mc7_bytes=None):
+           max_mc7_bytes=None, pending_out=None):
     try:
         header, request = decode_request(request_pdu)
     except BlockDownloadError:
         header = s7header.decode(request_pdu)
-        session.clear_pending_download()
-        session.touch()
+        clear_download_exchange(session, pending_out, "malformed_request")
         return encode_error_response(header.pdu_ref)
     if max_mc7_bytes is None:
         max_mc7_bytes = max_load_memory_bytes
 
     if request.block_type != BLOCK_TYPE_DB:
-        session.clear_pending_download()
-        session.touch()
+        clear_download_exchange(session, pending_out, "unsupported_block_type")
         return encode_error_response(header.pdu_ref)
     if (request.load_memory_length > max_load_memory_bytes
             or request.mc7_length > max_mc7_bytes):
-        session.clear_pending_download()
-        session.touch()
+        clear_download_exchange(session, pending_out, "resource_limit")
         return encode_error_response(header.pdu_ref)
     if session.pending_download is not None:
-        session.clear_pending_download()
-        session.touch()
+        clear_download_exchange(session, pending_out, "overlapping_download")
         return encode_error_response(header.pdu_ref)
 
     session.begin_download(
@@ -298,11 +306,12 @@ def handle(session, request_pdu,
         filename=request.filename,
         filesystem=request.filesystem,
         expected_load_memory_length=request.load_memory_length,
-        expected_mc7_length=request.mc7_length)
+        expected_mc7_length=request.mc7_length,
+        request_pdu_ref=header.pdu_ref)
     return encode_response(header.pdu_ref)
 
 
-def handle_download_block_ack_data(session, ack_data_pdu):
+def handle_download_block_ack_data(session, ack_data_pdu, pending_out=None):
     try:
         header, param, data = s7header.split(ack_data_pdu)
         parameter_status, payload = _decode_download_block_ack_data(
@@ -320,8 +329,7 @@ def handle_download_block_ack_data(session, ack_data_pdu):
                 "Download block nonterminal status malformed")
     except (DownloadBlockAckDataError, s7header.S7HeaderError):
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
-        session.clear_pending_download()
-        session.touch()
+        clear_download_exchange(session, pending_out, "download_block_ack")
         return encode_invalid_state_response(pdu_ref)
 
     pending.arrived_bytes.extend(payload)
@@ -331,7 +339,7 @@ def handle_download_block_ack_data(session, ack_data_pdu):
     return None
 
 
-def handle_download_ended_ack_data(session, ack_data_pdu):
+def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None):
     try:
         header, param, data = s7header.split(ack_data_pdu)
         pending = _matching_pending_download_ended(session, header.pdu_ref)
@@ -339,11 +347,15 @@ def handle_download_ended_ack_data(session, ack_data_pdu):
         pending.pending_activation_state = _validate_raw_db_payload(pending)
     except (DownloadEndedAckDataError, s7header.S7HeaderError):
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
-        session.clear_pending_download()
-        session.touch()
+        clear_download_exchange(session, pending_out, "download_ended_ack")
         return encode_block_consistency_response(pdu_ref)
 
     pending.outstanding_download_ended_pdu_ref = None
+    LOG.warning(
+        "live_block_download_staged peer=%r block_type=0x%02X "
+        "block_number=%d bytes=%d",
+        session.peer_address, pending.block_type, pending.block_number,
+        len(pending.arrived_bytes))
     session.touch()
     return None
 
