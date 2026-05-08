@@ -20,7 +20,12 @@ import unittest
 
 from pymodbus.client import ModbusTcpClient
 from pymodbus.server import ServerStop, StartTcpServer
-from pymodbus.simulator import DataType, SimData, SimDevice
+
+try:
+    from pymodbus.simulator import DataType, SimData, SimDevice
+    HAS_PYMODBUS_SIMULATOR_API = True
+except ImportError:
+    HAS_PYMODBUS_SIMULATOR_API = False
 
 from quacks7.modbus.config import (
     ModbusFunction,
@@ -108,6 +113,10 @@ class _PyModbusServerFixture(object):
 # ----------------------------------------------------------------------------
 
 
+@unittest.skipUnless(
+    HAS_PYMODBUS_SIMULATOR_API,
+    "pymodbus>=3.12 simulator API not available",
+)
 class ModbusTcpMasterReadHoldingTests(unittest.TestCase):
     """Criterion 19: TCP master reads holding registers, values appear in M."""
 
