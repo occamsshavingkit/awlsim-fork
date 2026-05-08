@@ -20,10 +20,14 @@
 #
 
 import struct
+import time
 
 from awlsim.common.blockinfo import BlockInfo
 from awlsim.common.exceptions import AwlSimError
+from awlsim.core.datablocks import DB
+from awlsim.core.datatypes import AwlDataType
 from quacks7.s7comm import s7header
+from quacks7.s7comm.functions import block_download
 
 
 STOP_FUNCTION = 0x29
@@ -41,6 +45,7 @@ PI_WARM_RESTART = "P_PROGRAM"
 PI_COLD_START = "_GARB"
 PI_MEMORY_RESET = "_MRES"
 PI_DELETE = "_DELE"
+PI_INSERT = "_INSE"
 MAX_DELETE_BLOCKS = 16
 S7_ERROR_CLASS_APP = 0x81
 S7_ERROR_CODE_UNSUPPORTED = 0x04
@@ -286,6 +291,9 @@ def decode_control_request(request_pdu):
     if tag == PI_DELETE:
         return header, PlcControlRequest(
             tag, _decode_delete_parameter_block(parameter_block))
+    if tag == PI_INSERT:
+        return header, PlcControlRequest(
+            tag, _decode_insert_parameter_block(parameter_block))
     if tag in _TAG_ACTION:
         return header, PlcControlRequest(tag)
     raise PlcControlError(
@@ -360,6 +368,29 @@ def _decode_delete_identifier(raw):
         _DELETE_TYPE_MAP[type_code], int(number_ascii), filesystem)
 
 
+def _decode_insert_parameter_block(parameter_block):
+    if len(parameter_block) < 2:
+        raise PlcControlError("PLC Control _INSE parameter block too short")
+    count = parameter_block[0]
+    if count != 1:
+        raise PlcControlError(
+            "PLC Control _INSE block count %d != 1" % count)
+    if parameter_block[1] != 0x00:
+        raise PlcControlError(
+            "PLC Control _INSE unknown byte must be 0x00, got 0x%02X"
+            % parameter_block[1])
+    if len(parameter_block) != 10:
+        raise PlcControlError(
+            "PLC Control _INSE block list length %d != 10"
+            % len(parameter_block))
+
+    identifier = _decode_delete_identifier(parameter_block[2:10])
+    if identifier.block_type != BlockInfo.TYPE_DB:
+        raise PlcControlError(
+            "PLC Control _INSE supports DB identifiers only")
+    return (identifier,)
+
+
 def _is_ascii_digits(data):
     return all(0x30 <= byte <= 0x39 for byte in data)
 
@@ -409,6 +440,85 @@ def _call_remove_block(cpu, block_info):
         remove_block(block_info)
 
 
+def _activate_pending_db_download(session, cpu, identifier):
+    pending = session.pending_download
+    if pending is None or pending.pending_activation_state is None:
+        return False
+    if pending.deadline is not None and time.monotonic() > pending.deadline:
+        return False
+    if pending.block_type != block_download.BLOCK_TYPE_DB:
+        return False
+
+    staged = pending.pending_activation_state
+    if staged.block_type != block_download.BLOCK_TYPE_DB:
+        return False
+    if identifier.block_type != BlockInfo.TYPE_DB:
+        return False
+    if (pending.block_number != identifier.block_number
+            or staged.block_number != identifier.block_number):
+        return False
+
+    raw = bytes(staged.raw_bytes)
+    if len(raw) < 0x32:
+        return False
+    if not _install_linear_db(cpu, identifier.block_number, raw[0x32:]):
+        return False
+    session.clear_pending_download()
+    return True
+
+
+def _install_linear_db(cpu, db_number, image):
+    if cpu is None:
+        return False
+    db = _make_linear_db(db_number, image)
+    add_db = getattr(cpu, "addDB", None)
+    if add_db is not None:
+        try:
+            add_db(db)
+            return True
+        except TypeError:
+            pass
+
+    get_db = getattr(cpu, "getDB", None)
+    existing = get_db(db_number) if get_db is not None else None
+    if existing is not None:
+        _write_db_image(existing, image)
+        return True
+
+    if add_db is None:
+        return False
+    try:
+        created = add_db(db_number, byte_count=len(image))
+    except TypeError:
+        created = add_db(db_number, len(image))
+    if created is None and get_db is not None:
+        created = get_db(db_number)
+    if created is None:
+        return True
+    _write_db_image(created, image)
+    return True
+
+
+def _make_linear_db(db_number, image):
+    db = DB(db_number)
+    byte_type = AwlDataType.makeByName("BYTE")
+    for _byte in image:
+        db.struct.addField(None, None, byte_type)
+    db.allocate()
+    _write_db_image(db, image)
+    return db
+
+
+def _write_db_image(db, image):
+    memory = db.structInstance.memory
+    data = bytearray(image)
+    set_data = getattr(memory, "setDataBytes", None)
+    if set_data is not None:
+        set_data(data)
+        return
+    memory.getDataBytes()[:len(data)] = data
+
+
 def handle_control(session, request_pdu, controller):
     """Server-side PLC Control handler (start / cold / memreset)."""
     try:
@@ -432,6 +542,11 @@ def handle_control(session, request_pdu, controller):
             return encode_control_error_response(
                 header.pdu_ref,
                 error_code=S7_ERROR_CODE_OBJECT_DOES_NOT_EXIST)
+    elif request == PI_INSERT:
+        if not _activate_pending_db_download(
+                session, getattr(controller, "cpu", None),
+                request.block_identifiers[0]):
+            return encode_control_error_response(header.pdu_ref)
     else:
         action_name = _TAG_ACTION[request]
         getattr(controller, action_name)()

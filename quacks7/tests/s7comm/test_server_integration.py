@@ -22,6 +22,7 @@ from awlsim.common.blockinfo import BlockInfo
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
 from quacks7.s7comm.functions import (
     address,
+    block_download,
     plc_control,
     read_szl,
     read_var,
@@ -29,6 +30,7 @@ from quacks7.s7comm.functions import (
     write_var,
 )
 from quacks7.s7comm.server import S7commServer
+from quacks7.s7comm.session import PendingActivationState
 from quacks7.s7comm.szl.identification import SZL_ID_MODULE_IDENT
 
 
@@ -111,6 +113,10 @@ class FakeCpu(object):
 
     def getDB(self, number):
         return self._dbs.get(number)
+
+    def addDB(self, db):
+        self._dbs[db.index] = db
+        self.blocks.add((BlockInfo.TYPE_DB, db.index))
 
     def getBlockInfos(self, getOBInfo=False, getFCInfo=False,
                       getFBInfo=False, getDBInfo=False, getUDTInfo=False):
@@ -222,6 +228,21 @@ def _delete_request(pdu_ref, identifiers):
     return _control_pi_request(pdu_ref, plc_control.PI_DELETE, parameter_block)
 
 
+def _insert_request(pdu_ref, identifiers):
+    parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
+    return _control_pi_request(pdu_ref, plc_control.PI_INSERT, parameter_block)
+
+
+def _raw_db_payload(block_number=999, payload=b"\xa5\x5a"):
+    raw = bytearray(88)
+    raw[5] = 0x0A
+    raw[6:8] = struct.pack(">H", block_number)
+    raw[8:12] = struct.pack(">I", len(raw))
+    raw[32:36] = struct.pack(">I", 2)
+    raw[0x32:0x32 + len(payload)] = payload
+    return bytes(raw)
+
+
 class S7CommServerIntegrationTest(unittest.TestCase):
     """Full CR → CC → Setup → ReadVar → WriteVar → ReadSZL → Stop →
     Control conversation over a real TCP socket.
@@ -256,6 +277,36 @@ class S7CommServerIntegrationTest(unittest.TestCase):
             max_amq_calling=8, max_amq_called=8, pdu_length=480)
         client.exchange(tpkt.encode(cotp.encode_dt(setup_req)))
         return client
+
+    def _single_session(self, server):
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if len(server._connections) == 1:
+                return next(iter(server._connections.values())).session
+            time.sleep(0.01)
+        self.fail("server did not expose exactly one active session")
+
+    def _stage_pending_db(self, session, block_number=999):
+        raw = _raw_db_payload(block_number=block_number)
+        pending = session.begin_download(
+            block_type=block_download.BLOCK_TYPE_DB,
+            block_number=block_number,
+            filename=(b"_0B"
+                      + ("%05d" % block_number).encode("ascii")
+                      + b"P"),
+            filesystem=b"P",
+            expected_load_memory_length=len(raw),
+            expected_mc7_length=2)
+        pending.pending_activation_state = PendingActivationState(
+            block_type=block_download.BLOCK_TYPE_DB,
+            block_number=block_number,
+            filename=pending.filename,
+            raw_bytes=raw,
+            expected_load_memory_length=len(raw),
+            observed_load_memory_length=len(raw),
+            expected_mc7_length=2,
+            observed_mc7_length=2)
+        return pending
 
     # ------------------------------------------------------------------
 
@@ -465,6 +516,72 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                     tpkt.encode(cotp.encode_dt(
                         plc_control.encode_control_request(
                             pdu_ref=0x0704,
+                            pi_service=plc_control.PI_WARM_RESTART))))
+                s7_ctl_ack, _ = cotp.decode_dt(tpkt.decode(ctl_ack))
+                self.assertEqual(
+                    s7header.decode(s7_ctl_ack).msg_type,
+                    s7header.S7_TYPE_ACK_DATA)
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_insert_activates_staged_db_and_read_var_observes_bytes(self):
+        server, thread, host, port, cpu = self._start_server()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                session = self._single_session(server)
+                self._stage_pending_db(session, block_number=999)
+
+                insert_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        _insert_request(0x0800, [_delete_id(b"0B", 999)]))))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(insert_ack))
+                header = s7header.decode(s7_ack)
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                self.assertEqual(header.error_class, 0)
+                self.assertIsNone(session.pending_download)
+
+                rv_req = read_var.encode_request(
+                    pdu_ref=0x0801,
+                    items=[(address.TS_BYTE, 2, 999,
+                            address.AREA_DB, 0, 0)])
+                rv_ack = client.exchange(tpkt.encode(cotp.encode_dt(rv_req)))
+                s7_read, _ = cotp.decode_dt(tpkt.decode(rv_ack))
+                _, _, data = s7header.split(s7_read)
+                self.assertEqual(data[0], address.RC_SUCCESS)
+                self.assertEqual(data[4:6], b"\xa5\x5a")
+                self.assertIs(cpu.getDB(999), server.cpu.getDB(999))
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_malformed_insert_returns_error_and_keeps_socket_usable(self):
+        server, thread, host, port, _cpu = self._start_server()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                malformed = _insert_request(0x0802, [
+                    _delete_id(b"0B", 999),
+                    _delete_id(b"0B", 999),
+                ])
+                insert_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(malformed)))
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(insert_ack))
+                header = s7header.decode(s7_ack)
+                _header, param, data = s7header.split(s7_ack)
+
+                self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+                self.assertNotEqual(header.error_class, 0)
+                self.assertEqual(param, b"")
+                self.assertEqual(data, b"")
+
+                ctl_ack = client.exchange(
+                    tpkt.encode(cotp.encode_dt(
+                        plc_control.encode_control_request(
+                            pdu_ref=0x0803,
                             pi_service=plc_control.PI_WARM_RESTART))))
                 s7_ctl_ack, _ = cotp.decode_dt(tpkt.decode(ctl_ack))
                 self.assertEqual(
