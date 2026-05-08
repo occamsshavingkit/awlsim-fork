@@ -253,7 +253,7 @@ class S7CommServerIntegrationTest(unittest.TestCase):
         # Prime M10 to 0x42 and M0.3 to 1 so reads can verify.
         cpu.flags._buf[10] = 0x42
         cpu.flags._buf[0] = 0x08  # bit 3
-        config = FakeCpuConfig()
+        config = FakeCpuConfig(allow_live_block_download=True)
         server = S7commServer(cpu=cpu, config=config)
         host, port = server.listen(host="127.0.0.1", port=0)
         thread = _ServerThread(server)
