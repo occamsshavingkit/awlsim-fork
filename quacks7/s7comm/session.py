@@ -66,6 +66,7 @@ class PendingDownload(object):
         "block_number",
         "filename",
         "filesystem",
+        "request_pdu_ref",
         "expected_load_memory_length",
         "expected_mc7_length",
         "requested_payload_offset",
@@ -77,12 +78,14 @@ class PendingDownload(object):
     )
 
     def __init__(self, block_type, block_number, filename, filesystem,
+                 request_pdu_ref,
                  expected_load_memory_length, expected_mc7_length,
                  deadline=None):
         self.block_type = block_type
         self.block_number = block_number
         self.filename = filename
         self.filesystem = filesystem
+        self.request_pdu_ref = request_pdu_ref
         self.expected_load_memory_length = expected_load_memory_length
         self.expected_mc7_length = expected_mc7_length
         self.requested_payload_offset = 0
@@ -106,6 +109,7 @@ class S7Session(object):
         "cotp_src_ref",
         "cotp_dst_ref",
         "pending_download",
+        "server_pdu_reference",
         "last_activity",
     )
 
@@ -121,6 +125,7 @@ class S7Session(object):
         self.cotp_src_ref = None
         self.cotp_dst_ref = None
         self.pending_download = None
+        self.server_pdu_reference = 0x4000
         self.last_activity = time.monotonic()
 
     def touch(self):
@@ -143,12 +148,13 @@ class S7Session(object):
 
     def begin_download(self, block_type, block_number, filename, filesystem,
                        expected_load_memory_length, expected_mc7_length,
-                       timeout_s=30.0):
+                       timeout_s=30.0, request_pdu_ref=None):
         self.pending_download = PendingDownload(
             block_type=block_type,
             block_number=block_number,
             filename=filename,
             filesystem=filesystem,
+            request_pdu_ref=request_pdu_ref,
             expected_load_memory_length=expected_load_memory_length,
             expected_mc7_length=expected_mc7_length,
             deadline=time.monotonic() + timeout_s)
@@ -157,6 +163,25 @@ class S7Session(object):
 
     def clear_pending_download(self):
         self.pending_download = None
+        self.touch()
+
+    def next_pdu_reference(self, avoid=None):
+        if avoid is None:
+            avoid = ()
+        elif isinstance(avoid, int):
+            avoid = (avoid,)
+        pdu_ref = self.server_pdu_reference
+        while pdu_ref in avoid:
+            pdu_ref += 1
+            if pdu_ref > 0xFFFF:
+                pdu_ref = 0x4000
+        self.server_pdu_reference += 1
+        if self.server_pdu_reference <= pdu_ref:
+            self.server_pdu_reference = pdu_ref + 1
+        if self.server_pdu_reference > 0xFFFF:
+            self.server_pdu_reference = 0x4000
+        self.touch()
+        return pdu_ref
 
     @property
     def is_ready(self):

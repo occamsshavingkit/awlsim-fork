@@ -19,6 +19,7 @@
 # and §PLC Stop.
 #
 
+import logging
 import struct
 import time
 
@@ -30,6 +31,7 @@ from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_download
 
 
+LOG = logging.getLogger(__name__)
 STOP_FUNCTION = 0x29
 CONTROL_FUNCTION = 0x28
 
@@ -321,6 +323,26 @@ def _decode_control_service_name(request_pdu):
         raise PlcControlError("PLC Control service name is not ASCII")
 
 
+def _malformed_control_could_insert_staged_download(
+        session, request_pdu, service_name):
+    if service_name == PI_INSERT:
+        return True
+    if service_name is not None:
+        return False
+    pending = session.pending_download
+    if pending is None or pending.pending_activation_state is None:
+        return False
+    try:
+        _header, param, _data = s7header.split(request_pdu)
+    except s7header.S7HeaderError:
+        return False
+    if len(param) < CONTROL_HEADER_SIZE:
+        return False
+    if param[0] != CONTROL_FUNCTION:
+        return False
+    return PI_INSERT.encode("ascii") in bytes(param[CONTROL_HEADER_SIZE:])
+
+
 def _decode_legacy_pi_service(pi_block):
     tag = None
     for candidate in _TAG_ACTION:
@@ -461,7 +483,7 @@ def _call_remove_block(cpu, block_info):
         remove_block(block_info)
 
 
-def _activate_pending_db_download(session, cpu, identifier):
+def _activate_pending_db_download(session, cpu, identifier, pending_out=None):
     pending = session.pending_download
     if pending is None or pending.pending_activation_state is None:
         return False
@@ -486,7 +508,12 @@ def _activate_pending_db_download(session, cpu, identifier):
         return False
     if not _install_linear_db(cpu, identifier.block_number, raw[0x32:]):
         return False
-    session.clear_pending_download()
+    LOG.warning(
+        "live_block_download_activated peer=%r block_type=0x%02X "
+        "block_number=%d bytes=%d",
+        session.peer_address, staged.block_type, staged.block_number,
+        len(raw))
+    block_download.clear_download_exchange(session, pending_out)
     return True
 
 
@@ -574,17 +601,23 @@ def _write_db_image(db, image):
 
 
 def handle_control(
-        session, request_pdu, controller, allow_live_block_download=True):
+        session, request_pdu, controller, allow_live_block_download=True,
+        pending_out=None):
     """Server-side PLC Control handler (start / cold / memreset)."""
+    service_name = None
+    try:
+        service_name = _decode_control_service_name(request_pdu)
+    except PlcControlError:
+        pass
+
     if not allow_live_block_download:
         try:
             header = s7header.decode(request_pdu)
-            service_name = _decode_control_service_name(request_pdu)
-        except PlcControlError:
-            service_name = None
+        except s7header.S7HeaderError:
+            raise
         if service_name == PI_INSERT:
-            session.clear_pending_download()
-            session.touch()
+            block_download.clear_download_exchange(
+                session, pending_out, "insert_disabled")
             return encode_control_error_response(header.pdu_ref)
         if service_name == PI_DELETE:
             session.touch()
@@ -594,7 +627,12 @@ def handle_control(
         header, request = decode_control_request(request_pdu)
     except PlcControlError:
         header = s7header.decode(request_pdu)
-        session.touch()
+        if _malformed_control_could_insert_staged_download(
+                session, request_pdu, service_name):
+            block_download.clear_download_exchange(
+                session, pending_out, "insert_malformed")
+        else:
+            session.touch()
         return encode_control_error_response(header.pdu_ref)
     session.touch()
     if request == PI_DELETE:
@@ -614,7 +652,9 @@ def handle_control(
     elif request == PI_INSERT:
         if not _activate_pending_db_download(
                 session, getattr(controller, "cpu", None),
-                request.block_identifiers[0]):
+                request.block_identifiers[0], pending_out=pending_out):
+            block_download.clear_download_exchange(
+                session, pending_out, "insert_rejected")
             return encode_control_error_response(header.pdu_ref)
     else:
         action_name = _TAG_ACTION[request]
