@@ -350,6 +350,18 @@ class S7commServer(object):
         if header.msg_type == s7header.S7_TYPE_ACK_DATA:
             if not session.is_ready:
                 return None
+            pending = session.pending_download
+            if pending is not None:
+                if pending.outstanding_download_ended_pdu_ref == header.pdu_ref:
+                    return block_download.handle_download_ended_ack_data(
+                        session, s7_pdu)
+                if pending.outstanding_download_pdu_ref == header.pdu_ref:
+                    return block_download.handle_download_block_ack_data(
+                        session, s7_pdu)
+                if (pending.outstanding_download_ended_pdu_ref is not None
+                        and pending.outstanding_download_pdu_ref is None):
+                    return block_download.handle_download_ended_ack_data(
+                        session, s7_pdu)
             return block_download.handle_download_block_ack_data(
                 session, s7_pdu)
 

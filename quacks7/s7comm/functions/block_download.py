@@ -13,10 +13,12 @@ import time
 
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
+from quacks7.s7comm.session import PendingActivationState
 
 
 REQUEST_DOWNLOAD_FUNCTION = 0x1A
 DOWNLOAD_BLOCK_FUNCTION = 0x1B
+DOWNLOAD_ENDED_FUNCTION = 0x1C
 
 BLOCK_TYPE_OB = block_list.BLOCK_TYPE_OB
 BLOCK_TYPE_DB = block_list.BLOCK_TYPE_DB
@@ -30,6 +32,7 @@ S7_ERROR_CLASS_APP = 0x81
 S7_ERROR_CODE_UNSUPPORTED = 0x04
 S7_ERROR_CLASS_SESSION = 0xD4
 S7_ERROR_CODE_INVALID_STATE = 0x01
+S7_ERROR_CODE_BLOCK_CONSISTENCY = 0x0A
 
 # S7-300/400 DBs are conventionally capped at 64 KiB minus overhead.
 # Keep the default conservative; tests and future config plumbing can
@@ -53,6 +56,10 @@ class BlockDownloadError(Exception):
 
 class DownloadBlockAckDataError(Exception):
     """Malformed or unexpected Download Block Ack-Data PDU."""
+
+
+class DownloadEndedAckDataError(Exception):
+    """Malformed or unexpected Download Ended Ack-Data PDU."""
 
 
 class RequestDownloadParam(object):
@@ -96,6 +103,13 @@ def encode_invalid_state_response(pdu_ref):
         error_code=S7_ERROR_CODE_INVALID_STATE)
 
 
+def encode_block_consistency_response(pdu_ref):
+    return encode_error_response(
+        pdu_ref,
+        error_class=S7_ERROR_CLASS_SESSION,
+        error_code=S7_ERROR_CODE_BLOCK_CONSISTENCY)
+
+
 def encode_download_block_job(session, pdu_ref):
     pending = session.pending_download
     if (pending is None
@@ -107,6 +121,23 @@ def encode_download_block_job(session, pdu_ref):
     param = _encode_block_control_param(
         DOWNLOAD_BLOCK_FUNCTION, pending.filename)
     pending.outstanding_download_pdu_ref = pdu_ref
+    session.touch()
+    return s7header.encode_job(pdu_ref, len(param), 0) + param
+
+
+def encode_download_ended_job(session, pdu_ref):
+    pending = session.pending_download
+    if (pending is None
+            or pending.outstanding_download_pdu_ref is not None
+            or pending.outstanding_download_ended_pdu_ref is not None
+            or pending.pending_activation_state is not None
+            or len(pending.arrived_bytes)
+            != pending.expected_load_memory_length):
+        raise DownloadBlockAckDataError("No completed download to end")
+
+    param = _encode_block_control_param(
+        DOWNLOAD_ENDED_FUNCTION, pending.filename)
+    pending.outstanding_download_ended_pdu_ref = pdu_ref
     session.touch()
     return s7header.encode_job(pdu_ref, len(param), 0) + param
 
@@ -300,6 +331,23 @@ def handle_download_block_ack_data(session, ack_data_pdu):
     return None
 
 
+def handle_download_ended_ack_data(session, ack_data_pdu):
+    try:
+        header, param, data = s7header.split(ack_data_pdu)
+        pending = _matching_pending_download_ended(session, header.pdu_ref)
+        _decode_download_ended_ack_data(header, param, data)
+        pending.pending_activation_state = _validate_raw_db_payload(pending)
+    except (DownloadEndedAckDataError, s7header.S7HeaderError):
+        pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
+        session.clear_pending_download()
+        session.touch()
+        return encode_block_consistency_response(pdu_ref)
+
+    pending.outstanding_download_ended_pdu_ref = None
+    session.touch()
+    return None
+
+
 def _decode_download_block_ack_data(header, param, data):
     if header.msg_type != s7header.S7_TYPE_ACK_DATA:
         raise DownloadBlockAckDataError(
@@ -326,6 +374,21 @@ def _decode_download_block_ack_data(header, param, data):
     return param[1], payload
 
 
+def _decode_download_ended_ack_data(header, param, data):
+    if header.msg_type != s7header.S7_TYPE_ACK_DATA:
+        raise DownloadEndedAckDataError(
+            "Download Ended response must be Ack-Data")
+    if header.error_class or header.error_code:
+        raise DownloadEndedAckDataError(
+            "Download Ended Ack-Data carries error status")
+    if param != bytes((DOWNLOAD_ENDED_FUNCTION,)):
+        raise DownloadEndedAckDataError(
+            "Download Ended Ack-Data parameter malformed")
+    if data:
+        raise DownloadEndedAckDataError(
+            "Download Ended Ack-Data must not carry data")
+
+
 def _matching_pending_download(session, pdu_ref):
     pending = session.pending_download
     if pending is None:
@@ -335,6 +398,46 @@ def _matching_pending_download(session, pdu_ref):
     if pending.outstanding_download_pdu_ref != pdu_ref:
         raise DownloadBlockAckDataError("Download Block PDU reference mismatch")
     return pending
+
+
+def _matching_pending_download_ended(session, pdu_ref):
+    pending = session.pending_download
+    if pending is None:
+        raise DownloadEndedAckDataError("No pending download")
+    if pending.deadline is not None and time.monotonic() > pending.deadline:
+        raise DownloadEndedAckDataError("Download Ended Ack-Data timed out")
+    if pending.outstanding_download_ended_pdu_ref != pdu_ref:
+        raise DownloadEndedAckDataError(
+            "Download Ended PDU reference mismatch")
+    return pending
+
+
+def _validate_raw_db_payload(pending):
+    raw = bytes(pending.arrived_bytes)
+    expected_load_length = pending.expected_load_memory_length
+    expected_mc7_length = pending.expected_mc7_length
+    if len(raw) != expected_load_length or len(raw) < 36:
+        raise DownloadEndedAckDataError("Raw DB payload length mismatch")
+
+    observed_load_length = struct.unpack(">I", raw[8:12])[0]
+    observed_mc7_length = struct.unpack(">I", raw[32:36])[0]
+    observed_block_number = struct.unpack(">H", raw[6:8])[0]
+    if observed_load_length != expected_load_length:
+        raise DownloadEndedAckDataError("Raw DB load length mismatch")
+    if observed_mc7_length != expected_mc7_length:
+        raise DownloadEndedAckDataError("Raw DB MC7 length mismatch")
+    if raw[5] != 0x0A or observed_block_number != pending.block_number:
+        raise DownloadEndedAckDataError("Raw DB block identity mismatch")
+
+    return PendingActivationState(
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        filename=pending.filename,
+        raw_bytes=raw,
+        expected_load_memory_length=expected_load_length,
+        observed_load_memory_length=observed_load_length,
+        expected_mc7_length=expected_mc7_length,
+        observed_mc7_length=observed_mc7_length)
 
 
 def _best_effort_pdu_ref(pdu):

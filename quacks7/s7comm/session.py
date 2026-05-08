@@ -28,6 +28,33 @@ DEFAULT_MAX_AMQ_CALLING = 1
 DEFAULT_MAX_AMQ_CALLED = 1
 
 
+class PendingActivationState(object):
+    """Validated raw block bytes awaiting activation."""
+
+    __slots__ = (
+        "block_type",
+        "block_number",
+        "filename",
+        "raw_bytes",
+        "expected_load_memory_length",
+        "observed_load_memory_length",
+        "expected_mc7_length",
+        "observed_mc7_length",
+    )
+
+    def __init__(self, block_type, block_number, filename, raw_bytes,
+                 expected_load_memory_length, observed_load_memory_length,
+                 expected_mc7_length, observed_mc7_length):
+        self.block_type = block_type
+        self.block_number = block_number
+        self.filename = filename
+        self.raw_bytes = raw_bytes
+        self.expected_load_memory_length = expected_load_memory_length
+        self.observed_load_memory_length = observed_load_memory_length
+        self.expected_mc7_length = expected_mc7_length
+        self.observed_mc7_length = observed_mc7_length
+
+
 class PendingDownload(object):
     """Per-session live block-download state.
 
