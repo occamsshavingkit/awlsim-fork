@@ -608,6 +608,33 @@ class HandleControlTest(unittest.TestCase):
         header, _, _ = s7header.split(resp)
         self.assertNotEqual(header.error_class, 0)
 
+    def test_insert_rejects_mismatched_filesystem_without_clearing_staged_db(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        pdu = _insert_request(0x0E19, [_delete_id(b"0B", 999, b"A")])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        pending = self.session.pending_download
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending.filesystem, b"P")
+        self.assertEqual(pending.filename, b"_0B00999P")
+        self.assertIsNotNone(pending.pending_activation_state)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+        resp = handle_control(
+            self.session,
+            _insert_request(0x0E1A, [_delete_id(b"0B", 999, b"P")]),
+            controller)
+
+        self.assertIsNotNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+
     def test_insert_rejects_mismatched_staged_block_type(self):
         cpu = FakeActivationCpu()
         controller = PlcRunController(cpu=cpu)

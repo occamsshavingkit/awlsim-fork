@@ -457,6 +457,8 @@ def _activate_pending_db_download(session, cpu, identifier):
     if (pending.block_number != identifier.block_number
             or staged.block_number != identifier.block_number):
         return False
+    if not _pending_db_download_identifier_matches(pending, staged, identifier):
+        return False
 
     raw = bytes(staged.raw_bytes)
     if len(raw) < 0x32:
@@ -465,6 +467,20 @@ def _activate_pending_db_download(session, cpu, identifier):
         return False
     session.clear_pending_download()
     return True
+
+
+def _pending_db_download_identifier_matches(pending, staged, identifier):
+    expected_filenames = _db_download_filenames(
+        identifier.block_number, identifier.filesystem)
+    return (pending.filesystem == identifier.filesystem
+            and pending.filename in expected_filenames
+            and staged.filename in expected_filenames)
+
+
+def _db_download_filenames(block_number, filesystem):
+    number = ("%05d" % block_number).encode("ascii")
+    base = b"0B" + number + filesystem
+    return (base, b"_" + base)
 
 
 def _install_linear_db(cpu, db_number, image):
