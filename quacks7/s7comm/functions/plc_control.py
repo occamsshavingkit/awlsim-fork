@@ -300,6 +300,27 @@ def decode_control_request(request_pdu):
         "PLC Control PI block recognises no known tag: %r" % bytes(param))
 
 
+def _decode_control_service_name(request_pdu):
+    _header, param, data = s7header.split(request_pdu)
+    if data or len(param) < CONTROL_HEADER_SIZE:
+        raise PlcControlError("PLC Control service name unavailable")
+    if param[0] != CONTROL_FUNCTION:
+        raise PlcControlError("PLC Control function must be 0x28")
+    param_block_length = struct.unpack(">H", param[8:10])[0]
+    service_len_offset = CONTROL_HEADER_SIZE + param_block_length
+    if service_len_offset >= len(param):
+        return None
+    service_len = param[service_len_offset]
+    service_start = service_len_offset + 1
+    service_end = service_start + service_len
+    if service_end != len(param):
+        raise PlcControlError("PLC Control service-name length mismatch")
+    try:
+        return bytes(param[service_start:service_end]).decode("ascii")
+    except UnicodeDecodeError:
+        raise PlcControlError("PLC Control service name is not ASCII")
+
+
 def _decode_legacy_pi_service(pi_block):
     tag = None
     for candidate in _TAG_ACTION:
@@ -552,8 +573,23 @@ def _write_db_image(db, image):
     memory.getDataBytes()[:len(data)] = data
 
 
-def handle_control(session, request_pdu, controller):
+def handle_control(
+        session, request_pdu, controller, allow_live_block_download=True):
     """Server-side PLC Control handler (start / cold / memreset)."""
+    if not allow_live_block_download:
+        try:
+            header = s7header.decode(request_pdu)
+            service_name = _decode_control_service_name(request_pdu)
+        except PlcControlError:
+            service_name = None
+        if service_name == PI_INSERT:
+            session.clear_pending_download()
+            session.touch()
+            return encode_control_error_response(header.pdu_ref)
+        if service_name == PI_DELETE:
+            session.touch()
+            return encode_control_error_response(header.pdu_ref)
+
     try:
         header, request = decode_control_request(request_pdu)
     except PlcControlError:

@@ -213,6 +213,10 @@ s7comm_server:
   # remote clients. Disable in production unless you really mean it.
   allow_plc_control: true
 
+  # WARNING: enables unauthenticated live block download mutation.
+  # Lab/development only; unsuitable for exposed or production networks.
+  allow_live_block_download: false
+
 
 # ----------------------------------------------------------------------------
 # Diagnostic buffer

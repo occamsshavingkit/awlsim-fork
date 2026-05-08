@@ -7,12 +7,20 @@ Requires: pydantic >= 2.0, pyyaml
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 
 # ============================================================================
@@ -336,6 +344,7 @@ class S7commServerConfig(BaseModel):
     max_pdu_size: int = Field(default=240, ge=240, le=960)
     allowed_tsaps: list[int] = Field(default_factory=list)
     allow_plc_control: bool = True
+    allow_live_block_download: StrictBool = False
 
 
 # ============================================================================
@@ -431,9 +440,25 @@ def load_config(path: str | Path) -> QuackS7Config:
     """
     import yaml
 
+    class QuackS7YamlLoader(yaml.SafeLoader):
+        pass
+
+    QuackS7YamlLoader.yaml_implicit_resolvers = {
+        ch: [
+            (tag, regexp)
+            for tag, regexp in resolvers
+            if tag != "tag:yaml.org,2002:bool"
+        ]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    QuackS7YamlLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+        list("tTfF"))
+
     path = Path(path)
     with path.open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
+        raw = yaml.load(f, Loader=QuackS7YamlLoader)
 
     if raw is None:
         raise ValueError(f"Config file {path} is empty")

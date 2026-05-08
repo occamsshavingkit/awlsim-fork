@@ -37,6 +37,7 @@ from quacks7.s7comm.functions.plc_control import (
     handle_control,
     handle_stop,
 )
+from quacks7.s7comm.server import S7commServer
 from quacks7.s7comm.session import PendingActivationState, S7Session
 
 
@@ -63,6 +64,16 @@ def _delete_request(pdu_ref, identifiers):
 def _insert_request(pdu_ref, identifiers):
     parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
     return _control_pi_request(pdu_ref, PI_INSERT, parameter_block)
+
+
+def _ready_session():
+    session = S7Session(peer_address=("127.0.0.1", 12000))
+    session.on_cotp_connected(
+        local_ref=0x0100, remote_ref=1,
+        local_tsap=b"\x01\x02", remote_tsap=b"\x01\x00")
+    session.on_setup_comm(
+        pdu_size=240, max_amq_calling=1, max_amq_called=1)
+    return session
 
 
 def _raw_db_payload(block_number=999, payload=b"\xa5\x5a"):
@@ -178,6 +189,42 @@ class PlcRunControllerTest(unittest.TestCase):
         c.delete_blocks([BlockInfo(BlockInfo.TYPE_DB, 7)])
         self.assertEqual(cpu.removed,
                          [((BlockInfo.TYPE_DB, 7), False)])
+
+
+class ServerLiveBlockDownloadPlcControlGateTest(unittest.TestCase):
+
+    def test_server_default_rejects_insert_and_clears_pending_download(self):
+        cpu = FakeActivationCpu()
+        server = S7commServer(cpu=cpu)
+        session = _ready_session()
+        _stage_pending_db(session, block_number=999)
+        pdu = _insert_request(0x0E20, [_delete_id(b"0B", 999)])
+
+        resp = server._dispatch_s7(session, pdu)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(session.pending_download)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x81)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_server_default_rejects_delete_before_cpu_mutation(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_DB, 7)})
+        server = S7commServer(cpu=cpu)
+        session = _ready_session()
+        pdu = _delete_request(0x0E21, [_delete_id(b"0B", 7)])
+
+        resp = server._dispatch_s7(session, pdu)
+
+        self.assertEqual(cpu.blocks, {(BlockInfo.TYPE_DB, 7)})
+        self.assertEqual(cpu.removed, [])
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x81)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
 
 
 # ---------------------------------------------------------------------------

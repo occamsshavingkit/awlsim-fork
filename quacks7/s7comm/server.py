@@ -26,6 +26,7 @@
 # isolation and §Per-connection state.
 #
 
+import logging
 import socket
 import select as select_mod
 
@@ -47,6 +48,8 @@ DEFAULT_BACKLOG = 5
 DEFAULT_PORT = 1102
 MAX_TPKT_FRAME = 65535   # RFC 1006 header limit.
 MAX_BUFFER = 4 * MAX_TPKT_FRAME
+LOG = logging.getLogger(__name__)
+_MISSING = object()
 
 # Per ADR-0085 + Q-MAC-010 (strict-OSADL ratification 2026-04-26),
 # the server accepts at most 16 concurrent S7comm sessions and
@@ -101,6 +104,10 @@ class S7commServer(object):
         self.listen_addr = None
         self._connections = {}  # fileno -> _Connection
         self._active_session_count = 0
+        if self._allow_live_block_download():
+            LOG.warning(
+                "allow_live_block_download is enabled; unauthenticated "
+                "live block download mutation is lab-only")
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -314,6 +321,8 @@ class S7commServer(object):
             if not session.is_ready:
                 return None  # Reject until Setup-Comm completed.
             if function == block_download.REQUEST_DOWNLOAD_FUNCTION:
+                if not self._allow_live_block_download():
+                    return block_download.encode_error_response(header.pdu_ref)
                 return block_download.handle(
                     session, s7_pdu,
                     max_load_memory_bytes=self._download_load_memory_ceiling())
@@ -326,7 +335,9 @@ class S7commServer(object):
                     session, s7_pdu, self.run_controller)
             if function == plc_control.CONTROL_FUNCTION:
                 return plc_control.handle_control(
-                    session, s7_pdu, self.run_controller)
+                    session, s7_pdu, self.run_controller,
+                    allow_live_block_download=(
+                        self._allow_live_block_download()))
             return None
 
         if header.msg_type == s7header.S7_TYPE_USERDATA:
@@ -374,6 +385,22 @@ class S7commServer(object):
             self.config,
             "max_db_size_bytes",
             block_download.DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING)
+
+    def _allow_live_block_download(self):
+        config = self.config
+        if config is None:
+            return False
+
+        section = getattr(config, "s7comm_server", _MISSING)
+        if section is not _MISSING:
+            if section is None:
+                return False
+            return getattr(section, "allow_live_block_download", False) is True
+
+        if hasattr(config, "allow_live_block_download"):
+            return getattr(config, "allow_live_block_download") is True
+
+        return False
 
     def _szl_context(self):
         """Build the context object SZL handlers receive.

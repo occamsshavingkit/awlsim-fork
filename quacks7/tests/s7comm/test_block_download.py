@@ -6,11 +6,24 @@
 import struct
 import time
 import unittest
+import logging
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_download
 from quacks7.s7comm.server import S7commServer
 from quacks7.s7comm.session import S7Session
+
+
+class _ListHandler(logging.Handler):
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
 
 
 def _request_download_pdu(pdu_ref=0x2600, type_code=b"0B",
@@ -46,6 +59,10 @@ def _ready_session():
     return session
 
 
+def _enabled_config():
+    return SimpleNamespace(allow_live_block_download=True)
+
+
 def _download_block_ack_data_pdu(pdu_ref, payload, function=None,
                                  declared_payload_length=None,
                                  control=b"\x00\xfb",
@@ -78,6 +95,77 @@ def _raw_db_payload(load_memory_length=88, mc7_length=2,
     raw[8:12] = struct.pack(">I", load_memory_length)
     raw[32:36] = struct.pack(">I", mc7_length)
     return bytes(raw)
+
+
+class ServerLiveBlockDownloadGateTest(unittest.TestCase):
+
+    def test_gate_only_enables_for_explicit_boolean_true(self):
+        cases = [
+            (SimpleNamespace(
+                s7comm_server=SimpleNamespace(
+                    allow_live_block_download=True)), True),
+            (SimpleNamespace(
+                s7comm_server=SimpleNamespace(
+                    allow_live_block_download=False)), False),
+            (SimpleNamespace(allow_live_block_download=True), True),
+            (SimpleNamespace(allow_live_block_download=False), False),
+            (None, False),
+            (SimpleNamespace(), False),
+            (SimpleNamespace(s7comm_server=SimpleNamespace()), False),
+            (SimpleNamespace(
+                s7comm_server=None,
+                allow_live_block_download=True), False),
+            (SimpleNamespace(
+                s7comm_server=SimpleNamespace(),
+                allow_live_block_download=True), False),
+            (SimpleNamespace(
+                s7comm_server=SimpleNamespace(
+                    allow_live_block_download="true"),
+                allow_live_block_download=True), False),
+            (SimpleNamespace(allow_live_block_download="true"), False),
+            (SimpleNamespace(
+                s7comm_server=SimpleNamespace(
+                    allow_live_block_download="true")), False),
+            (SimpleNamespace(allow_live_block_download=1), False),
+        ]
+        for config, expected in cases:
+            server = S7commServer(config=config)
+            self.assertIs(
+                server._allow_live_block_download(), expected,
+                "config=%r" % (config,))
+
+    def test_warning_is_logged_for_explicit_enabled_gate(self):
+        with self.assertLogs("quacks7.s7comm.server", level="WARNING") as logs:
+            S7commServer(config=_enabled_config())
+        self.assertTrue(any(
+            "allow_live_block_download" in line
+            and "lab" in line.lower()
+            for line in logs.output))
+
+    def test_warning_is_not_logged_for_disabled_missing_or_malformed_gate(self):
+        logger = logging.getLogger("quacks7.s7comm.server")
+        handler = _ListHandler()
+        logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.WARNING)
+        try:
+            S7commServer()
+            S7commServer(config=SimpleNamespace(allow_live_block_download=False))
+            S7commServer(config=SimpleNamespace(
+                s7comm_server=SimpleNamespace(
+                    allow_live_block_download=False)))
+            S7commServer(config=SimpleNamespace())
+            S7commServer(config=SimpleNamespace(
+                s7comm_server=None,
+                allow_live_block_download=True))
+            S7commServer(config=SimpleNamespace(allow_live_block_download="true"))
+            S7commServer(config=SimpleNamespace(
+                s7comm_server=SimpleNamespace(
+                    allow_live_block_download="true")))
+        finally:
+            logger.setLevel(old_level)
+            logger.removeHandler(handler)
+        self.assertEqual(handler.records, [])
 
 
 class RequestDownloadHandleTest(unittest.TestCase):
@@ -137,7 +225,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertIsNone(session.pending_download)
 
     def test_server_dispatch_routes_function_0x1a(self):
-        server = S7commServer()
+        server = S7commServer(config=_enabled_config())
         session = _ready_session()
         req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0B")
 
@@ -148,8 +236,25 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(param, bytes((block_download.REQUEST_DOWNLOAD_FUNCTION,)))
         self.assertIsNotNone(session.pending_download)
 
-    def test_server_dispatch_returns_error_for_malformed_request_download(self):
+    def test_server_dispatch_rejects_0x1a_by_default_before_handler(self):
         server = S7commServer()
+        session = _ready_session()
+        req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0B")
+
+        with patch.object(block_download, "handle") as handle:
+            resp = server._dispatch_s7(session, req)
+
+        handle.assert_not_called()
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.pdu_ref, 0x1234)
+        self.assertEqual(header.error_class, block_download.S7_ERROR_CLASS_APP)
+        self.assertEqual(header.error_code, block_download.S7_ERROR_CODE_UNSUPPORTED)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+        self.assertIsNone(session.pending_download)
+
+    def test_server_dispatch_returns_error_for_malformed_request_download(self):
+        server = S7commServer(config=_enabled_config())
         session = _ready_session()
         param = bytes((block_download.REQUEST_DOWNLOAD_FUNCTION,))
         req = s7header.encode_job(0x5678, len(param), 0) + param
