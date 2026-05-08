@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+#
+# QuackS7 — DB-only Request Download (S7 function 0x1A)
+#
+# This slice accepts the PG-originated Request Download job and records
+# enough per-session state for the later PLC-originated 0x1B/0x1C
+# exchange. Payload transfer and DB activation intentionally land later.
+#
+
+from quacks7.s7comm import s7header
+from quacks7.s7comm.functions import block_list
+
+
+REQUEST_DOWNLOAD_FUNCTION = 0x1A
+
+BLOCK_TYPE_OB = block_list.BLOCK_TYPE_OB
+BLOCK_TYPE_DB = block_list.BLOCK_TYPE_DB
+BLOCK_TYPE_SDB = block_list.BLOCK_TYPE_SDB
+BLOCK_TYPE_FC = block_list.BLOCK_TYPE_FC
+BLOCK_TYPE_SFC = block_list.BLOCK_TYPE_SFC
+BLOCK_TYPE_FB = block_list.BLOCK_TYPE_FB
+BLOCK_TYPE_SFB = block_list.BLOCK_TYPE_SFB
+
+S7_ERROR_CLASS_APP = 0x81
+S7_ERROR_CODE_UNSUPPORTED = 0x04
+
+# S7-300/400 DBs are conventionally capped at 64 KiB minus overhead.
+# Keep the default conservative; tests and future config plumbing can
+# pass a different ceiling explicitly.
+DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING = 65534
+
+_DOWNLOAD_TYPE_MAP = {
+    b"0A": BLOCK_TYPE_OB,
+    b"0B": BLOCK_TYPE_DB,
+    b"0C": BLOCK_TYPE_SDB,
+    b"0D": BLOCK_TYPE_FC,
+    b"0E": BLOCK_TYPE_SFC,
+    b"0F": BLOCK_TYPE_FB,
+    b"10": BLOCK_TYPE_SFB,
+}
+
+
+class BlockDownloadError(Exception):
+    """Malformed Request Download PDU."""
+
+
+class RequestDownloadParam(object):
+    __slots__ = (
+        "block_type",
+        "block_number",
+        "filename",
+        "filesystem",
+        "load_memory_length",
+        "mc7_length",
+    )
+
+    def __init__(self, block_type, block_number, filename, filesystem,
+                 load_memory_length, mc7_length):
+        self.block_type = block_type
+        self.block_number = block_number
+        self.filename = filename
+        self.filesystem = filesystem
+        self.load_memory_length = load_memory_length
+        self.mc7_length = mc7_length
+
+
+def encode_response(pdu_ref):
+    param = bytes((REQUEST_DOWNLOAD_FUNCTION,))
+    header = s7header.encode_ack_data(pdu_ref, len(param), 0)
+    return header + param
+
+
+def encode_error_response(pdu_ref, error_class=S7_ERROR_CLASS_APP,
+                          error_code=S7_ERROR_CODE_UNSUPPORTED):
+    return s7header.encode_ack_data(
+        pdu_ref, 0, 0,
+        error_class=error_class,
+        error_code=error_code)
+
+
+def decode_request(request_pdu):
+    header, param_bytes, data_bytes = s7header.split(request_pdu)
+    if header.msg_type != s7header.S7_TYPE_JOB:
+        raise BlockDownloadError(
+            "Request Download expects Job msg_type, got 0x%02X"
+            % header.msg_type)
+    if data_bytes:
+        raise BlockDownloadError(
+            "Request Download request must have no data section, got %d bytes"
+            % len(data_bytes))
+    if not param_bytes:
+        raise BlockDownloadError("Request Download param empty")
+    if param_bytes[0] != REQUEST_DOWNLOAD_FUNCTION:
+        raise BlockDownloadError(
+            "Request Download function must be 0x1A, got 0x%02X"
+            % param_bytes[0])
+
+    request = _decode_block_control_param(param_bytes)
+    return header, request
+
+
+def _decode_block_control_param(param_bytes):
+    # STEP7 / Wireshark-shaped block-control parameter:
+    #   [func, unk8, unk16, unk32, filename_len, filename, len_len, len_ascii]
+    if len(param_bytes) >= 10:
+        filename_len = param_bytes[8]
+        if filename_len in (8, 9):
+            return _decode_with_filename_at(param_bytes, 9, filename_len)
+
+    # python-snap7 minimal shape:
+    #   [func, unk8, unk8, unk8, filename_len, filename, len_len, len_ascii]
+    if len(param_bytes) >= 6:
+        filename_len = param_bytes[4]
+        if filename_len in (8, 9):
+            return _decode_with_filename_at(param_bytes, 5, filename_len)
+
+    raise BlockDownloadError(
+        "Request Download unsupported parameter layout: %d bytes"
+        % len(param_bytes))
+
+
+def _decode_with_filename_at(param_bytes, filename_offset, filename_len):
+    filename_end = filename_offset + filename_len
+    if filename_end >= len(param_bytes):
+        raise BlockDownloadError("Request Download filename truncated")
+    filename = bytes(param_bytes[filename_offset:filename_end])
+    length_len = param_bytes[filename_end]
+    length_start = filename_end + 1
+    length_end = length_start + length_len
+    if length_end != len(param_bytes):
+        raise BlockDownloadError(
+            "Request Download length-section mismatch: header %d, buffer %d"
+            % (length_len, len(param_bytes) - length_start))
+
+    block_type, block_number, filesystem = _decode_filename(filename)
+    load_len, mc7_len = _decode_lengths(param_bytes[length_start:length_end])
+    return RequestDownloadParam(
+        block_type=block_type,
+        block_number=block_number,
+        filename=filename,
+        filesystem=filesystem,
+        load_memory_length=load_len,
+        mc7_length=mc7_len)
+
+
+def _decode_filename(filename):
+    if len(filename) == 9 and filename[0:1] == b"_":
+        type_code = bytes(filename[1:3]).upper()
+        number_ascii = bytes(filename[3:8])
+        filesystem = bytes(filename[8:9]).upper()
+    elif len(filename) == 8:
+        type_code = bytes(filename[0:2]).upper()
+        number_ascii = bytes(filename[2:7])
+        filesystem = bytes(filename[7:8]).upper()
+    else:
+        raise BlockDownloadError(
+            "Request Download filename wrong size: %d" % len(filename))
+
+    if filesystem not in (b"P", b"A", b"B"):
+        raise BlockDownloadError(
+            "Request Download unsupported filesystem: %r" % filesystem)
+    if not _is_ascii_digits(number_ascii):
+        raise BlockDownloadError(
+            "Request Download bad block number: %r" % number_ascii)
+
+    if type_code in _DOWNLOAD_TYPE_MAP:
+        block_type = _DOWNLOAD_TYPE_MAP[type_code]
+    else:
+        # Treat unknown block type codes as unsupported block types, not
+        # malformed transport, so the caller can emit the deterministic
+        # S7comm application error without allocating state.
+        block_type = None
+
+    return block_type, int(number_ascii), filesystem
+
+
+def _decode_lengths(length_bytes):
+    raw = bytes(length_bytes)
+    if len(raw) == 13:
+        load_ascii = raw[1:7]
+        mc7_ascii = raw[7:13]
+    elif len(raw) == 6:
+        load_ascii = raw
+        mc7_ascii = raw
+    else:
+        raise BlockDownloadError(
+            "Request Download length section wrong size: %d" % len(raw))
+    if not _is_ascii_digits(load_ascii) or not _is_ascii_digits(mc7_ascii):
+        raise BlockDownloadError(
+            "Request Download length section is not ASCII decimal: %r" % raw)
+    return int(load_ascii), int(mc7_ascii)
+
+
+def _is_ascii_digits(data):
+    return all(0x30 <= b <= 0x39 for b in data)
+
+
+def handle(session, request_pdu,
+           max_load_memory_bytes=DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING,
+           max_mc7_bytes=None):
+    try:
+        header, request = decode_request(request_pdu)
+    except BlockDownloadError:
+        header = s7header.decode(request_pdu)
+        session.clear_pending_download()
+        session.touch()
+        return encode_error_response(header.pdu_ref)
+    if max_mc7_bytes is None:
+        max_mc7_bytes = max_load_memory_bytes
+
+    if request.block_type != BLOCK_TYPE_DB:
+        session.clear_pending_download()
+        session.touch()
+        return encode_error_response(header.pdu_ref)
+    if (request.load_memory_length > max_load_memory_bytes
+            or request.mc7_length > max_mc7_bytes):
+        session.clear_pending_download()
+        session.touch()
+        return encode_error_response(header.pdu_ref)
+    if session.pending_download is not None:
+        session.clear_pending_download()
+        session.touch()
+        return encode_error_response(header.pdu_ref)
+
+    session.begin_download(
+        block_type=request.block_type,
+        block_number=request.block_number,
+        filename=request.filename,
+        filesystem=request.filesystem,
+        expected_load_memory_length=request.load_memory_length,
+        expected_mc7_length=request.mc7_length)
+    return encode_response(header.pdu_ref)

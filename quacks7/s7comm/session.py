@@ -28,6 +28,44 @@ DEFAULT_MAX_AMQ_CALLING = 1
 DEFAULT_MAX_AMQ_CALLED = 1
 
 
+class PendingDownload(object):
+    """Per-session live block-download state.
+
+    Later 0x1B/0x1C slices append to ``arrived_bytes`` and fill the
+    outstanding PDU references; this S1 slice only creates the record.
+    """
+    __slots__ = (
+        "block_type",
+        "block_number",
+        "filename",
+        "filesystem",
+        "expected_load_memory_length",
+        "expected_mc7_length",
+        "requested_payload_offset",
+        "arrived_bytes",
+        "outstanding_download_pdu_ref",
+        "outstanding_download_ended_pdu_ref",
+        "pending_activation_state",
+        "deadline",
+    )
+
+    def __init__(self, block_type, block_number, filename, filesystem,
+                 expected_load_memory_length, expected_mc7_length,
+                 deadline=None):
+        self.block_type = block_type
+        self.block_number = block_number
+        self.filename = filename
+        self.filesystem = filesystem
+        self.expected_load_memory_length = expected_load_memory_length
+        self.expected_mc7_length = expected_mc7_length
+        self.requested_payload_offset = 0
+        self.arrived_bytes = bytearray()
+        self.outstanding_download_pdu_ref = None
+        self.outstanding_download_ended_pdu_ref = None
+        self.pending_activation_state = None
+        self.deadline = deadline
+
+
 class S7Session(object):
     __slots__ = (
         "peer_address",
@@ -40,6 +78,7 @@ class S7Session(object):
         "tsap_remote",
         "cotp_src_ref",
         "cotp_dst_ref",
+        "pending_download",
         "last_activity",
     )
 
@@ -54,6 +93,7 @@ class S7Session(object):
         self.tsap_remote = None
         self.cotp_src_ref = None
         self.cotp_dst_ref = None
+        self.pending_download = None
         self.last_activity = time.monotonic()
 
     def touch(self):
@@ -73,6 +113,23 @@ class S7Session(object):
         self.max_amq_called = max_amq_called
         self.s7_state = S7_READY
         self.touch()
+
+    def begin_download(self, block_type, block_number, filename, filesystem,
+                       expected_load_memory_length, expected_mc7_length,
+                       timeout_s=30.0):
+        self.pending_download = PendingDownload(
+            block_type=block_type,
+            block_number=block_number,
+            filename=filename,
+            filesystem=filesystem,
+            expected_load_memory_length=expected_load_memory_length,
+            expected_mc7_length=expected_mc7_length,
+            deadline=time.monotonic() + timeout_s)
+        self.touch()
+        return self.pending_download
+
+    def clear_pending_download(self):
+        self.pending_download = None
 
     @property
     def is_ready(self):

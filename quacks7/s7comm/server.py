@@ -31,6 +31,7 @@ import select as select_mod
 
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
 from quacks7.s7comm.functions import (
+    block_download,
     block_list,
     plc_control,
     read_szl,
@@ -312,6 +313,10 @@ class S7commServer(object):
                 return setup_comm.handle(session, s7_pdu)
             if not session.is_ready:
                 return None  # Reject until Setup-Comm completed.
+            if function == block_download.REQUEST_DOWNLOAD_FUNCTION:
+                return block_download.handle(
+                    session, s7_pdu,
+                    max_load_memory_bytes=self._download_load_memory_ceiling())
             if function == read_var.READ_VAR_FUNCTION:
                 return read_var.handle(session, s7_pdu, self.cpu)
             if function == write_var.WRITE_VAR_FUNCTION:
@@ -343,6 +348,14 @@ class S7commServer(object):
             return None
 
         return None
+
+    def _download_load_memory_ceiling(self):
+        if self.config is None:
+            return block_download.DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING
+        return getattr(
+            self.config,
+            "max_db_size_bytes",
+            block_download.DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING)
 
     def _szl_context(self):
         """Build the context object SZL handlers receive.
