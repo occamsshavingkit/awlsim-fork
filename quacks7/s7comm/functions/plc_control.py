@@ -20,8 +20,14 @@
 #
 
 import struct
+import time
 
+from awlsim.common.blockinfo import BlockInfo
+from awlsim.common.exceptions import AwlSimError
+from awlsim.core.datablocks import DB
+from awlsim.core.datatypes import AwlDataType
 from quacks7.s7comm import s7header
+from quacks7.s7comm.functions import block_download
 
 
 STOP_FUNCTION = 0x29
@@ -38,6 +44,12 @@ STOP_TAG_LENGTH = 9
 PI_WARM_RESTART = "P_PROGRAM"
 PI_COLD_START = "_GARB"
 PI_MEMORY_RESET = "_MRES"
+PI_DELETE = "_DELE"
+PI_INSERT = "_INSE"
+MAX_DELETE_BLOCKS = 16
+S7_ERROR_CLASS_APP = 0x81
+S7_ERROR_CODE_UNSUPPORTED = 0x04
+S7_ERROR_CODE_OBJECT_DOES_NOT_EXIST = 0x0A
 
 # Map ASCII tag → PlcRunController method name. Looked up by the
 # handler after scanning the PI-service block for one of the known
@@ -48,9 +60,47 @@ _TAG_ACTION = {
     PI_MEMORY_RESET: "memory_reset",
 }
 
+_DELETE_TYPE_MAP = {
+    b"0A": BlockInfo.TYPE_OB,
+    b"0B": BlockInfo.TYPE_DB,
+    b"0D": BlockInfo.TYPE_FC,
+    b"0F": BlockInfo.TYPE_FB,
+}
+
+_BLOCK_INFO_FLAGS = {
+    BlockInfo.TYPE_OB: {"getOBInfo": True},
+    BlockInfo.TYPE_FC: {"getFCInfo": True},
+    BlockInfo.TYPE_FB: {"getFBInfo": True},
+    BlockInfo.TYPE_DB: {"getDBInfo": True},
+    BlockInfo.TYPE_UDT: {"getUDTInfo": True},
+}
+
 
 class PlcControlError(Exception):
     """Malformed PLC Control / Stop PDU."""
+
+
+class PlcControlRequest(str):
+    """String-like PI service name with optional decoded arguments."""
+
+    def __new__(cls, pi_service, block_identifiers=()):
+        obj = str.__new__(cls, pi_service)
+        obj.block_identifiers = tuple(block_identifiers)
+        return obj
+
+
+class PlcControlBlockIdentifier(object):
+    """Decoded 8-byte PLC Control block identifier."""
+
+    __slots__ = ("block_type", "block_number", "filesystem")
+
+    def __init__(self, block_type, block_number, filesystem):
+        self.block_type = block_type
+        self.block_number = block_number
+        self.filesystem = filesystem
+
+    def to_block_info(self):
+        return BlockInfo(self.block_type, self.block_number)
 
 
 class PlcRunController(object):
@@ -66,10 +116,11 @@ class PlcRunController(object):
     STATE_STOP = "stop"
     STATE_MEMRESET = "memreset"
 
-    __slots__ = ("state",)
+    __slots__ = ("state", "cpu")
 
-    def __init__(self, state=STATE_RUN):
+    def __init__(self, state=STATE_RUN, cpu=None):
         self.state = state
+        self.cpu = cpu
 
     def stop(self):
         self.state = self.STATE_STOP
@@ -82,6 +133,9 @@ class PlcRunController(object):
 
     def memory_reset(self):
         self.state = self.STATE_MEMRESET
+
+    def delete_blocks(self, block_infos):
+        return _remove_blocks_from_cpu(self.cpu, block_infos)
 
     @property
     def is_running(self):
@@ -181,8 +235,16 @@ def encode_control_response(pdu_ref):
     return header
 
 
+def encode_control_error_response(pdu_ref, error_class=S7_ERROR_CLASS_APP,
+                                  error_code=S7_ERROR_CODE_UNSUPPORTED):
+    return s7header.encode_ack_data(
+        pdu_ref, 0, 0,
+        error_class=error_class,
+        error_code=error_code)
+
+
 def decode_control_request(request_pdu):
-    """Parse a Control Job PDU, returning (header, pi_service_tag).
+    """Parse a Control Job PDU, returning (header, pi_service_request).
 
     Recognises the three known PI-service tags and returns the matched
     one. Unrecognised requests get rejected as PlcControlError — the
@@ -198,16 +260,47 @@ def decode_control_request(request_pdu):
     if param[0] != CONTROL_FUNCTION:
         raise PlcControlError(
             "PLC Control function must be 0x28, got 0x%02X" % param[0])
-    pi_length = struct.unpack(">H", param[8:10])[0]
-    expected_param = CONTROL_HEADER_SIZE + pi_length
-    if len(param) != expected_param:
+    param_block_length = struct.unpack(">H", param[8:10])[0]
+    param_block_start = CONTROL_HEADER_SIZE
+    param_block_end = param_block_start + param_block_length
+    if param_block_end > len(param):
         raise PlcControlError(
-            "PLC Control PI length %d mismatches param len %d (expected %d)"
-            % (pi_length, len(param), expected_param))
+            "PLC Control parameter block length %d exceeds param len %d"
+            % (param_block_length, len(param)))
     if data:
         raise PlcControlError(
             "PLC Control request must have no data section")
-    pi_block = bytes(param[CONTROL_HEADER_SIZE:])
+
+    parameter_block = bytes(param[param_block_start:param_block_end])
+    if param_block_end == len(param):
+        return header, _decode_legacy_pi_service(parameter_block)
+
+    service_len_offset = param_block_end
+    service_len = param[service_len_offset]
+    service_start = service_len_offset + 1
+    service_end = service_start + service_len
+    if service_end != len(param):
+        raise PlcControlError(
+            "PLC Control service-name length %d mismatches param len %d"
+            % (service_len, len(param)))
+    try:
+        tag = bytes(param[service_start:service_end]).decode("ascii")
+    except UnicodeDecodeError:
+        raise PlcControlError("PLC Control service name is not ASCII")
+
+    if tag == PI_DELETE:
+        return header, PlcControlRequest(
+            tag, _decode_delete_parameter_block(parameter_block))
+    if tag == PI_INSERT:
+        return header, PlcControlRequest(
+            tag, _decode_insert_parameter_block(parameter_block))
+    if tag in _TAG_ACTION:
+        return header, PlcControlRequest(tag)
+    raise PlcControlError(
+        "PLC Control PI block recognises no known tag: %r" % bytes(param))
+
+
+def _decode_legacy_pi_service(pi_block):
     tag = None
     for candidate in _TAG_ACTION:
         if candidate.encode("ascii") in pi_block:
@@ -216,13 +309,278 @@ def decode_control_request(request_pdu):
     if tag is None:
         raise PlcControlError(
             "PLC Control PI block recognises no known tag: %r" % pi_block)
-    return header, tag
+    return PlcControlRequest(tag)
+
+
+def _decode_delete_parameter_block(parameter_block):
+    if len(parameter_block) < 2:
+        raise PlcControlError("PLC Control _DELE parameter block too short")
+    count = parameter_block[0]
+    if count < 1:
+        raise PlcControlError("PLC Control _DELE block count must be at least 1")
+    if count > MAX_DELETE_BLOCKS:
+        raise PlcControlError(
+            "PLC Control _DELE block count %d exceeds %d"
+            % (count, MAX_DELETE_BLOCKS))
+    if parameter_block[1] != 0x00:
+        raise PlcControlError(
+            "PLC Control _DELE unknown byte must be 0x00, got 0x%02X"
+            % parameter_block[1])
+    expected_len = 2 + count * 8
+    if len(parameter_block) != expected_len:
+        raise PlcControlError(
+            "PLC Control _DELE block list length %d != %d"
+            % (len(parameter_block), expected_len))
+
+    identifiers = []
+    seen_identifiers = set()
+    offset = 2
+    for _idx in range(count):
+        raw = parameter_block[offset:offset + 8]
+        offset += 8
+        identifier = _decode_delete_identifier(raw)
+        identifier_key = (
+            identifier.block_type,
+            identifier.block_number,
+            identifier.filesystem)
+        if identifier_key in seen_identifiers:
+            raise PlcControlError(
+                "PLC Control _DELE duplicate block identifier")
+        seen_identifiers.add(identifier_key)
+        identifiers.append(identifier)
+    return tuple(identifiers)
+
+
+def _decode_delete_identifier(raw):
+    type_code = bytes(raw[0:2])
+    number_ascii = bytes(raw[2:7])
+    filesystem = bytes(raw[7:8])
+    if type_code not in _DELETE_TYPE_MAP:
+        raise PlcControlError(
+            "PLC Control _DELE unsupported block type: %r" % type_code)
+    if filesystem not in (b"P", b"A", b"B"):
+        raise PlcControlError(
+            "PLC Control _DELE unsupported filesystem: %r" % filesystem)
+    if not _is_ascii_digits(number_ascii):
+        raise PlcControlError(
+            "PLC Control _DELE bad block number: %r" % number_ascii)
+    return PlcControlBlockIdentifier(
+        _DELETE_TYPE_MAP[type_code], int(number_ascii), filesystem)
+
+
+def _decode_insert_parameter_block(parameter_block):
+    if len(parameter_block) < 2:
+        raise PlcControlError("PLC Control _INSE parameter block too short")
+    count = parameter_block[0]
+    if count != 1:
+        raise PlcControlError(
+            "PLC Control _INSE block count %d != 1" % count)
+    if parameter_block[1] != 0x00:
+        raise PlcControlError(
+            "PLC Control _INSE unknown byte must be 0x00, got 0x%02X"
+            % parameter_block[1])
+    if len(parameter_block) != 10:
+        raise PlcControlError(
+            "PLC Control _INSE block list length %d != 10"
+            % len(parameter_block))
+
+    identifier = _decode_delete_identifier(parameter_block[2:10])
+    if identifier.block_type != BlockInfo.TYPE_DB:
+        raise PlcControlError(
+            "PLC Control _INSE supports DB identifiers only")
+    return (identifier,)
+
+
+def _is_ascii_digits(data):
+    return all(0x30 <= byte <= 0x39 for byte in data)
+
+
+def _remove_blocks_from_cpu(cpu, block_infos):
+    missing_block = False
+    if cpu is None:
+        return missing_block
+    for block_info in block_infos:
+        if not _block_exists(cpu, block_info):
+            missing_block = True
+            continue
+        try:
+            _call_remove_block(cpu, block_info)
+        except KeyError:
+            missing_block = True
+            continue
+        except AwlSimError as exc:
+            if "not found" in str(exc).lower():
+                missing_block = True
+                continue
+            raise
+    return missing_block
+
+
+def _block_exists(cpu, block_info):
+    get_block_infos = getattr(cpu, "getBlockInfos", None)
+    if get_block_infos is None:
+        return True
+    flags = _BLOCK_INFO_FLAGS.get(block_info.blockType)
+    if flags is None:
+        return True
+    try:
+        infos = get_block_infos(**flags)
+    except TypeError:
+        return True
+    return any(info.blockType == block_info.blockType
+               and info.blockIndex == block_info.blockIndex
+               for info in infos)
+
+
+def _call_remove_block(cpu, block_info):
+    remove_block = getattr(cpu, "removeBlock")
+    try:
+        remove_block(block_info, sanityChecks=False)
+    except TypeError:
+        remove_block(block_info)
+
+
+def _activate_pending_db_download(session, cpu, identifier):
+    pending = session.pending_download
+    if pending is None or pending.pending_activation_state is None:
+        return False
+    if pending.deadline is not None and time.monotonic() > pending.deadline:
+        return False
+    if pending.block_type != block_download.BLOCK_TYPE_DB:
+        return False
+
+    staged = pending.pending_activation_state
+    if staged.block_type != block_download.BLOCK_TYPE_DB:
+        return False
+    if identifier.block_type != BlockInfo.TYPE_DB:
+        return False
+    if (pending.block_number != identifier.block_number
+            or staged.block_number != identifier.block_number):
+        return False
+    if not _pending_db_download_identifier_matches(pending, staged, identifier):
+        return False
+
+    raw = bytes(staged.raw_bytes)
+    if len(raw) < 0x32:
+        return False
+    if not _install_linear_db(cpu, identifier.block_number, raw[0x32:]):
+        return False
+    session.clear_pending_download()
+    return True
+
+
+def _pending_db_download_identifier_matches(pending, staged, identifier):
+    expected_filenames = _db_download_filenames(
+        identifier.block_number, identifier.filesystem)
+    return (pending.filesystem == identifier.filesystem
+            and pending.filename in expected_filenames
+            and staged.filename in expected_filenames)
+
+
+def _db_download_filenames(block_number, filesystem):
+    number = ("%05d" % block_number).encode("ascii")
+    base = b"0B" + number + filesystem
+    return (base, b"_" + base)
+
+
+def _install_linear_db(cpu, db_number, image):
+    if cpu is None:
+        return False
+    if _db_exists_for_activation(cpu, db_number):
+        return False
+
+    db = _make_linear_db(db_number, image)
+    add_db = getattr(cpu, "addDB", None)
+    if add_db is not None:
+        try:
+            add_db(db)
+            return True
+        except TypeError:
+            pass
+
+    if add_db is None:
+        return False
+    try:
+        created = add_db(db_number, byte_count=len(image))
+    except TypeError:
+        created = add_db(db_number, len(image))
+    get_db = getattr(cpu, "getDB", None)
+    if created is None and get_db is not None:
+        created = get_db(db_number)
+    if created is None:
+        return True
+    _write_db_image(created, image)
+    return True
+
+
+def _db_exists_for_activation(cpu, db_number):
+    get_db = getattr(cpu, "getDB", None)
+    if get_db is not None:
+        existing = get_db(db_number)
+        if existing is not None:
+            return True
+
+    get_block_infos = getattr(cpu, "getBlockInfos", None)
+    if get_block_infos is None:
+        return False
+    try:
+        infos = get_block_infos(**_BLOCK_INFO_FLAGS[BlockInfo.TYPE_DB])
+    except TypeError:
+        return False
+    return any(info.blockType == BlockInfo.TYPE_DB
+               and info.blockIndex == db_number
+               for info in infos)
+
+
+def _make_linear_db(db_number, image):
+    db = DB(db_number)
+    byte_type = AwlDataType.makeByName("BYTE")
+    for _byte in image:
+        db.struct.addField(None, None, byte_type)
+    db.allocate()
+    _write_db_image(db, image)
+    return db
+
+
+def _write_db_image(db, image):
+    memory = db.structInstance.memory
+    data = bytearray(image)
+    set_data = getattr(memory, "setDataBytes", None)
+    if set_data is not None:
+        set_data(data)
+        return
+    memory.getDataBytes()[:len(data)] = data
 
 
 def handle_control(session, request_pdu, controller):
     """Server-side PLC Control handler (start / cold / memreset)."""
-    header, tag = decode_control_request(request_pdu)
+    try:
+        header, request = decode_control_request(request_pdu)
+    except PlcControlError:
+        header = s7header.decode(request_pdu)
+        session.touch()
+        return encode_control_error_response(header.pdu_ref)
     session.touch()
-    action_name = _TAG_ACTION[tag]
-    getattr(controller, action_name)()
+    if request == PI_DELETE:
+        block_infos = [identifier.to_block_info()
+                       for identifier in request.block_identifiers]
+        if hasattr(controller, "delete_blocks"):
+            missing_block = bool(controller.delete_blocks(block_infos))
+        elif hasattr(controller, "removeBlock"):
+            missing_block = _remove_blocks_from_cpu(controller, block_infos)
+        else:
+            missing_block = _remove_blocks_from_cpu(
+                getattr(controller, "cpu", None), block_infos)
+        if missing_block:
+            return encode_control_error_response(
+                header.pdu_ref,
+                error_code=S7_ERROR_CODE_OBJECT_DOES_NOT_EXIST)
+    elif request == PI_INSERT:
+        if not _activate_pending_db_download(
+                session, getattr(controller, "cpu", None),
+                request.block_identifiers[0]):
+            return encode_control_error_response(header.pdu_ref)
+    else:
+        action_name = _TAG_ACTION[request]
+        getattr(controller, action_name)()
     return encode_control_response(header.pdu_ref)

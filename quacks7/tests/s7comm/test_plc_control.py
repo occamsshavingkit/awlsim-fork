@@ -9,12 +9,18 @@
 # setRunState; here we only prove the handler → controller glue.
 #
 
+import struct
+import time
 import unittest
 
+from awlsim.common.blockinfo import BlockInfo
 from quacks7.s7comm import s7header
+from quacks7.s7comm.functions import block_download
 from quacks7.s7comm.functions.plc_control import (
     CONTROL_FUNCTION,
     PI_COLD_START,
+    PI_DELETE,
+    PI_INSERT,
     PI_MEMORY_RESET,
     PI_WARM_RESTART,
     PlcControlError,
@@ -31,7 +37,110 @@ from quacks7.s7comm.functions.plc_control import (
     handle_control,
     handle_stop,
 )
-from quacks7.s7comm.session import S7Session
+from quacks7.s7comm.session import PendingActivationState, S7Session
+
+
+def _control_pi_request(pdu_ref, service_name, parameter_block):
+    tag = service_name.encode("ascii")
+    param = (
+        struct.pack(">B6xBH", CONTROL_FUNCTION, 0xFD, len(parameter_block))
+        + parameter_block
+        + bytes((len(tag),))
+        + tag)
+    header = s7header.encode_job(pdu_ref, len(param), 0)
+    return header + param
+
+
+def _delete_id(type_code, block_number, filesystem=b"P"):
+    return type_code + ("%05d" % block_number).encode("ascii") + filesystem
+
+
+def _delete_request(pdu_ref, identifiers):
+    parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
+    return _control_pi_request(pdu_ref, PI_DELETE, parameter_block)
+
+
+def _insert_request(pdu_ref, identifiers):
+    parameter_block = bytes((len(identifiers), 0x00)) + b"".join(identifiers)
+    return _control_pi_request(pdu_ref, PI_INSERT, parameter_block)
+
+
+def _raw_db_payload(block_number=999, payload=b"\xa5\x5a"):
+    raw = bytearray(88)
+    raw[5] = 0x0A
+    raw[6:8] = struct.pack(">H", block_number)
+    raw[8:12] = struct.pack(">I", len(raw))
+    raw[32:36] = struct.pack(">I", 2)
+    raw[0x32:0x32 + len(payload)] = payload
+    return bytes(raw)
+
+
+def _stage_pending_db(session, block_number=999, raw=None, deadline=None,
+                      staged_block_type=block_download.BLOCK_TYPE_DB):
+    if raw is None:
+        raw = _raw_db_payload(block_number=block_number)
+    pending = session.begin_download(
+        block_type=block_download.BLOCK_TYPE_DB,
+        block_number=block_number,
+        filename=(b"_0B" + ("%05d" % block_number).encode("ascii") + b"P"),
+        filesystem=b"P",
+        expected_load_memory_length=len(raw),
+        expected_mc7_length=2)
+    if deadline is not None:
+        pending.deadline = deadline
+    pending.pending_activation_state = PendingActivationState(
+        block_type=staged_block_type,
+        block_number=block_number,
+        filename=pending.filename,
+        raw_bytes=raw,
+        expected_load_memory_length=len(raw),
+        observed_load_memory_length=len(raw),
+        expected_mc7_length=2,
+        observed_mc7_length=2)
+    return pending
+
+
+class FakeDeleteCpu(object):
+
+    def __init__(self, blocks):
+        self.blocks = set(blocks)
+        self.removed = []
+
+    def getBlockInfos(self, getOBInfo=False, getFCInfo=False,
+                      getFBInfo=False, getDBInfo=False, getUDTInfo=False):
+        wants = set()
+        if getOBInfo:
+            wants.add(BlockInfo.TYPE_OB)
+        if getFCInfo:
+            wants.add(BlockInfo.TYPE_FC)
+        if getFBInfo:
+            wants.add(BlockInfo.TYPE_FB)
+        if getDBInfo:
+            wants.add(BlockInfo.TYPE_DB)
+        if getUDTInfo:
+            wants.add(BlockInfo.TYPE_UDT)
+        return [BlockInfo(block_type, block_number)
+                for block_type, block_number in sorted(self.blocks)
+                if block_type in wants]
+
+    def removeBlock(self, block_info, sanityChecks=True):
+        key = (block_info.blockType, block_info.blockIndex)
+        if key not in self.blocks:
+            raise KeyError(key)
+        self.blocks.remove(key)
+        self.removed.append((key, sanityChecks))
+
+
+class FakeActivationCpu(object):
+
+    def __init__(self):
+        self._dbs = {}
+
+    def addDB(self, db):
+        self._dbs[db.index] = db
+
+    def getDB(self, number):
+        return self._dbs.get(number)
 
 
 class PlcRunControllerTest(unittest.TestCase):
@@ -62,6 +171,13 @@ class PlcRunControllerTest(unittest.TestCase):
         c.memory_reset()
         self.assertEqual(c.state, PlcRunController.STATE_MEMRESET)
         self.assertFalse(c.is_running)
+
+    def test_delete_blocks_routes_to_cpu(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_DB, 7)})
+        c = PlcRunController(cpu=cpu)
+        c.delete_blocks([BlockInfo(BlockInfo.TYPE_DB, 7)])
+        self.assertEqual(cpu.removed,
+                         [((BlockInfo.TYPE_DB, 7), False)])
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +344,111 @@ class DecodeControlRequestTest(unittest.TestCase):
         with self.assertRaises(PlcControlError):
             decode_control_request(bytes(bad))
 
+    def test_delete_db_only_request_decodes_block_identifier(self):
+        pdu = _delete_request(0x0D01, [_delete_id(b"0B", 123)])
+
+        header, request = decode_control_request(pdu)
+
+        self.assertEqual(header.pdu_ref, 0x0D01)
+        self.assertEqual(request, PI_DELETE)
+        self.assertEqual(len(request.block_identifiers), 1)
+        self.assertEqual(request.block_identifiers[0].block_type,
+                         BlockInfo.TYPE_DB)
+        self.assertEqual(request.block_identifiers[0].block_number, 123)
+        self.assertEqual(request.block_identifiers[0].filesystem, b"P")
+
+    def test_delete_mixed_type_request_decodes_all_identifiers(self):
+        pdu = _delete_request(0, [
+            _delete_id(b"0A", 1),
+            _delete_id(b"0B", 2),
+            _delete_id(b"0D", 3),
+            _delete_id(b"0F", 4),
+        ])
+
+        _header, request = decode_control_request(pdu)
+
+        self.assertEqual(
+            [(ident.block_type, ident.block_number)
+             for ident in request.block_identifiers],
+            [(BlockInfo.TYPE_OB, 1),
+             (BlockInfo.TYPE_DB, 2),
+             (BlockInfo.TYPE_FC, 3),
+             (BlockInfo.TYPE_FB, 4)])
+
+    def test_delete_request_with_count_mismatch_is_rejected(self):
+        parameter_block = (
+            bytes((2, 0x00))
+            + _delete_id(b"0B", 1))
+        pdu = _control_pi_request(0, PI_DELETE, parameter_block)
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_with_empty_list_is_rejected(self):
+        pdu = _delete_request(0, [])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_with_duplicate_identifier_is_rejected(self):
+        pdu = _delete_request(0, [
+            _delete_id(b"0B", 1),
+            _delete_id(b"0B", 1),
+        ])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_with_noncanonical_identifier_is_rejected(self):
+        pdu = _delete_request(0, [_delete_id(b"0b", 1, filesystem=b"p")])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_over_sixteen_blocks_is_rejected(self):
+        parameter_block = (
+            bytes((17, 0x00))
+            + b"".join(_delete_id(b"0B", i) for i in range(17)))
+        pdu = _control_pi_request(0, PI_DELETE, parameter_block)
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
+    def test_delete_request_accepts_sixteen_blocks(self):
+        pdu = _delete_request(
+            0, [_delete_id(b"0B", i) for i in range(16)])
+
+        _header, request = decode_control_request(pdu)
+
+        self.assertEqual(len(request.block_identifiers), 16)
+
+    def test_insert_db_request_decodes_single_block_identifier(self):
+        pdu = _insert_request(0x0E01, [_delete_id(b"0B", 999)])
+
+        header, request = decode_control_request(pdu)
+
+        self.assertEqual(header.pdu_ref, 0x0E01)
+        self.assertEqual(request, PI_INSERT)
+        self.assertEqual(len(request.block_identifiers), 1)
+        self.assertEqual(request.block_identifiers[0].block_type,
+                         BlockInfo.TYPE_DB)
+        self.assertEqual(request.block_identifiers[0].block_number, 999)
+
+    def test_insert_requires_exactly_one_identifier(self):
+        with self.assertRaises(PlcControlError):
+            decode_control_request(_insert_request(0, []))
+        with self.assertRaises(PlcControlError):
+            decode_control_request(_insert_request(0, [
+                _delete_id(b"0B", 1),
+                _delete_id(b"0B", 2),
+            ]))
+
+    def test_insert_rejects_non_db_identifier(self):
+        pdu = _insert_request(0, [_delete_id(b"0A", 1)])
+
+        with self.assertRaises(PlcControlError):
+            decode_control_request(pdu)
+
 
 class EncodeControlResponseTest(unittest.TestCase):
 
@@ -271,6 +492,258 @@ class HandleControlTest(unittest.TestCase):
         pdu = encode_control_request(0, PI_WARM_RESTART)
         handle_control(self.session, pdu, self.controller)
         self.assertGreaterEqual(self.session.last_activity, before)
+
+    def test_delete_db_only_request_removes_db(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_DB, 12)})
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0x0D10, [_delete_id(b"0B", 12)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertEqual(cpu.removed,
+                         [((BlockInfo.TYPE_DB, 12), False)])
+        header, _, _ = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertEqual(header.pdu_ref, 0x0D10)
+
+    def test_delete_ob_only_request_removes_ob(self):
+        cpu = FakeDeleteCpu({(BlockInfo.TYPE_OB, 1)})
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0, [_delete_id(b"0A", 1)])
+
+        handle_control(self.session, pdu, controller)
+
+        self.assertEqual(cpu.removed,
+                         [((BlockInfo.TYPE_OB, 1), False)])
+
+    def test_delete_mixed_type_request_removes_each_existing_block(self):
+        blocks = {
+            (BlockInfo.TYPE_OB, 1),
+            (BlockInfo.TYPE_DB, 2),
+            (BlockInfo.TYPE_FC, 3),
+            (BlockInfo.TYPE_FB, 4),
+        }
+        cpu = FakeDeleteCpu(blocks)
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0, [
+            _delete_id(b"0A", 1),
+            _delete_id(b"0B", 2),
+            _delete_id(b"0D", 3),
+            _delete_id(b"0F", 4),
+        ])
+
+        handle_control(self.session, pdu, controller)
+
+        self.assertEqual(
+            [item[0] for item in cpu.removed],
+            [(BlockInfo.TYPE_OB, 1),
+             (BlockInfo.TYPE_DB, 2),
+             (BlockInfo.TYPE_FC, 3),
+             (BlockInfo.TYPE_FB, 4)])
+
+    def test_delete_missing_block_reports_error_and_removes_existing_blocks(self):
+        cpu = FakeDeleteCpu({
+            (BlockInfo.TYPE_DB, 1),
+            (BlockInfo.TYPE_DB, 2),
+        })
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0, [
+            _delete_id(b"0B", 1),
+            _delete_id(b"0B", 99),
+            _delete_id(b"0B", 2),
+        ])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertEqual(
+            cpu.removed,
+            [((BlockInfo.TYPE_DB, 1), False),
+             ((BlockInfo.TYPE_DB, 2), False)])
+        self.assertEqual(cpu.blocks, set())
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+
+    def test_insert_activates_staged_db_as_linear_memory(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        pdu = _insert_request(0x0E10, [_delete_id(b"0B", 999)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        db = cpu.getDB(999)
+        self.assertIsNotNone(db)
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[:2]),
+            b"\xa5\x5a")
+        self.assertIsNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.pdu_ref, 0x0E10)
+
+    def test_insert_rejects_existing_db_without_overwriting_or_clearing_staged_db(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999,
+            raw=_raw_db_payload(block_number=999, payload=b"\x11\x22"))
+        pdu = _insert_request(0x0E1B, [_delete_id(b"0B", 999)])
+        handle_control(self.session, pdu, controller)
+        self.assertIsNone(self.session.pending_download)
+
+        _stage_pending_db(
+            self.session, block_number=999,
+            raw=_raw_db_payload(block_number=999, payload=b"\xa5\x5a"))
+
+        resp = handle_control(self.session, pdu, controller)
+
+        db = cpu.getDB(999)
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[:2]),
+            b"\x11\x22")
+        pending = self.session.pending_download
+        self.assertIsNotNone(pending)
+        self.assertIsNotNone(pending.pending_activation_state)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+
+    def test_insert_rejects_missing_staged_activation(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        pdu = _insert_request(0x0E11, [_delete_id(b"0B", 999)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+
+    def test_insert_rejects_mismatched_block_number(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        pdu = _insert_request(0x0E12, [_delete_id(b"0B", 998)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(998))
+        self.assertIsNotNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_rejects_mismatched_filesystem_without_clearing_staged_db(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        pdu = _insert_request(0x0E19, [_delete_id(b"0B", 999, b"A")])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        pending = self.session.pending_download
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending.filesystem, b"P")
+        self.assertEqual(pending.filename, b"_0B00999P")
+        self.assertIsNotNone(pending.pending_activation_state)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+        resp = handle_control(
+            self.session,
+            _insert_request(0x0E1A, [_delete_id(b"0B", 999, b"P")]),
+            controller)
+
+        self.assertIsNotNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+
+    def test_insert_rejects_mismatched_staged_block_type(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999,
+            staged_block_type=block_download.BLOCK_TYPE_FC)
+        pdu = _insert_request(0x0E13, [_delete_id(b"0B", 999)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNotNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_rejects_expired_pending_download(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999,
+            deadline=time.monotonic() - 1.0)
+        pdu = _insert_request(0x0E14, [_delete_id(b"0B", 999)])
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_duplicate_after_activation_is_rejected(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        pdu = _insert_request(0x0E15, [_delete_id(b"0B", 999)])
+        handle_control(self.session, pdu, controller)
+
+        resp = handle_control(self.session, pdu, controller)
+
+        self.assertIsNotNone(cpu.getDB(999))
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_malformed_insert_returns_error_ack(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        malformed = _insert_request(0x0E16, [
+            _delete_id(b"0B", 999),
+            _delete_id(b"0B", 999),
+        ])
+
+        resp = handle_control(self.session, malformed, controller)
+
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+        self.assertIsNone(cpu.getDB(999))
+
+    def test_legacy_control_does_not_clear_staged_activation(self):
+        _stage_pending_db(self.session, block_number=999)
+        pdu = encode_control_request(0x0E17, PI_WARM_RESTART)
+
+        handle_control(self.session, pdu, self.controller)
+
+        self.assertIsNotNone(self.session.pending_download)
+        self.assertIsNotNone(
+            self.session.pending_download.pending_activation_state)
+
+    def test_malformed_legacy_control_does_not_clear_staged_activation(self):
+        _stage_pending_db(self.session, block_number=999)
+        malformed = bytearray(encode_control_request(0x0E18, PI_WARM_RESTART))
+        malformed[-1] = ord("X")
+
+        resp = handle_control(self.session, bytes(malformed), self.controller)
+
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertIsNotNone(self.session.pending_download)
+        self.assertIsNotNone(
+            self.session.pending_download.pending_activation_state)
 
 
 class StopThenWarmRestartRoundTripTest(unittest.TestCase):
