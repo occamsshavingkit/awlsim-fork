@@ -67,9 +67,10 @@ _WRITE_MNEMONICS = frozenset({"=", "S", "R", "T"})
 
 def _area_bit(area_code: int, byte_addr: int, bit: int, mnem: str = "") -> str:
     """Format a bit address like 'M 10.3' or 'E 0.0'.
-    For periphery (area 0x00), uses PE for reads and PA for writes."""
+    For periphery (area 0x00), use process-image E/A bit syntax because
+    awlsim only accepts PE/PA for byte/word/dword peripheral operands."""
     if area_code == 0x00:
-        prefix = "PA" if mnem in _WRITE_MNEMONICS else "PE"
+        prefix = "A" if mnem in _WRITE_MNEMONICS else "E"
         return f"{prefix} {byte_addr}.{bit}"
     names = AREA_CODES.get(area_code)
     if not names:
