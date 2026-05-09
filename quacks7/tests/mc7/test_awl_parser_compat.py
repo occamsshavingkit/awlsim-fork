@@ -146,6 +146,17 @@ class TestPeripheralCompat(unittest.TestCase):
         awl = block_to_awl(block, prefer_source=False)
         _parse_awl(awl)
 
+    def test_area_code_zero_bit_ops_parse(self):
+        """Area-code 0 bit ops use process-image E/A fallback syntax."""
+        block = _make_block(BlockType.FC, 51, [
+            0x79, 0x01, 0x00, 0x05,  # U area-code 0 bit
+            0x79, 0x09, 0x00, 0x06,  # = area-code 0 bit
+            0x65, 0x00,              # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False)
+        self.assertNotIn("PE ", awl)
+        self.assertNotIn("PA ", awl)
+        _parse_awl(awl)
 
 @unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
 class TestConversionCompat(unittest.TestCase):
@@ -183,7 +194,6 @@ class TestBlockCallCompat(unittest.TestCase):
         ], local_data_len=0)
         awl = block_to_awl(block, prefer_source=False)
         _parse_awl(awl)
-
 
 @unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
 class TestBlockTitleCompat(unittest.TestCase):

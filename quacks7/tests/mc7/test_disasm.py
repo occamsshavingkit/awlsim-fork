@@ -465,6 +465,18 @@ class TestPeripheralIO(unittest.TestCase):
         self.assertEqual(insns[0].mnemonic, "T")
         self.assertEqual(insns[0].operand, "PAD 8")
 
+    def test_peripheral_bit_read_falls_back_to_process_image_input(self):
+        """Area-code 0 bit reads must emit awlsim-parseable E bits."""
+        insns = disassemble_mc7(bytes([0x79, 0x01, 0x00, 0x05]))
+        self.assertEqual(insns[0].mnemonic, "U")
+        self.assertEqual(insns[0].operand, "E 0.5")
+
+    def test_peripheral_bit_write_falls_back_to_process_image_output(self):
+        """Area-code 0 bit writes must emit awlsim-parseable A bits."""
+        insns = disassemble_mc7(bytes([0x79, 0x09, 0x00, 0x06]))
+        self.assertEqual(insns[0].mnemonic, "=")
+        self.assertEqual(insns[0].operand, "A 0.6")
+
 
 class TestTimerMnemonics(unittest.TestCase):
     """Timer mnemonics match awlsim German set (SI/SV/SE/SS/SA)."""
