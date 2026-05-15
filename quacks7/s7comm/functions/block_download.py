@@ -16,6 +16,11 @@ from quacks7.mc7.blockparse import (
     LiveDbLoadMemoryDecodeError,
     decode_live_db_load_memory,
 )
+from quacks7.mc7.model import BlockType
+from quacks7.mc7.pipeline import (
+    LiveCodeIngestError,
+    validate_live_code_load_memory,
+)
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
 from quacks7.s7comm.session import PendingActivationState
@@ -32,6 +37,7 @@ BLOCK_TYPE_FC = block_list.BLOCK_TYPE_FC
 BLOCK_TYPE_SFC = block_list.BLOCK_TYPE_SFC
 BLOCK_TYPE_FB = block_list.BLOCK_TYPE_FB
 BLOCK_TYPE_SFB = block_list.BLOCK_TYPE_SFB
+BLOCK_TYPE_UDT = block_list.BLOCK_TYPE_UDT
 
 S7_ERROR_CLASS_APP = 0x81
 S7_ERROR_CODE_UNSUPPORTED = 0x04
@@ -45,14 +51,18 @@ S7_ERROR_CODE_BLOCK_CONSISTENCY = 0x0A
 DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING = 65534
 LOG = logging.getLogger(__name__)
 
-_DOWNLOAD_TYPE_MAP = {
-    b"0A": BLOCK_TYPE_OB,
-    b"0B": BLOCK_TYPE_DB,
-    b"0C": BLOCK_TYPE_SDB,
-    b"0D": BLOCK_TYPE_FC,
-    b"0E": BLOCK_TYPE_SFC,
-    b"0F": BLOCK_TYPE_FB,
-    b"10": BLOCK_TYPE_SFB,
+_CODE_BLOCK_TYPES = frozenset((
+    BLOCK_TYPE_OB,
+    BLOCK_TYPE_FC,
+    BLOCK_TYPE_FB,
+    BLOCK_TYPE_UDT,
+))
+
+_CODE_BLOCK_MODEL_TYPES = {
+    BLOCK_TYPE_OB: BlockType.OB,
+    BLOCK_TYPE_FC: BlockType.FC,
+    BLOCK_TYPE_FB: BlockType.FB,
+    BLOCK_TYPE_UDT: BlockType.UDT,
 }
 
 
@@ -239,8 +249,8 @@ def _decode_filename(filename):
         raise BlockDownloadError(
             "Request Download bad block number: %r" % number_ascii)
 
-    if type_code in _DOWNLOAD_TYPE_MAP:
-        block_type = _DOWNLOAD_TYPE_MAP[type_code]
+    if type_code in block_list.ASCII_TYPE_MAP:
+        block_type = block_list.ASCII_TYPE_MAP[type_code]
     else:
         # Treat unknown block type codes as unsupported block types, not
         # malformed transport, so the caller can emit the deterministic
@@ -273,6 +283,7 @@ def _is_ascii_digits(data):
 
 def clear_download_exchange(session, pending_out=None, reason=None):
     session.clear_pending_download()
+    session.clear_pending_activations()
     if pending_out is not None:
         del pending_out[:]
     if reason is not None:
@@ -293,7 +304,8 @@ def handle(session, request_pdu,
     if max_mc7_bytes is None:
         max_mc7_bytes = max_load_memory_bytes
 
-    if request.block_type != BLOCK_TYPE_DB:
+    if (request.block_type != BLOCK_TYPE_DB
+            and request.block_type not in _CODE_BLOCK_TYPES):
         clear_download_exchange(session, pending_out, "unsupported_block_type")
         return encode_error_response(header.pdu_ref)
     if (request.load_memory_length > max_load_memory_bytes
@@ -343,12 +355,15 @@ def handle_download_block_ack_data(session, ack_data_pdu, pending_out=None):
     return None
 
 
-def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None):
+def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None,
+                                   validation_cpu=None):
     try:
         header, param, data = s7header.split(ack_data_pdu)
         pending = _matching_pending_download_ended(session, header.pdu_ref)
         _decode_download_ended_ack_data(header, param, data)
-        pending.pending_activation_state = _decode_db_activation_payload(pending)
+        pending.pending_activation_state = _decode_activation_payload(
+            pending, validation_cpu=validation_cpu)
+        session.stage_pending_activation(pending.pending_activation_state)
     except (DownloadEndedAckDataError, s7header.S7HeaderError):
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
         clear_download_exchange(session, pending_out, "download_ended_ack")
@@ -360,6 +375,7 @@ def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None):
         "block_number=%d bytes=%d",
         session.peer_address, pending.block_type, pending.block_number,
         len(pending.arrived_bytes))
+    session.clear_pending_download()
     session.touch()
     return None
 
@@ -428,6 +444,15 @@ def _matching_pending_download_ended(session, pdu_ref):
     return pending
 
 
+def _decode_activation_payload(pending, validation_cpu=None):
+    if pending.block_type == BLOCK_TYPE_DB:
+        return _decode_db_activation_payload(pending)
+    if pending.block_type in _CODE_BLOCK_TYPES:
+        return _decode_code_activation_payload(
+            pending, validation_cpu=validation_cpu)
+    raise DownloadEndedAckDataError("Unsupported pending block type")
+
+
 def _decode_db_activation_payload(pending):
     raw = bytes(pending.arrived_bytes)
     expected_load_length = pending.expected_load_memory_length
@@ -447,12 +472,48 @@ def _decode_db_activation_payload(pending):
         block_type=pending.block_type,
         block_number=pending.block_number,
         filename=pending.filename,
+        filesystem=pending.filesystem,
         decoded_data_bytes=decoded.data_bytes,
         interface_bytes=decoded.interface_bytes,
         expected_load_memory_length=expected_load_length,
         observed_load_memory_length=decoded.load_memory_length,
         expected_mc7_length=expected_mc7_length,
-        observed_mc7_length=decoded.data_length)
+        observed_mc7_length=decoded.data_length,
+        deadline=pending.deadline)
+
+
+def _decode_code_activation_payload(pending, validation_cpu=None):
+    raw = bytes(pending.arrived_bytes)
+    expected_load_length = pending.expected_load_memory_length
+    expected_mc7_length = pending.expected_mc7_length
+    try:
+        artifact = validate_live_code_load_memory(
+            raw,
+            expected_block_type=_CODE_BLOCK_MODEL_TYPES[pending.block_type],
+            expected_block_number=pending.block_number,
+            expected_load_memory_length=expected_load_length,
+            expected_mc7_length=expected_mc7_length,
+            validation_cpu=validation_cpu)
+    except (KeyError, LiveCodeIngestError) as exc:
+        raise DownloadEndedAckDataError(str(exc))
+    except Exception as exc:
+        raise DownloadEndedAckDataError(str(exc))
+
+    return PendingActivationState(
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        filename=pending.filename,
+        filesystem=pending.filesystem,
+        decoded_data_bytes=artifact.mc7_bytes,
+        interface_bytes=artifact.interface_bytes,
+        expected_load_memory_length=expected_load_length,
+        observed_load_memory_length=artifact.load_memory_length,
+        expected_mc7_length=expected_mc7_length,
+        observed_mc7_length=artifact.mc7_length,
+        deadline=pending.deadline,
+        parsed_block=artifact.parsed_block,
+        awl_text=artifact.awl_text,
+        parse_tree=artifact.parse_tree)
 
 
 def _best_effort_pdu_ref(pdu):

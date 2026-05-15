@@ -12,10 +12,14 @@
 import struct
 import time
 import unittest
+from unittest.mock import patch
 
+from awlsim.awlcompiler.tokenizer import AwlParser
 from awlsim.common.blockinfo import BlockInfo
+from awlsim.common.sources import AwlSource
+from awlsim.core.main import AwlSim
 from quacks7.s7comm import s7header
-from quacks7.s7comm.functions import block_download
+from quacks7.s7comm.functions import block_download, plc_control
 from quacks7.s7comm.functions.plc_control import (
     CONTROL_FUNCTION,
     PI_COLD_START,
@@ -34,7 +38,7 @@ from quacks7.s7comm.functions.plc_control import (
     encode_control_response,
     encode_stop_request,
     encode_stop_response,
-    handle_control,
+    handle_control as _handle_control,
     handle_stop,
 )
 from quacks7.s7comm.server import S7commServer
@@ -74,6 +78,12 @@ def _ready_session():
     session.on_setup_comm(
         pdu_size=240, max_amq_calling=1, max_amq_called=1)
     return session
+
+
+def _handle_control_live(session, request_pdu, controller, pending_out=None):
+    return _handle_control(
+        session, request_pdu, controller,
+        allow_live_block_download=True, pending_out=pending_out)
 
 
 def _raw_db_payload(block_number=999, payload=b"\xa5\x5a",
@@ -121,6 +131,55 @@ def _stage_pending_db(session, block_number=999, raw=None, deadline=None,
     return pending
 
 
+def _stage_pending_code(session, block_type, block_number=1, filesystem=b"P",
+                        deadline=None, parse_tree=None):
+    type_code = {
+        block_download.BLOCK_TYPE_OB: b"0A",
+        block_download.BLOCK_TYPE_FC: b"0D",
+        block_download.BLOCK_TYPE_FB: b"0F",
+        block_download.BLOCK_TYPE_UDT: b"11",
+    }[block_type]
+    filename = (
+        b"_" + type_code + ("%05d" % block_number).encode("ascii")
+        + filesystem)
+    pending = session.begin_download(
+        block_type=block_type,
+        block_number=block_number,
+        filename=filename,
+        filesystem=filesystem,
+        expected_load_memory_length=76,
+        expected_mc7_length=4)
+    if deadline is not None:
+        pending.deadline = deadline
+    if parse_tree is None:
+        parse_tree = object()
+    pending.pending_activation_state = PendingActivationState(
+        block_type=block_type,
+        block_number=block_number,
+        filename=filename,
+        decoded_data_bytes=b"\x00\x00\x65\x00",
+        interface_bytes=b"",
+        expected_load_memory_length=76,
+        observed_load_memory_length=76,
+        expected_mc7_length=4,
+        observed_mc7_length=4,
+        parse_tree=parse_tree)
+    return pending
+
+
+def _complete_staged_activation(session):
+    staged = session.pending_download.pending_activation_state
+    session.stage_pending_activation(staged)
+    session.clear_pending_download()
+    return staged
+
+
+def _parse_awl(awl):
+    parser = AwlParser()
+    parser.parseData(awl.encode(AwlSource.ENCODING))
+    return parser.getParseTree()
+
+
 class FakeDeleteCpu(object):
 
     def __init__(self, blocks):
@@ -164,6 +223,22 @@ class FakeActivationCpu(object):
         return self._dbs.get(number)
 
 
+class FakeCodeActivationCpu(object):
+
+    def __init__(self):
+        self.loads = []
+
+    def load(self, parse_tree, rebuild=False):
+        self.loads.append((parse_tree, rebuild))
+
+
+class FakeFailingCodeActivationCpu(FakeCodeActivationCpu):
+
+    def load(self, parse_tree, rebuild=False):
+        self.loads.append((parse_tree, rebuild))
+        raise RuntimeError("simulated code load failure")
+
+
 class FakeFailingActivationCpu(FakeActivationCpu):
 
     def addDB(self, db):
@@ -172,6 +247,141 @@ class FakeFailingActivationCpu(FakeActivationCpu):
 
     def removeBlock(self, block_info, sanityChecks=True):
         self._dbs.pop(block_info.blockIndex, None)
+
+
+class FakeFailingReplacementCpu(FakeActivationCpu):
+
+    def __init__(self):
+        super(FakeFailingReplacementCpu, self).__init__()
+        self.fail_add = False
+
+    def addDB(self, db):
+        self._dbs[db.index] = db
+        if self.fail_add:
+            raise RuntimeError("simulated replacement addDB failure")
+
+    def removeBlock(self, block_info, sanityChecks=True):
+        self._dbs.pop(block_info.blockIndex, None)
+
+
+class FakeInfoOnlyExistingDbCpu(object):
+
+    def __init__(self):
+        self.removed = []
+        self.added = []
+
+    def getBlockInfos(self, getDBInfo=False):
+        if not getDBInfo:
+            return []
+        return [BlockInfo(BlockInfo.TYPE_DB, 999)]
+
+    def addDB(self, db):
+        self.added.append(db)
+
+    def removeBlock(self, block_info, sanityChecks=True):
+        self.removed.append((block_info.blockType, block_info.blockIndex))
+
+
+class FakeBlock(object):
+
+    def __init__(self, index, label=None, interface_fingerprint=None):
+        self.index = index
+        self.label = label
+        self.interface_fingerprint = interface_fingerprint
+
+
+class FakeMultiActivationCpu(object):
+
+    _GETTERS = {
+        BlockInfo.TYPE_OB: "getOB",
+        BlockInfo.TYPE_DB: "getDB",
+        BlockInfo.TYPE_FC: "getFC",
+        BlockInfo.TYPE_FB: "getFB",
+        BlockInfo.TYPE_UDT: "getUDT",
+    }
+    _ADDERS = {
+        BlockInfo.TYPE_OB: "addOB",
+        BlockInfo.TYPE_DB: "addDB",
+        BlockInfo.TYPE_FC: "addFC",
+        BlockInfo.TYPE_FB: "addFB",
+        BlockInfo.TYPE_UDT: "addUDT",
+    }
+    _REMOVERS = {
+        BlockInfo.TYPE_OB: "removeOB",
+        BlockInfo.TYPE_DB: "removeDB",
+        BlockInfo.TYPE_FC: "removeFC",
+        BlockInfo.TYPE_FB: "removeFB",
+        BlockInfo.TYPE_UDT: "removeUDT",
+    }
+
+    def __init__(self):
+        self.blocks = {}
+        self.fail_add = set()
+        self.load_calls = []
+
+    def load(self, parse_tree, rebuild=False):
+        self.load_calls.append((parse_tree, rebuild))
+        raise AssertionError("live CPU load must not be used for activation")
+
+    def _get(self, block_type, index):
+        return self.blocks.get((block_type, index))
+
+    def _add(self, block_type, block):
+        if block_type in self.fail_add:
+            raise RuntimeError("simulated add failure")
+        self.blocks[(block_type, block.index)] = block
+
+    def _remove(self, block_type, index):
+        return self.blocks.pop((block_type, index), None)
+
+    def getOB(self, index):
+        return self._get(BlockInfo.TYPE_OB, index)
+
+    def getDB(self, index):
+        return self._get(BlockInfo.TYPE_DB, index)
+
+    def getFC(self, index):
+        return self._get(BlockInfo.TYPE_FC, index)
+
+    def getFB(self, index):
+        return self._get(BlockInfo.TYPE_FB, index)
+
+    def getUDT(self, index):
+        return self._get(BlockInfo.TYPE_UDT, index)
+
+    def addOB(self, block):
+        self._add(BlockInfo.TYPE_OB, block)
+
+    def addDB(self, block):
+        self._add(BlockInfo.TYPE_DB, block)
+
+    def addFC(self, block):
+        self._add(BlockInfo.TYPE_FC, block)
+
+    def addFB(self, block):
+        self._add(BlockInfo.TYPE_FB, block)
+
+    def addUDT(self, block):
+        self._add(BlockInfo.TYPE_UDT, block)
+
+    def removeOB(self, index):
+        return self._remove(BlockInfo.TYPE_OB, index)
+
+    def removeDB(self, index):
+        return self._remove(BlockInfo.TYPE_DB, index)
+
+    def removeFC(self, index):
+        return self._remove(BlockInfo.TYPE_FC, index)
+
+    def removeFB(self, index):
+        return self._remove(BlockInfo.TYPE_FB, index)
+
+    def removeUDT(self, index):
+        return self._remove(BlockInfo.TYPE_UDT, index)
+
+
+class FakeShadowCpu(FakeMultiActivationCpu):
+    pass
 
 
 class PlcRunControllerTest(unittest.TestCase):
@@ -209,6 +419,11 @@ class PlcRunControllerTest(unittest.TestCase):
         c.delete_blocks([BlockInfo(BlockInfo.TYPE_DB, 7)])
         self.assertEqual(cpu.removed,
                          [((BlockInfo.TYPE_DB, 7), False)])
+
+    def test_default_scan_boundary_activation_is_not_allowed(self):
+        c = PlcRunController()
+        self.assertTrue(hasattr(c, "can_activate_at_scan_boundary"))
+        self.assertFalse(c.can_activate_at_scan_boundary([], c.cpu))
 
 
 class ServerLiveBlockDownloadPlcControlGateTest(unittest.TestCase):
@@ -489,7 +704,7 @@ class DecodeControlRequestTest(unittest.TestCase):
 
         self.assertEqual(len(request.block_identifiers), 16)
 
-    def test_insert_db_request_decodes_single_block_identifier(self):
+    def test_insert_request_decodes_canonical_block_identifiers(self):
         pdu = _insert_request(0x0E01, [_delete_id(b"0B", 999)])
 
         header, request = decode_control_request(pdu)
@@ -501,17 +716,37 @@ class DecodeControlRequestTest(unittest.TestCase):
                          BlockInfo.TYPE_DB)
         self.assertEqual(request.block_identifiers[0].block_number, 999)
 
-    def test_insert_requires_exactly_one_identifier(self):
+    def test_insert_request_decodes_multi_code_and_db_identifiers(self):
+        pdu = _insert_request(0x0E02, [
+            _delete_id(b"0A", 1),
+            _delete_id(b"0D", 2),
+            _delete_id(b"0F", 3),
+            _delete_id(b"11", 4),
+            _delete_id(b"0B", 5),
+        ])
+
+        _header, request = decode_control_request(pdu)
+
+        self.assertEqual(
+            [(ident.block_type, ident.block_number)
+             for ident in request.block_identifiers],
+            [(BlockInfo.TYPE_OB, 1),
+             (BlockInfo.TYPE_FC, 2),
+             (BlockInfo.TYPE_FB, 3),
+             (BlockInfo.TYPE_UDT, 4),
+             (BlockInfo.TYPE_DB, 5)])
+
+    def test_insert_rejects_empty_and_duplicate_identifiers(self):
         with self.assertRaises(PlcControlError):
             decode_control_request(_insert_request(0, []))
         with self.assertRaises(PlcControlError):
             decode_control_request(_insert_request(0, [
                 _delete_id(b"0B", 1),
-                _delete_id(b"0B", 2),
+                _delete_id(b"0B", 1),
             ]))
 
-    def test_insert_rejects_non_db_identifier(self):
-        pdu = _insert_request(0, [_delete_id(b"0A", 1)])
+    def test_insert_request_rejects_unsupported_identifier_type(self):
+        pdu = _insert_request(0, [_delete_id(b"10", 1)])
 
         with self.assertRaises(PlcControlError):
             decode_control_request(pdu)
@@ -537,7 +772,7 @@ class HandleControlTest(unittest.TestCase):
 
     def test_warm_restart_flips_to_run(self):
         pdu = encode_control_request(0x0100, PI_WARM_RESTART)
-        resp = handle_control(self.session, pdu, self.controller)
+        resp = _handle_control_live(self.session, pdu, self.controller)
         self.assertEqual(self.controller.state, PlcRunController.STATE_RUN)
         header, _, _ = s7header.split(resp)
         self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
@@ -545,19 +780,19 @@ class HandleControlTest(unittest.TestCase):
 
     def test_cold_start_flips_to_run(self):
         pdu = encode_control_request(0, PI_COLD_START)
-        handle_control(self.session, pdu, self.controller)
+        _handle_control_live(self.session, pdu, self.controller)
         self.assertEqual(self.controller.state, PlcRunController.STATE_RUN)
 
     def test_memory_reset_flips_to_memreset(self):
         pdu = encode_control_request(0, PI_MEMORY_RESET)
-        handle_control(self.session, pdu, self.controller)
+        _handle_control_live(self.session, pdu, self.controller)
         self.assertEqual(self.controller.state,
                          PlcRunController.STATE_MEMRESET)
 
     def test_control_touches_session(self):
         before = self.session.last_activity
         pdu = encode_control_request(0, PI_WARM_RESTART)
-        handle_control(self.session, pdu, self.controller)
+        _handle_control_live(self.session, pdu, self.controller)
         self.assertGreaterEqual(self.session.last_activity, before)
 
     def test_delete_db_only_request_removes_db(self):
@@ -565,7 +800,7 @@ class HandleControlTest(unittest.TestCase):
         controller = PlcRunController(cpu=cpu)
         pdu = _delete_request(0x0D10, [_delete_id(b"0B", 12)])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertEqual(cpu.removed,
                          [((BlockInfo.TYPE_DB, 12), False)])
@@ -578,7 +813,7 @@ class HandleControlTest(unittest.TestCase):
         controller = PlcRunController(cpu=cpu)
         pdu = _delete_request(0, [_delete_id(b"0A", 1)])
 
-        handle_control(self.session, pdu, controller)
+        _handle_control_live(self.session, pdu, controller)
 
         self.assertEqual(cpu.removed,
                          [((BlockInfo.TYPE_OB, 1), False)])
@@ -599,7 +834,7 @@ class HandleControlTest(unittest.TestCase):
             _delete_id(b"0F", 4),
         ])
 
-        handle_control(self.session, pdu, controller)
+        _handle_control_live(self.session, pdu, controller)
 
         self.assertEqual(
             [item[0] for item in cpu.removed],
@@ -620,7 +855,7 @@ class HandleControlTest(unittest.TestCase):
             _delete_id(b"0B", 2),
         ])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertEqual(
             cpu.removed,
@@ -638,7 +873,7 @@ class HandleControlTest(unittest.TestCase):
             self.session, block_number=999, decoded_data=b"\x11\x22")
         pdu = _insert_request(0x0E10, [_delete_id(b"0B", 999)])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         db = cpu.getDB(999)
         self.assertIsNotNone(db)
@@ -651,6 +886,43 @@ class HandleControlTest(unittest.TestCase):
         self.assertEqual(header.error_class, 0)
         self.assertEqual(header.pdu_ref, 0x0E10)
 
+    def test_insert_defaults_to_disabled_and_clears_staged_activation(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        pdu = _insert_request(0x0E33, [_delete_id(b"0B", 999)])
+
+        resp = _handle_control(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x81)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_rejects_truthy_nonliteral_live_download_flag(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        pdu = _insert_request(0x0E34, [_delete_id(b"0B", 999)])
+
+        resp = _handle_control(
+            self.session, pdu, controller,
+            allow_live_block_download=1)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x81)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
     def test_insert_rejects_existing_db_without_overwriting_and_clears_staged_db(self):
         cpu = FakeActivationCpu()
         controller = PlcRunController(cpu=cpu)
@@ -659,7 +931,7 @@ class HandleControlTest(unittest.TestCase):
             raw=_raw_db_payload(block_number=999, payload=b"\x11\x22"),
             decoded_data=b"\x11\x22")
         pdu = _insert_request(0x0E1B, [_delete_id(b"0B", 999)])
-        handle_control(self.session, pdu, controller)
+        _handle_control_live(self.session, pdu, controller)
         self.assertIsNone(self.session.pending_download)
 
         _stage_pending_db(
@@ -668,7 +940,7 @@ class HandleControlTest(unittest.TestCase):
             decoded_data=b"\xa5\x5a")
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, pdu, controller, pending_out=pending_out)
 
         db = cpu.getDB(999)
@@ -690,7 +962,7 @@ class HandleControlTest(unittest.TestCase):
         pdu = _insert_request(0x0E21, [_delete_id(b"0B", 999)])
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, pdu, controller, pending_out=pending_out)
 
         self.assertIsNone(cpu.getDB(999))
@@ -707,7 +979,7 @@ class HandleControlTest(unittest.TestCase):
         pdu = _insert_request(0x0E23, [_delete_id(b"0B", 999)])
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, pdu, controller, pending_out=pending_out)
 
         self.assertIsNone(cpu.getDB(999))
@@ -727,10 +999,481 @@ class HandleControlTest(unittest.TestCase):
         _stage_pending_db(other_session, block_number=999)
         pdu = _insert_request(0x0E22, [_delete_id(b"0B", 999)])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertIsNone(cpu.getDB(999))
         self.assertIsNotNone(other_session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_rejects_single_staged_code_block_without_cpu_load(self):
+        cases = [
+            (block_download.BLOCK_TYPE_OB, b"0A"),
+            (block_download.BLOCK_TYPE_FC, b"0D"),
+            (block_download.BLOCK_TYPE_FB, b"0F"),
+            (block_download.BLOCK_TYPE_UDT, b"11"),
+        ]
+        for pending_type, type_code in cases:
+            with self.subTest(type_code=type_code):
+                session = S7Session()
+                parse_tree = object()
+                _stage_pending_code(
+                    session, pending_type, block_number=7,
+                    parse_tree=parse_tree)
+                cpu = FakeCodeActivationCpu()
+                controller = PlcRunController(cpu=cpu)
+                pdu = _insert_request(0x0E26, [_delete_id(type_code, 7)])
+
+                resp = _handle_control_live(session, pdu, controller)
+
+                self.assertEqual(cpu.loads, [])
+                self.assertIsNone(session.pending_download)
+                header, _, _ = s7header.split(resp)
+                self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_rejects_multi_identifier_without_partial_activation(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(self.session, block_number=999)
+        pdu = _insert_request(0x0E27, [
+            _delete_id(b"0B", 999),
+            _delete_id(b"0A", 1),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_multi_pending_in_stop_activates_all_after_full_validation(self):
+        cpu = FakeMultiActivationCpu()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        shadow = FakeShadowCpu()
+        shadow.addDB(FakeBlock(10, "new-db"))
+        shadow.addOB(FakeBlock(1, "new-ob"))
+        shadow.addFC(FakeBlock(2, "new-fc"))
+        shadow.addFB(FakeBlock(3, "new-fb"))
+        shadow.addUDT(FakeBlock(4, "new-udt"))
+        _stage_pending_db(self.session, block_number=10)
+        _complete_staged_activation(self.session)
+        for pending_type, number in (
+                (block_download.BLOCK_TYPE_OB, 1),
+                (block_download.BLOCK_TYPE_FC, 2),
+                (block_download.BLOCK_TYPE_FB, 3),
+                (block_download.BLOCK_TYPE_UDT, 4)):
+            _stage_pending_code(self.session, pending_type, block_number=number)
+            _complete_staged_activation(self.session)
+        self.assertIsNone(cpu.getDB(10))
+        self.assertIsNone(cpu.getOB(1))
+        pdu = _insert_request(0x0E2B, [
+            _delete_id(b"0B", 10),
+            _delete_id(b"0A", 1),
+            _delete_id(b"0D", 2),
+            _delete_id(b"0F", 3),
+            _delete_id(b"11", 4),
+        ])
+
+        with patch.object(plc_control, "_build_activation_shadow",
+                          return_value=shadow):
+            resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertEqual(cpu.getDB(10).label, "new-db")
+        self.assertEqual(cpu.getOB(1).label, "new-ob")
+        self.assertEqual(cpu.getFC(2).label, "new-fc")
+        self.assertEqual(cpu.getFB(3).label, "new-fb")
+        self.assertEqual(cpu.getUDT(4).label, "new-udt")
+        self.assertEqual(cpu.load_calls, [])
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_multi_pending_stop_smoke_builds_shadow_and_commits_real_code_blocks_with_live_cpu(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        cpu.load(_parse_awl(
+            "FUNCTION FC 1 : VOID\r\n"
+            "BEGIN\r\n"
+            "    NOP 0\r\n"
+            "END_FUNCTION\r\n"), rebuild=False)
+        cpu.build()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=10, decoded_data=b"\x11\x22")
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB, block_number=2,
+            parse_tree=_parse_awl(
+                "ORGANIZATION_BLOCK OB 2\r\n"
+                "VAR_TEMP\r\n"
+                "    OB_TEMP : ARRAY[0..19] OF BYTE;\r\n"
+                "END_VAR\r\n"
+                "BEGIN\r\n"
+                "    CALL FC 1\r\n"
+                "END_ORGANIZATION_BLOCK\r\n"))
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=2,
+            parse_tree=_parse_awl(
+                "FUNCTION FC 2 : VOID\r\n"
+                "BEGIN\r\n"
+                "    NOP 0\r\n"
+                "END_FUNCTION\r\n"))
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FB, block_number=3,
+            parse_tree=_parse_awl(
+                "FUNCTION_BLOCK FB 3\r\n"
+                "BEGIN\r\n"
+                "    NOP 0\r\n"
+                "END_FUNCTION_BLOCK\r\n"))
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E2F, [
+            _delete_id(b"0B", 10),
+            _delete_id(b"0A", 2),
+            _delete_id(b"0D", 2),
+            _delete_id(b"0F", 3),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNotNone(cpu.getDB(10))
+        self.assertIsNotNone(cpu.getFC(1))
+        self.assertIsNotNone(cpu.getOB(2))
+        self.assertIsNotNone(cpu.getFC(2))
+        self.assertIsNotNone(cpu.getFB(3))
+        for block in (cpu.getOB(2), cpu.getFC(2), cpu.getFB(3)):
+            for insn in block.insns:
+                self.assertIs(insn.cpu, cpu)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_stop_rebinds_committed_call_params_to_live_callee_interface(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=1,
+            parse_tree=_parse_awl(
+                "FUNCTION FC 1 : VOID\r\n"
+                "VAR_INPUT\r\n"
+                "    IN_BYTE : BYTE;\r\n"
+                "END_VAR\r\n"
+                "BEGIN\r\n"
+                "    NOP 0\r\n"
+                "END_FUNCTION\r\n"))
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB, block_number=2,
+            parse_tree=_parse_awl(
+                "ORGANIZATION_BLOCK OB 2\r\n"
+                "VAR_TEMP\r\n"
+                "    OB_TEMP : ARRAY[0..19] OF BYTE;\r\n"
+                "END_VAR\r\n"
+                "BEGIN\r\n"
+                "    CALL FC 1 ( IN_BYTE := MB 0, )\r\n"
+                "END_ORGANIZATION_BLOCK\r\n"))
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E37, [
+            _delete_id(b"0D", 1),
+            _delete_id(b"0A", 2),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        live_fc = cpu.getFC(1)
+        live_ob = cpu.getOB(2)
+        call_params = [
+            param
+            for insn in live_ob.insns
+            for param in getattr(insn, "params", ())
+        ]
+        self.assertEqual(len(call_params), 1)
+        self.assertIs(call_params[0].interface, live_fc.interface)
+        self.assertEqual(
+            call_params[0].interfaceFieldIndex,
+            live_fc.interface.getFieldByName("IN_BYTE").fieldIndex)
+        self.assertTrue(call_params[0].isInbound)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_stop_rebinds_existing_live_caller_after_callee_only_replacement(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        cpu.load(_parse_awl(
+            "FUNCTION FC 1 : VOID\r\n"
+            "VAR_INPUT\r\n"
+            "    IN_BYTE : BYTE;\r\n"
+            "    LEADING : BYTE;\r\n"
+            "END_VAR\r\n"
+            "BEGIN\r\n"
+            "    NOP 0\r\n"
+            "END_FUNCTION\r\n"
+            "ORGANIZATION_BLOCK OB 2\r\n"
+            "VAR_TEMP\r\n"
+            "    OB_TEMP : ARRAY[0..19] OF BYTE;\r\n"
+            "END_VAR\r\n"
+            "BEGIN\r\n"
+            "    CALL FC 1 ( IN_BYTE := MB 0, LEADING := MB 1, )\r\n"
+            "END_ORGANIZATION_BLOCK\r\n"), rebuild=True)
+        old_fc = cpu.getFC(1)
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=1,
+            parse_tree=_parse_awl(
+                "FUNCTION FC 1 : VOID\r\n"
+                "VAR_INPUT\r\n"
+                "    LEADING : BYTE;\r\n"
+                "    IN_BYTE : BYTE;\r\n"
+                "END_VAR\r\n"
+                "BEGIN\r\n"
+                "    NOP 0\r\n"
+                "END_FUNCTION\r\n"))
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E38, [_delete_id(b"0D", 1)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        live_fc = cpu.getFC(1)
+        live_ob = cpu.getOB(2)
+        call_params = {
+            param.lvalueName: param
+            for insn in live_ob.insns
+            for param in getattr(insn, "params", ())
+        }
+        self.assertIsNot(live_fc, old_fc)
+        self.assertIs(call_params["IN_BYTE"].interface, live_fc.interface)
+        self.assertEqual(
+            call_params["IN_BYTE"].interfaceFieldIndex,
+            live_fc.interface.getFieldByName("IN_BYTE").fieldIndex)
+        self.assertNotEqual(
+            call_params["IN_BYTE"].interfaceFieldIndex,
+            old_fc.interface.getFieldByName("IN_BYTE").fieldIndex)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_instance_db_before_fb_rebinds_db_to_new_live_fb(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        cpu.load(_parse_awl(
+            "FUNCTION_BLOCK FB 3\r\n"
+            "VAR\r\n"
+            "    var_0000 : BYTE;\r\n"
+            "END_VAR\r\n"
+            "BEGIN\r\n"
+            "    NOP 0\r\n"
+            "END_FUNCTION_BLOCK\r\n"
+            "DATA_BLOCK DB 3\r\n"
+            "    FB 3\r\n"
+            "BEGIN\r\n"
+            "    var_0000 := B#16#11;\r\n"
+            "END_DATA_BLOCK\r\n"), rebuild=True)
+        old_fb = cpu.getFB(3)
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=3, decoded_data=b"\x22")
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FB, block_number=3,
+            parse_tree=_parse_awl(
+                "FUNCTION_BLOCK FB 3\r\n"
+                "VAR\r\n"
+                "    var_0000 : BYTE;\r\n"
+                "END_VAR\r\n"
+                "BEGIN\r\n"
+                "    NOP 0\r\n"
+                "END_FUNCTION_BLOCK\r\n"))
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E36, [
+            _delete_id(b"0B", 3),
+            _delete_id(b"0F", 3),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        new_fb = cpu.getFB(3)
+        new_db = cpu.getDB(3)
+        self.assertIsNot(new_fb, old_fb)
+        self.assertIs(new_db.codeBlock, new_fb)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_multi_pending_missing_id_activates_nothing(self):
+        cpu = FakeMultiActivationCpu()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_db(self.session, block_number=10)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E2C, [
+            _delete_id(b"0B", 10),
+            _delete_id(b"0A", 1),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(10))
+        self.assertIsNone(cpu.getOB(1))
+        self.assertEqual(self.session.pending_activations, {})
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_rejects_older_staged_activation_while_newer_same_key_download_in_progress(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        _complete_staged_activation(self.session)
+        self.session.begin_download(
+            block_type=block_download.BLOCK_TYPE_DB,
+            block_number=999,
+            filename=b"_0B00999P",
+            filesystem=b"P",
+            expected_load_memory_length=88,
+            expected_mc7_length=2)
+        pdu = _insert_request(0x0E30, [_delete_id(b"0B", 999)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getDB(999))
+        self.assertIsNone(self.session.pending_download)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_multi_pending_commit_failure_restores_all_old_blocks(self):
+        cpu = FakeMultiActivationCpu()
+        old_db = FakeBlock(10, "old-db")
+        old_ob = FakeBlock(1, "old-ob")
+        old_fc = FakeBlock(2, "old-fc")
+        cpu.addDB(old_db)
+        cpu.addOB(old_ob)
+        cpu.addFC(old_fc)
+        cpu.fail_add.add(BlockInfo.TYPE_FC)
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        shadow = FakeShadowCpu()
+        shadow.addDB(FakeBlock(10, "new-db"))
+        shadow.addOB(FakeBlock(1, "new-ob"))
+        shadow.addFC(FakeBlock(2, "new-fc"))
+        _stage_pending_db(self.session, block_number=10)
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB, block_number=1)
+        _complete_staged_activation(self.session)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=2)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E2D, [
+            _delete_id(b"0B", 10),
+            _delete_id(b"0A", 1),
+            _delete_id(b"0D", 2),
+        ])
+
+        with patch.object(plc_control, "_build_activation_shadow",
+                          return_value=shadow):
+            resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIs(cpu.getDB(10), old_db)
+        self.assertIs(cpu.getOB(1), old_ob)
+        self.assertIs(cpu.getFC(2), old_fc)
+        self.assertEqual(self.session.pending_activations, {})
+        header, _, _ = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_staged_code_in_run_returns_8304_without_live_load(self):
+        cpu = FakeMultiActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB, block_number=1)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E2E, [_delete_id(b"0A", 1)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNone(cpu.getOB(1))
+        self.assertEqual(cpu.load_calls, [])
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x83)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_staged_new_code_in_run_uses_safe_scan_boundary(self):
+        class SafeBoundaryController(PlcRunController):
+            def __init__(self, cpu):
+                super(SafeBoundaryController, self).__init__(cpu=cpu)
+                self.boundary_calls = []
+
+            def can_activate_at_scan_boundary(self, targets, cpu):
+                self.boundary_calls.append((tuple(targets), cpu))
+                return True
+
+        cpu = FakeMultiActivationCpu()
+        controller = SafeBoundaryController(cpu)
+        shadow = FakeShadowCpu()
+        shadow.addOB(FakeBlock(1, "new-ob"))
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB, block_number=1)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E31, [_delete_id(b"0A", 1)])
+
+        with patch.object(plc_control, "_build_activation_shadow",
+                          return_value=shadow):
+            resp = _handle_control_live(self.session, pdu, controller)
+
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(cpu.getOB(1).label, "new-ob")
+        self.assertEqual(len(controller.boundary_calls), 1)
+        self.assertEqual(controller.boundary_calls[0][1], cpu)
+        self.assertEqual(self.session.pending_activations, {})
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_rejects_code_loader_and_clears_pending(self):
+        parse_tree = object()
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB,
+            block_number=7, parse_tree=parse_tree)
+        cpu = FakeFailingCodeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        pdu = _insert_request(0x0E28, [_delete_id(b"0A", 7)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertEqual(cpu.loads, [])
+        self.assertIsNone(self.session.pending_download)
         header, _, _ = s7header.split(resp)
         self.assertNotEqual(header.error_class, 0)
 
@@ -739,7 +1482,7 @@ class HandleControlTest(unittest.TestCase):
         controller = PlcRunController(cpu=cpu)
         pdu = _insert_request(0x0E11, [_delete_id(b"0B", 999)])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertIsNone(cpu.getDB(999))
         header, _, _ = s7header.split(resp)
@@ -753,7 +1496,7 @@ class HandleControlTest(unittest.TestCase):
         pdu = _insert_request(0x0E12, [_delete_id(b"0B", 998)])
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, pdu, controller, pending_out=pending_out)
 
         self.assertIsNone(cpu.getDB(998))
@@ -768,7 +1511,7 @@ class HandleControlTest(unittest.TestCase):
         _stage_pending_db(self.session, block_number=999)
         pdu = _insert_request(0x0E19, [_delete_id(b"0B", 999, b"A")])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertIsNone(cpu.getDB(999))
         self.assertIsNone(self.session.pending_download)
@@ -783,7 +1526,7 @@ class HandleControlTest(unittest.TestCase):
             staged_block_type=block_download.BLOCK_TYPE_FC)
         pdu = _insert_request(0x0E13, [_delete_id(b"0B", 999)])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertIsNone(cpu.getDB(999))
         self.assertIsNone(self.session.pending_download)
@@ -798,7 +1541,7 @@ class HandleControlTest(unittest.TestCase):
             deadline=time.monotonic() - 1.0)
         pdu = _insert_request(0x0E14, [_delete_id(b"0B", 999)])
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertIsNone(cpu.getDB(999))
         self.assertIsNone(self.session.pending_download)
@@ -810,13 +1553,168 @@ class HandleControlTest(unittest.TestCase):
         controller = PlcRunController(cpu=cpu)
         _stage_pending_db(self.session, block_number=999)
         pdu = _insert_request(0x0E15, [_delete_id(b"0B", 999)])
-        handle_control(self.session, pdu, controller)
+        _handle_control_live(self.session, pdu, controller)
 
-        resp = handle_control(self.session, pdu, controller)
+        resp = _handle_control_live(self.session, pdu, controller)
 
         self.assertIsNotNone(cpu.getDB(999))
         header, _, _ = s7header.split(resp)
         self.assertNotEqual(header.error_class, 0)
+
+    def test_insert_structure_changed_redownload_in_run_returns_8304(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        pdu = _insert_request(0x0E24, [_delete_id(b"0B", 999)])
+        _handle_control_live(self.session, pdu, controller)
+
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x33\x44\x55")
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        db = cpu.getDB(999)
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[:2]),
+            b"\x11\x22")
+        self.assertIsNone(self.session.pending_download)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x83)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_structure_changed_redownload_in_stop_replaces_db(self):
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        pdu = _insert_request(0x0E25, [_delete_id(b"0B", 999)])
+        _handle_control_live(self.session, pdu, controller)
+        controller.stop()
+
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x33\x44\x55")
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        db = cpu.getDB(999)
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[:3]),
+            b"\x33\x44\x55")
+        self.assertIsNone(self.session.pending_download)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_staged_unequal_code_replacement_in_run_returns_8304(self):
+        class SafeBoundaryController(PlcRunController):
+            def can_activate_at_scan_boundary(self, targets, cpu):
+                return True
+
+        cpu = FakeMultiActivationCpu()
+        cpu.addOB(FakeBlock(1, "old-ob", interface_fingerprint="old"))
+        controller = SafeBoundaryController(cpu=cpu)
+        shadow = FakeShadowCpu()
+        shadow.addOB(FakeBlock(1, "new-ob", interface_fingerprint="new"))
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_OB, block_number=1)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E32, [_delete_id(b"0A", 1)])
+
+        with patch.object(plc_control, "_build_activation_shadow",
+                          return_value=shadow):
+            resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertEqual(cpu.getOB(1).label, "old-ob")
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0x83)
+        self.assertEqual(header.error_code, 0x04)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_staged_unknown_code_replacement_interface_in_run_returns_8304(self):
+        class SafeBoundaryController(PlcRunController):
+            def can_activate_at_scan_boundary(self, targets, cpu):
+                return True
+
+        cases = (
+            ("old-missing", None, "new"),
+            ("new-missing", "old", None),
+        )
+        for label, old_fingerprint, new_fingerprint in cases:
+            with self.subTest(label=label):
+                session = S7Session()
+                cpu = FakeMultiActivationCpu()
+                cpu.addOB(FakeBlock(
+                    1, "old-ob", interface_fingerprint=old_fingerprint))
+                controller = SafeBoundaryController(cpu=cpu)
+                shadow = FakeShadowCpu()
+                shadow.addOB(FakeBlock(
+                    1, "new-ob", interface_fingerprint=new_fingerprint))
+                _stage_pending_code(
+                    session, block_download.BLOCK_TYPE_OB, block_number=1)
+                _complete_staged_activation(session)
+                pdu = _insert_request(0x0E35, [_delete_id(b"0A", 1)])
+
+                with patch.object(plc_control, "_build_activation_shadow",
+                                  return_value=shadow):
+                    resp = _handle_control_live(session, pdu, controller)
+
+                self.assertEqual(cpu.getOB(1).label, "old-ob")
+                self.assertEqual(session.pending_activations, {})
+                header, param, data = s7header.split(resp)
+                self.assertEqual(header.error_class, 0x83)
+                self.assertEqual(header.error_code, 0x04)
+                self.assertEqual(param, b"")
+                self.assertEqual(data, b"")
+
+    def test_insert_stop_replacement_install_failure_preserves_old_db(self):
+        cpu = FakeFailingReplacementCpu()
+        controller = PlcRunController(cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x11\x22")
+        pdu = _insert_request(0x0E29, [_delete_id(b"0B", 999)])
+        _handle_control_live(self.session, pdu, controller)
+        controller.stop()
+        cpu.fail_add = True
+
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x33\x44\x55")
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        db = cpu.getDB(999)
+        self.assertIsNotNone(db)
+        self.assertEqual(
+            bytes(db.structInstance.memory.getDataBytes()[:2]),
+            b"\x11\x22")
+        self.assertIsNone(self.session.pending_download)
+        header, param, data = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
+
+    def test_insert_stop_replacement_without_snapshot_rejects_before_delete(self):
+        cpu = FakeInfoOnlyExistingDbCpu()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_db(
+            self.session, block_number=999, decoded_data=b"\x33\x44")
+        pdu = _insert_request(0x0E2A, [_delete_id(b"0B", 999)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertEqual(cpu.removed, [])
+        self.assertEqual(cpu.added, [])
+        self.assertIsNone(self.session.pending_download)
+        header, param, data = s7header.split(resp)
+        self.assertNotEqual(header.error_class, 0)
+        self.assertNotEqual(header.error_code, 0)
+        self.assertEqual(param, b"")
+        self.assertEqual(data, b"")
 
     def test_malformed_insert_returns_error_ack(self):
         cpu = FakeActivationCpu()
@@ -828,7 +1726,7 @@ class HandleControlTest(unittest.TestCase):
         ])
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, malformed, controller, pending_out=pending_out)
 
         header, param, data = s7header.split(resp)
@@ -855,7 +1753,7 @@ class HandleControlTest(unittest.TestCase):
             + data)
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, malformed, controller, pending_out=pending_out)
 
         header, param, data = s7header.split(resp)
@@ -882,7 +1780,7 @@ class HandleControlTest(unittest.TestCase):
             + malformed_data)
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, malformed, controller, pending_out=pending_out)
 
         header, param, data = s7header.split(resp)
@@ -895,7 +1793,7 @@ class HandleControlTest(unittest.TestCase):
         self.assertIsNone(self.session.pending_download)
         self.assertEqual(pending_out, bytearray())
 
-        resp = handle_control(self.session, valid_insert, controller)
+        resp = _handle_control_live(self.session, valid_insert, controller)
 
         header, _, _ = s7header.split(resp)
         self.assertNotEqual(header.error_class, 0)
@@ -906,7 +1804,7 @@ class HandleControlTest(unittest.TestCase):
         _stage_pending_db(self.session, block_number=999)
         pdu = encode_control_request(0x0E17, PI_WARM_RESTART)
 
-        handle_control(self.session, pdu, self.controller)
+        _handle_control_live(self.session, pdu, self.controller)
 
         self.assertIsNotNone(self.session.pending_download)
         self.assertIsNotNone(
@@ -918,7 +1816,7 @@ class HandleControlTest(unittest.TestCase):
         malformed[-1] = ord("X")
         pending_out = bytearray(b"queued-job")
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session, bytes(malformed), self.controller,
             pending_out=pending_out)
 
@@ -933,9 +1831,9 @@ class HandleControlTest(unittest.TestCase):
         _stage_pending_db(self.session, block_number=999)
         malformed = bytearray(encode_control_request(0x0E24, PI_WARM_RESTART))
         malformed[-1] = ord("X")
-        handle_control(self.session, bytes(malformed), controller)
+        _handle_control_live(self.session, bytes(malformed), controller)
 
-        resp = handle_control(
+        resp = _handle_control_live(
             self.session,
             _insert_request(0x0E25, [_delete_id(b"0B", 999)]),
             controller)
@@ -963,7 +1861,7 @@ class StopThenWarmRestartRoundTripTest(unittest.TestCase):
 
         # Warm restart.
         warm = encode_control_request(2, PI_WARM_RESTART)
-        handle_control(session, warm, controller)
+        _handle_control_live(session, warm, controller)
         self.assertEqual(controller.state, PlcRunController.STATE_RUN)
 
 

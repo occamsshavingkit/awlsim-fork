@@ -684,14 +684,16 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                 session = self._single_session(server)
                 deadline = time.monotonic() + 1.0
                 while time.monotonic() < deadline:
-                    pending = session.pending_download
-                    if (pending is not None
-                            and pending.pending_activation_state is not None):
+                    if session.pending_activation_key(
+                            block_download.BLOCK_TYPE_DB,
+                            999) in session.pending_activations:
                         break
                     time.sleep(0.01)
-                self.assertIsNotNone(session.pending_download)
-                self.assertIsNotNone(
-                    session.pending_download.pending_activation_state)
+                self.assertIsNone(session.pending_download)
+                self.assertIn(
+                    session.pending_activation_key(
+                        block_download.BLOCK_TYPE_DB, 999),
+                    session.pending_activations)
                 self.assertIsNone(cpu.getDB(999))
 
                 pre_rv_req = read_var.encode_request(

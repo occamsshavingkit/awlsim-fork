@@ -216,9 +216,9 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(pending.expected_mc7_length, 2)
         self.assertEqual(bytes(pending.arrived_bytes), b"")
 
-    def test_non_db_request_returns_error_without_pending_state(self):
+    def test_system_block_request_returns_error_without_pending_state(self):
         session = _ready_session()
-        req = _request_download_pdu(type_code=b"0A", block_number=1)
+        req = _request_download_pdu(type_code=b"0C", block_number=1)
 
         resp = block_download.handle(session, req)
 
@@ -246,7 +246,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
 
     def test_preallocation_rejects_are_audited_without_pending_state(self):
         cases = [
-            ("unsupported_block_type", _request_download_pdu(type_code=b"0A"),
+            ("unsupported_block_type", _request_download_pdu(type_code=b"0C"),
              {}),
             ("resource_limit", _request_download_pdu(
                 type_code=b"0B", load_memory_length=89, mc7_length=2),
@@ -333,6 +333,40 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(server._active_session_count, 0)
         self.assertFalse(any(
             "live_block_download_rejected" in record.getMessage()
+            for record in handler.records))
+
+    def test_server_drop_clears_staged_activation_without_pending_download(self):
+        logger = logging.getLogger(
+            "quacks7.s7comm.functions.block_download")
+        handler = _ListHandler()
+        logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.WARNING)
+        try:
+            server = S7commServer()
+            session = _ready_session()
+            staged = SimpleNamespace(
+                block_type=block_download.BLOCK_TYPE_DB,
+                block_number=999)
+            session.stage_pending_activation(staged)
+            pending_out = bytearray()
+            conn = SimpleNamespace(
+                sock=_CloseOnlySocket(), fileno=123,
+                peer=session.peer_address, session=session,
+                pending_out=pending_out)
+            server._connections[conn.fileno] = conn
+            server._active_session_count = 1
+
+            server._drop(conn)
+        finally:
+            logger.setLevel(old_level)
+            logger.removeHandler(handler)
+
+        self.assertEqual(session.pending_activations, {})
+        self.assertEqual(pending_out, bytearray())
+        self.assertTrue(any(
+            "live_block_download_rejected" in record.getMessage()
+            and "reason=connection_closed" in record.getMessage()
             for record in handler.records))
 
     def test_server_drop_clears_and_logs_queued_download_bytes(self):
@@ -737,10 +771,9 @@ class RequestDownloadHandleTest(unittest.TestCase):
             session, _download_ended_ack_data_pdu(0x4500))
 
         self.assertIsNone(resp)
-        pending = session.pending_download
-        self.assertIsNotNone(pending)
-        self.assertIsNone(pending.outstanding_download_ended_pdu_ref)
-        staged = pending.pending_activation_state
+        self.assertIsNone(session.pending_download)
+        staged = session.pending_activations[
+            session.pending_activation_key(block_download.BLOCK_TYPE_DB, 999)]
         self.assertIsNotNone(staged)
         self.assertEqual(staged.block_type, block_download.BLOCK_TYPE_DB)
         self.assertEqual(staged.block_number, 999)
@@ -917,7 +950,10 @@ class RequestDownloadHandleTest(unittest.TestCase):
 
         self.assertIsNone(resp)
         self.assertEqual(
-            session.pending_download.pending_activation_state.decoded_data_bytes,
+            session.pending_activations[
+                session.pending_activation_key(
+                    block_download.BLOCK_TYPE_DB,
+                    999)].decoded_data_bytes,
             b"\xa5\x5a")
 
 

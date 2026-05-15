@@ -68,6 +68,7 @@ BLOCK_TYPE_FC = 0x43
 BLOCK_TYPE_SFC = 0x44
 BLOCK_TYPE_FB = 0x45
 BLOCK_TYPE_SFB = 0x46
+BLOCK_TYPE_UDT = 0x47
 
 # ASCII ("textual") type codes used on the wire for subfunction 0x02
 # request payloads: 0x01 = "0A" (OB), 0x02 = "0B" (DB), etc. The
@@ -81,6 +82,7 @@ ASCII_TYPE_MAP = {
     b"0E": BLOCK_TYPE_SFC,  # SFC
     b"0F": BLOCK_TYPE_FB,   # FB
     b"10": BLOCK_TYPE_SFB,  # SFB
+    b"11": BLOCK_TYPE_UDT,  # UDT
 }
 TYPE_ASCII_MAP = {v: k for k, v in ASCII_TYPE_MAP.items()}
 
@@ -152,6 +154,7 @@ def _iter_blocks(cpu):
         (BLOCK_TYPE_FB, "allFBs"),
         (BLOCK_TYPE_SFC, "allSFCs"),
         (BLOCK_TYPE_SFB, "allSFBs"),
+        (BLOCK_TYPE_UDT, "allUDTs"),
     ]
     for type_byte, method_name in pairs:
         method = getattr(cpu, method_name, None)
@@ -251,6 +254,7 @@ def _find_block(cpu, type_byte, block_number):
         BLOCK_TYPE_FB: "allFBs",
         BLOCK_TYPE_SFC: "allSFCs",
         BLOCK_TYPE_SFB: "allSFBs",
+        BLOCK_TYPE_UDT: "allUDTs",
     }
     method_name = pairs.get(type_byte)
     if method_name is None:

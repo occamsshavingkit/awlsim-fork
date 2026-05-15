@@ -57,6 +57,10 @@ class LiveDbLoadMemoryDecodeError(ValueError):
     """Malformed live DB load-memory image."""
 
 
+class LiveCodeLoadMemoryDecodeError(ValueError):
+    """Malformed live code-block load-memory image."""
+
+
 class LiveDbLoadMemory(object):
     """Decoded live DB load-memory bytes awaiting activation."""
 
@@ -77,6 +81,30 @@ class LiveDbLoadMemory(object):
         self.data_length = data_length
         self.interface_bytes = interface_bytes
         self.data_bytes = data_bytes
+
+
+class LiveCodeLoadMemory(object):
+    """Decoded live OB/FC/FB/UDT load-memory bytes awaiting activation."""
+
+    __slots__ = (
+        "block_type",
+        "block_number",
+        "load_memory_length",
+        "interface_length",
+        "mc7_length",
+        "interface_bytes",
+        "mc7_bytes",
+    )
+
+    def __init__(self, block_type, block_number, load_memory_length,
+                 interface_length, mc7_length, interface_bytes, mc7_bytes):
+        self.block_type = block_type
+        self.block_number = block_number
+        self.load_memory_length = load_memory_length
+        self.interface_length = interface_length
+        self.mc7_length = mc7_length
+        self.interface_bytes = interface_bytes
+        self.mc7_bytes = mc7_bytes
 
 
 def decode_live_db_load_memory(raw_bytes, expected_block_number,
@@ -126,6 +154,63 @@ def decode_live_db_load_memory(raw_bytes, expected_block_number,
         data_length=data_length,
         interface_bytes=raw[interface_start:data_start],
         data_bytes=raw[data_start:data_end])
+
+
+def decode_live_code_load_memory(raw_bytes, expected_block_type,
+                                 expected_block_number,
+                                 expected_load_memory_length,
+                                 expected_mc7_length):
+    """Decode an OB/FC/FB/UDT live-download load-memory image.
+
+    The S1 live code path uses the same conservative outer framing as
+    the Phase 7 DB decoder: fixed 36-byte header, variable interface
+    bytes, MC7/body bytes, and a fixed 36-byte footer.
+    """
+    raw = bytes(raw_bytes)
+    raw_len = len(raw)
+    if raw_len != expected_load_memory_length:
+        raise LiveCodeLoadMemoryDecodeError(
+            "code load-memory length mismatch")
+    if raw_len < LIVE_DB_LOAD_MEMORY_HEADER_LENGTH:
+        raise LiveCodeLoadMemoryDecodeError(
+            "code load-memory header truncated")
+
+    observed_block_type = raw[5]
+    observed_block_number = struct.unpack_from(">H", raw, 6)[0]
+    observed_load_length = struct.unpack_from(">I", raw, 8)[0]
+    interface_length = struct.unpack_from(">H", raw, 28)[0]
+    mc7_length = struct.unpack_from(">I", raw, 32)[0]
+
+    if raw[0:2] != b"pp":
+        raise LiveCodeLoadMemoryDecodeError(
+            "code load-memory signature mismatch")
+    if (observed_block_type != int(expected_block_type)
+            or observed_block_number != expected_block_number):
+        raise LiveCodeLoadMemoryDecodeError(
+            "code load-memory identity mismatch")
+    if observed_load_length != expected_load_memory_length:
+        raise LiveCodeLoadMemoryDecodeError(
+            "code load-memory declared length mismatch")
+    if mc7_length != expected_mc7_length:
+        raise LiveCodeLoadMemoryDecodeError("code MC7 length mismatch")
+
+    interface_start = LIVE_DB_LOAD_MEMORY_HEADER_LENGTH
+    mc7_start = interface_start + interface_length
+    mc7_end = mc7_start + mc7_length
+    if mc7_start > raw_len or mc7_end > raw_len:
+        raise LiveCodeLoadMemoryDecodeError("code section bounds impossible")
+    if raw_len - mc7_end != LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH:
+        raise LiveCodeLoadMemoryDecodeError(
+            "code section footer length mismatch")
+
+    return LiveCodeLoadMemory(
+        block_type=observed_block_type,
+        block_number=observed_block_number,
+        load_memory_length=observed_load_length,
+        interface_length=interface_length,
+        mc7_length=mc7_length,
+        interface_bytes=raw[interface_start:mc7_start],
+        mc7_bytes=raw[mc7_start:mc7_end])
 
 
 # ---------------------------------------------------------------------------

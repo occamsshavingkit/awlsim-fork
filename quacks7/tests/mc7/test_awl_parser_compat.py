@@ -44,6 +44,19 @@ def _parse_awl(awl_text):
     return parser.getParseTree()
 
 
+def _parse_and_build_awl(awl_text):
+    """Run awlsim parse+build on AWL text. Raises on error."""
+    from awlsim.core.main import AwlSim
+
+    parser = AwlParser()
+    parser.parseText(awl_text)
+    parse_tree = parser.getParseTree()
+    sim = AwlSim()
+    sim.reset()
+    sim.load(parse_tree)
+    sim.build()
+
+
 @unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
 class TestOBParseCompat(unittest.TestCase):
     """OB blocks parse in awlsim."""
@@ -100,6 +113,16 @@ class TestFCParseCompat(unittest.TestCase):
         ], local_data_len=0)
         awl = block_to_awl(block, prefer_source=False)
         _parse_awl(awl)
+
+    def test_fc_vw_timer_store_builds(self):
+        """FC with T VW stores in V-area build and parse successfully."""
+        awl = """FUNCTION FC 77 : VOID
+BEGIN
+\tT\tVW 20
+\tBE
+END_FUNCTION
+"""
+        _parse_and_build_awl(awl)
 
 
 @unittest.skipUnless(HAS_PARSER, "awlsim parser not available")

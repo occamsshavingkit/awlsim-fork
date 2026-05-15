@@ -231,7 +231,9 @@ class S7commServer(object):
         self._active_session_count += 1
 
     def _drop(self, conn):
-        if conn.session.pending_download is not None or conn.pending_out:
+        if (conn.session.pending_download is not None
+                or conn.session.has_pending_activations()
+                or conn.pending_out):
             block_download.clear_download_exchange(
                 conn.session, conn.pending_out, "connection_closed")
         if self._connections.pop(conn.fileno, None) is not None:
@@ -377,14 +379,16 @@ class S7commServer(object):
             if pending is not None:
                 if pending.outstanding_download_ended_pdu_ref == header.pdu_ref:
                     return block_download.handle_download_ended_ack_data(
-                        session, s7_pdu, pending_out=pending_out)
+                        session, s7_pdu, pending_out=pending_out,
+                        validation_cpu=self.cpu)
                 if pending.outstanding_download_pdu_ref == header.pdu_ref:
                     return block_download.handle_download_block_ack_data(
                         session, s7_pdu, pending_out=pending_out)
                 if (pending.outstanding_download_ended_pdu_ref is not None
                         and pending.outstanding_download_pdu_ref is None):
                     return block_download.handle_download_ended_ack_data(
-                        session, s7_pdu, pending_out=pending_out)
+                        session, s7_pdu, pending_out=pending_out,
+                        validation_cpu=self.cpu)
             return block_download.handle_download_block_ack_data(
                 session, s7_pdu, pending_out=pending_out)
 

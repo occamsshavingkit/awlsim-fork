@@ -35,27 +35,39 @@ class PendingActivationState(object):
         "block_type",
         "block_number",
         "filename",
+        "filesystem",
         "decoded_data_bytes",
         "interface_bytes",
         "expected_load_memory_length",
         "observed_load_memory_length",
         "expected_mc7_length",
         "observed_mc7_length",
+        "deadline",
+        "parsed_block",
+        "awl_text",
+        "parse_tree",
     )
 
     def __init__(self, block_type, block_number, filename,
                  decoded_data_bytes, interface_bytes,
                  expected_load_memory_length, observed_load_memory_length,
-                 expected_mc7_length, observed_mc7_length):
+                 expected_mc7_length, observed_mc7_length,
+                 filesystem=b"P", deadline=None,
+                 parsed_block=None, awl_text=None, parse_tree=None):
         self.block_type = block_type
         self.block_number = block_number
         self.filename = filename
+        self.filesystem = filesystem
         self.decoded_data_bytes = decoded_data_bytes
         self.interface_bytes = interface_bytes
         self.expected_load_memory_length = expected_load_memory_length
         self.observed_load_memory_length = observed_load_memory_length
         self.expected_mc7_length = expected_mc7_length
         self.observed_mc7_length = observed_mc7_length
+        self.deadline = deadline
+        self.parsed_block = parsed_block
+        self.awl_text = awl_text
+        self.parse_tree = parse_tree
 
 
 class PendingDownload(object):
@@ -112,6 +124,7 @@ class S7Session(object):
         "cotp_src_ref",
         "cotp_dst_ref",
         "pending_download",
+        "pending_activations",
         "server_pdu_reference",
         "last_activity",
     )
@@ -128,6 +141,7 @@ class S7Session(object):
         self.cotp_src_ref = None
         self.cotp_dst_ref = None
         self.pending_download = None
+        self.pending_activations = {}
         self.server_pdu_reference = 0x4000
         self.last_activity = time.monotonic()
 
@@ -167,6 +181,22 @@ class S7Session(object):
     def clear_pending_download(self):
         self.pending_download = None
         self.touch()
+
+    def pending_activation_key(self, block_type, block_number):
+        return (block_type, block_number)
+
+    def stage_pending_activation(self, staged):
+        key = self.pending_activation_key(
+            staged.block_type, staged.block_number)
+        self.pending_activations[key] = staged
+        self.touch()
+
+    def clear_pending_activations(self):
+        self.pending_activations.clear()
+        self.touch()
+
+    def has_pending_activations(self):
+        return bool(self.pending_activations)
 
     def next_pdu_reference(self, avoid=None):
         if avoid is None:
