@@ -11,6 +11,7 @@
 #
 
 import pytest
+from contextlib import ExitStack
 
 # Use the awlsim_loader shim so the import graph initialises in the
 # correct order. Direct imports of awlsim.awlcompiler + awlsim.core.cpu
@@ -81,19 +82,30 @@ def patched_clock(monkeypatch):
     # time? No, defaults bind at def-time — we patch the module where
     # cpu.py reads it).
     monkeypatch.setattr(_monotonic, "monotonic_time", clock)
+    with ExitStack() as stack:
+        try:
+            import awlsim_cython.common.monotonic as _cy_monotonic
+        except ImportError:
+            pass
+        else:
+            if hasattr(_cy_monotonic, "_monotonicTimeHandler"):
+                orig_handler = _cy_monotonic._monotonicTimeHandler
+                monkeypatch.setattr(_cy_monotonic, "_monotonicTimeHandler", clock)
+                stack.callback(
+                    setattr, _cy_monotonic, "_monotonicTimeHandler", orig_handler)
     # cpu.py imported the name at import time, so patch the module too.
-    import awlsim.core.cpu as cpu_mod
-    monkeypatch.setattr(cpu_mod, "monotonic_time", clock)
-    # updateTimestamp's default-arg binding was already resolved at
-    # function def time. Replace the defaults tuple to point at our
-    # clock.
-    from awlsim.core.cpu import S7CPU
-    orig_defaults = S7CPU.updateTimestamp.__defaults__
-    S7CPU.updateTimestamp.__defaults__ = (clock,)
-    try:
-        yield clock
-    finally:
-        S7CPU.updateTimestamp.__defaults__ = orig_defaults
+        import awlsim.core.cpu as cpu_mod
+        monkeypatch.setattr(cpu_mod, "monotonic_time", clock)
+        # updateTimestamp's default-arg binding was already resolved at
+        # function def time. Replace the defaults tuple to point at our
+        # clock.
+        from awlsim.core.cpu import S7CPU
+        orig_defaults = S7CPU.updateTimestamp.__defaults__
+        S7CPU.updateTimestamp.__defaults__ = (clock,)
+        try:
+            yield clock
+        finally:
+            S7CPU.updateTimestamp.__defaults__ = orig_defaults
 
 
 def _build_sim():
@@ -127,7 +139,6 @@ def _read_db1_int(cpu, field_name):
     """Read a 16-bit signed INT from DB 1 by field name."""
     db = cpu.getDB(1)
     assert db is not None, "DB 1 not loaded"
-    memobj = db.structInstance.getFieldDataByName(field_name)
     # AwlMemoryObject for a 16-bit INT. Use its getSignedWord helper if
     # available; otherwise walk the raw bytes.
     raw = db.structInstance.memory.getDataBytes()

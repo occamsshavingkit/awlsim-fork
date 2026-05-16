@@ -152,6 +152,41 @@ class ModbusRtuMasterTests(unittest.TestCase):
         # M-area stays zero.
         self.assertEqual(bytes(cpu.flags.buf[:4]), bytes(4))
 
+    def test_rtu_poll_exception_counts_attempt_and_respects_interval(self):
+        cfg = ModbusRtuMasterConfig(
+            name="meter-rtu",
+            port="/dev/ttyS0",
+            unit_id=99,  # stub only answers for 3
+            poll_interval_ms=1000,
+            timeout_ms=200,
+            mappings=[
+                ModbusMasterMapping(
+                    function=ModbusFunction.READ_HOLDING,
+                    modbus_address=0, count=2,
+                    area="M", byte_offset=0),
+            ],
+        )
+        ticks = [0.0]
+
+        def clock():
+            return ticks[0]
+
+        cpu = FakeCpu()
+        client = _StubRtuClient(
+            holding_values=[0x1111, 0x2222], unit_id=3)
+        master = ModbusMaster(cfg, cpu, client=client, clock=clock)
+        master.connect()
+
+        self.assertEqual(master.poll(), 1)
+        self.assertEqual(client.read_calls, [(0, 2, 99)])
+        ticks[0] = 0.5
+        self.assertEqual(master.poll(), 0)
+        self.assertEqual(client.read_calls, [(0, 2, 99)])
+        ticks[0] = 1.0
+        self.assertEqual(master.poll(), 1)
+        self.assertEqual(client.read_calls, [(0, 2, 99), (0, 2, 99)])
+        self.assertEqual(bytes(cpu.flags.buf[:4]), bytes(4))
+
     def test_rtu_client_factory_accepts_loopback_port(self):
         """Smoke test: the real pymodbus ModbusSerialClient accepts the
         RTU config without raising, using pyserial's in-process

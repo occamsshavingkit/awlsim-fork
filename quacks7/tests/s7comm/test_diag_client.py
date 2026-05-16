@@ -192,7 +192,7 @@ class DiagClientSzl0011Test(unittest.TestCase):
             try:
                 with self.assertRaises(S7ClientError) as cm:
                     client.read_szl(0xDEAD, 0x0000)
-                self.assertIn("0xD401", str(cm.exception))
+                self.assertIn("0xD202", str(cm.exception))
             finally:
                 client.disconnect()
         finally:

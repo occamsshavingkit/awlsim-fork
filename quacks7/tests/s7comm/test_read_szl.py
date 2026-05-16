@@ -297,7 +297,7 @@ class ReadSzlHandleTest(unittest.TestCase):
         self.assertGreater(sess.last_activity, 0.0)
 
     def test_handle_unknown_szl_returns_function_not_supported(self):
-        # Per ADR-0085 § "Common error codes": unknown SZL ID must yield
+        # Per ADR-0085 common error codes: unknown SZL ID must yield
         # class 0xD2 / code 0x02 (function not supported), not 0xD4/0x01
         # (address out of range). Closes UB-0031.
         sess, cat = self._fresh()

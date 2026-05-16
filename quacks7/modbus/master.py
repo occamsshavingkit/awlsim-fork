@@ -247,9 +247,9 @@ class ModbusMaster(object):
             last = self._last_poll_ms.get(i)
             if last is not None and (now_ms - last) < self.config.poll_interval_ms:
                 continue
+            fired += 1
             try:
                 self._do_one(m)
-                fired += 1
             except Exception as e:
                 log.warning(
                     "modbus master %r mapping[%d] %s failed: %s",

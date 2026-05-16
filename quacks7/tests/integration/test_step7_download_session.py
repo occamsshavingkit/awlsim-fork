@@ -338,6 +338,18 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
         self.assertEqual(data[0], address.RC_SUCCESS)
         return data[4:4 + length]
 
+    def _wait_for_pending_activation(self, session, block_type, block_number,
+                                     timeout_s=1.0):
+        activation_key = session.pending_activation_key(
+            block_type, block_number)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            activation = session.pending_activations.get(activation_key)
+            if activation is not None and session.pending_download is None:
+                return activation_key, activation
+            time.sleep(0.01)
+        self.fail("server did not stage pending activation")
+
     def test_run_safe_boundary_downloads_activates_and_executes_code_set(self):
         _sim, cpu, controller, server, thread, host, port = self._start_server()
         try:
@@ -485,10 +497,8 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self._download_block(
                     client, 0x3250, b"0D", 1,
                     replacement_fc1, len(replacement_fc1) - 72)
-                self.assertIn(
-                    session.pending_activation_key(
-                        block_download.BLOCK_TYPE_FC, 1),
-                    session.pending_activations)
+                self._wait_for_pending_activation(
+                    session, block_download.BLOCK_TYPE_FC, 1)
                 self.assertIsNone(session.pending_download)
                 self.assertIs(cpu.getFC(1), old_fc)
 
@@ -561,10 +571,9 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self._download_block(
                     client, 0x32A0, b"0D", 1,
                     first_replacement_fc1, len(first_replacement_fc1) - 72)
-                activation_key = session.pending_activation_key(
-                    block_download.BLOCK_TYPE_FC, 1)
-                first_activation = session.pending_activations[
-                    activation_key]
+                activation_key, first_activation = (
+                    self._wait_for_pending_activation(
+                        session, block_download.BLOCK_TYPE_FC, 1))
                 self.assertIsNone(session.pending_download)
                 self.assertIs(cpu.getFC(1), old_fc)
 

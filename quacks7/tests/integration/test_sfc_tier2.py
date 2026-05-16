@@ -14,6 +14,7 @@
 #
 
 import pytest
+from contextlib import ExitStack
 
 from awlsim_loader.common import *       # noqa: F401,F403
 from awlsim_loader.core import *         # noqa: F401,F403
@@ -39,15 +40,26 @@ class FakeClock(object):
 def patched_clock(monkeypatch):
     clock = FakeClock(start=1000.0)
     monkeypatch.setattr(_monotonic, "monotonic_time", clock)
-    import awlsim.core.cpu as cpu_mod
-    monkeypatch.setattr(cpu_mod, "monotonic_time", clock)
-    from awlsim.core.cpu import S7CPU
-    orig_defaults = S7CPU.updateTimestamp.__defaults__
-    S7CPU.updateTimestamp.__defaults__ = (clock,)
-    try:
-        yield clock
-    finally:
-        S7CPU.updateTimestamp.__defaults__ = orig_defaults
+    with ExitStack() as stack:
+        try:
+            import awlsim_cython.common.monotonic as _cy_monotonic
+        except ImportError:
+            pass
+        else:
+            if hasattr(_cy_monotonic, "_monotonicTimeHandler"):
+                orig_handler = _cy_monotonic._monotonicTimeHandler
+                monkeypatch.setattr(_cy_monotonic, "_monotonicTimeHandler", clock)
+                stack.callback(
+                    setattr, _cy_monotonic, "_monotonicTimeHandler", orig_handler)
+        import awlsim.core.cpu as cpu_mod
+        monkeypatch.setattr(cpu_mod, "monotonic_time", clock)
+        from awlsim.core.cpu import S7CPU
+        orig_defaults = S7CPU.updateTimestamp.__defaults__
+        S7CPU.updateTimestamp.__defaults__ = (clock,)
+        try:
+            yield clock
+        finally:
+            S7CPU.updateTimestamp.__defaults__ = orig_defaults
 
 
 def _build_sim(program_bytes):
@@ -196,9 +208,18 @@ def test_sfc41_sfc42_nesting(patched_clock):
 
     # STOP will raise MaintenanceRequest - catch it.
     from awlsim.common.exceptions import MaintenanceRequest
+    maintenance_requests = (MaintenanceRequest,)
+    try:
+        from awlsim_cython.common.exceptions import (
+            MaintenanceRequest as CythonMaintenanceRequest,
+        )
+    except ImportError:
+        pass
+    else:
+        maintenance_requests = (MaintenanceRequest, CythonMaintenanceRequest)
     try:
         sim.runCycle()
-    except MaintenanceRequest:
+    except maintenance_requests:
         pass
 
     # DIS_AIRT returns new count after increment.
