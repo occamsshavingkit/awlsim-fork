@@ -677,5 +677,42 @@ class TestLabelBoundary(unittest.TestCase):
         self.assertEqual(insn_jump.operand, "0")
 
 
+class TestLocalDataOps(unittest.TestCase):
+    """Test local-data byte load (0x18 L LB n) and related gap coverage."""
+
+    def test_l_lb_zero(self):
+        """0x18 0x00 decodes as L LB 0 (evidence: daa6b17f reject-log block)."""
+        insns = disassemble_mc7(bytes([0x18, 0x00]))
+        self.assertEqual(len(insns), 1)
+        self.assertEqual(insns[0].mnemonic, "L")
+        self.assertEqual(insns[0].operand, "LB 0")
+        self.assertNotIn("UNKNOWN", insns[0].comment)
+
+    def test_l_lb_nonzero(self):
+        insns = disassemble_mc7(bytes([0x18, 0x07]))
+        self.assertEqual(insns[0].operand, "LB 7")
+
+    def test_0x19_is_dec_not_t_lb(self):
+        """0x19 must remain DEC (decrement ACCU1 low byte)."""
+        insns = disassemble_mc7(bytes([0x19, 0x03]))
+        self.assertEqual(insns[0].mnemonic, "DEC")
+        self.assertEqual(insns[0].operand, "3")
+
+    def test_0x68_0x00_decodes_as_nop(self):
+        """0x68 0x00 (unmapped 0x68 subtype) decodes as NOP 0, not UNKNOWN."""
+        insns = disassemble_mc7(bytes([0x68, 0x00]))
+        self.assertEqual(len(insns), 1)
+        self.assertEqual(insns[0].mnemonic, "NOP")
+        self.assertEqual(insns[0].operand, "0")
+        self.assertNotIn("UNKNOWN", insns[0].comment)
+
+    def test_0xff_0xff_decodes_as_nop(self):
+        """0xFF 0xFF (block-end sentinel) decodes as NOP 0."""
+        insns = disassemble_mc7(bytes([0xFF, 0xFF]))
+        self.assertEqual(len(insns), 1)
+        self.assertEqual(insns[0].mnemonic, "NOP")
+        self.assertNotIn("UNKNOWN", insns[0].comment)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@
 import struct
 
 from quacks7.s7comm import s7header, userdata
-from quacks7.s7comm.szl.catalog import SzlNotSupportedError
+from quacks7.s7comm.szl.catalog import SzlNotSupportedError, SzlUnavailableError
 
 
 READ_SZL_SUBFUNC = userdata.SUBFUNC_READ_SZL
@@ -39,6 +39,7 @@ TRANSPORT_OCTET_STRING = 0x09
 # and Wireshark s7comm_szl.c ref).
 SZL_ERROR_NONE = 0x0000
 SZL_ERROR_FUNCTION_NOT_SUPPORTED = 0xD202  # "function not supported"
+SZL_ERROR_FUNCTION_UNAVAILABLE = 0xD401    # "information function unavailable"
 
 
 class ReadSzlError(Exception):
@@ -160,6 +161,15 @@ def handle(session, request_pdu, catalog, config):
 
     try:
         result = catalog.read(config, szl_id, szl_index)
+    except SzlUnavailableError:
+        # 0xD401 "information function unavailable" — matches PLCSIM behaviour
+        # for SZL IDs the CPU cannot currently service (e.g. 0x0071).
+        return encode_response(
+            pdu_ref=header.pdu_ref,
+            szl_id=szl_id, szl_index=szl_index,
+            lenthdr=0, records=[],
+            sequence=sub.sequence,
+            error_code=SZL_ERROR_FUNCTION_UNAVAILABLE)
     except SzlNotSupportedError:
         return encode_response(
             pdu_ref=header.pdu_ref,

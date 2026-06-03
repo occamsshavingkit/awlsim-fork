@@ -23,16 +23,21 @@ from quacks7.s7comm import s7header
 from quacks7.s7comm.session import S7Session
 
 
-# From 06_S7COMM_PROTOCOL_V1.md §"minimal Setup-Comm exchange":
-# Setup Communication request = header + param:
-#   32 01 00 00 00 00 00 08 00 00 | f0 00 00 01 00 01 00 f0
+# Setup Communication frames used in tests.
+# REF_SETUP_REQ:  STEP 7 proposes PDU=240  (used for downgrade / low-PDU tests)
+# REF_SETUP_RESP: server grants PDU=240    (min(480, 240)=240)
+# REF_SETUP_REQ_480:  STEP 7 proposes PDU=480  (PLCSIM real scenario)
+# REF_SETUP_RESP_480: server grants PDU=480    (min(480, 480)=480, PLCSIM ground truth)
 REF_SETUP_REQ = bytes.fromhex(
     "32010000000000080000" "f0000001000100f0".replace(" ", ""))
-
-# Response (Ack-Data):
-#   32 03 00 00 00 00 00 08 00 00 00 00 | f0 00 00 01 00 01 00 f0
 REF_SETUP_RESP = bytes.fromhex(
     "320300000000000800000000" "f0000001000100f0".replace(" ", ""))
+REF_SETUP_REQ_480 = bytes.fromhex(
+    "32010000000000080000" "f000000100010" + "1e0")
+# PLCSIM response: 0300001b02f080320300000200000800000000f0000001000101e0
+# S7 portion (skipping TPKT+COTP): 320300000200000800000000f0000001000101e0
+REF_SETUP_RESP_480 = bytes.fromhex(
+    "320300000000000800000000" "f000000100010" + "1e0")
 
 
 class SetupCommParamTest(unittest.TestCase):
@@ -79,13 +84,14 @@ class SetupCommEncodeRequestTest(unittest.TestCase):
 class SetupCommNegotiateTest(unittest.TestCase):
 
     def test_negotiate_downgrades_to_server_ceiling(self):
-        limits = default_server_limits()  # 1/1/240
+        # Server ceiling is now 480 (PLCSIM/S7-400 PDU size).
+        limits = default_server_limits()  # 1/1/480
         client = SetupCommParam(
-            max_amq_calling=5, max_amq_called=5, pdu_length=480)
+            max_amq_calling=5, max_amq_called=5, pdu_length=960)
         out = negotiate(limits, client)
         self.assertEqual(out.max_amq_calling, 1)
         self.assertEqual(out.max_amq_called, 1)
-        self.assertEqual(out.pdu_length, 240)
+        self.assertEqual(out.pdu_length, 480)
 
     def test_negotiate_keeps_client_when_lower(self):
         limits = SetupCommParam(
@@ -109,6 +115,7 @@ class SetupCommNegotiateTest(unittest.TestCase):
 class SetupCommHandleTest(unittest.TestCase):
 
     def test_handle_updates_session_and_returns_response(self):
+        # Client proposes 240; server grants min(480, 240)=240.
         sess = S7Session(peer_address=("127.0.0.1", 40000))
         resp = handle(sess, REF_SETUP_REQ)
         self.assertEqual(resp, REF_SETUP_RESP)
@@ -116,6 +123,14 @@ class SetupCommHandleTest(unittest.TestCase):
         self.assertEqual(sess.negotiated_pdu_size, 240)
         self.assertEqual(sess.max_amq_calling, 1)
         self.assertEqual(sess.max_amq_called, 1)
+
+    def test_handle_grants_480_when_step7_proposes_480(self):
+        # STEP 7 proposes 480; server ceiling is 480; grants 480.
+        # Matches PLCSIM ground truth (proxy log b4fsw5v9x.output line 7).
+        sess = S7Session(peer_address=("127.0.0.1", 40000))
+        resp = handle(sess, REF_SETUP_REQ_480)
+        self.assertEqual(resp, REF_SETUP_RESP_480)
+        self.assertEqual(sess.negotiated_pdu_size, 480)
 
     def test_handle_echoes_pdu_reference(self):
         sess = S7Session()
@@ -127,6 +142,7 @@ class SetupCommHandleTest(unittest.TestCase):
         self.assertEqual(header.pdu_ref, 0xBEEF)
 
     def test_handle_downgrades_client_pdu(self):
+        # Client proposes 960; server ceiling is 480; grants 480.
         sess = S7Session()
         req = encode_request(
             pdu_ref=1, max_amq_calling=5, max_amq_called=5,
@@ -134,7 +150,7 @@ class SetupCommHandleTest(unittest.TestCase):
         resp = handle(sess, req)
         header, param, _ = s7header.split(resp)
         parsed = decode_param(param)
-        self.assertEqual(parsed.pdu_length, 240)
+        self.assertEqual(parsed.pdu_length, 480)
         self.assertEqual(parsed.max_amq_calling, 1)
         self.assertEqual(parsed.max_amq_called, 1)
 

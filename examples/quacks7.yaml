@@ -29,17 +29,22 @@ cpu:
 
   # Siemens order number — advertised in SZL 0x0011 "Module identification".
   # Use the exact string a real CPU of this type would return.
-  order_number: "6ES7 416-3ER05-0AB0"
+  # ADR-0084: must byte-match the MLFB in the customer's STEP 7 HW-config.
+  order_number: "6ES7 416-3ES07-0AB0"
 
   # Advertised firmware version (major.minor.patch). SZL 0x0011.
-  firmware_version: "5.3.0"
+  # Encodes as Ausbg1=(0x56<<8)|7, Ausbg2=0x0000 for V7.0.
+  firmware_version: "V7.0"
 
   # Identity strings reported in SZL 0x001C "CPU identification".
-  plc_name: "QuackS7 Demo"
-  module_name: "QuackS7"
+  # ADR-0084: plc_name/module_name/module_type match the project CPU short
+  # description so SIMATIC Manager module info view shows the correct name.
+  plc_name: "CPU 416-3 PN/DP"
+  module_name: "CPU 416-3 PN/DP"
+  module_type: "CPU 416-3 PN/DP"
   plant_designation: ""
   copyright: "Original Siemens Equipment"
-  serial_number: "QS7-0000-0001"
+  serial_number: ""
 
   # Memory sizes — must be <= the chosen model's actual limits.
   # Defaults come from quacks7.config.defaults if omitted.
@@ -199,7 +204,10 @@ hardware_backends:
 # ----------------------------------------------------------------------------
 s7comm_server:
   enabled: true
-  bind_address: "0.0.0.0"
+  bind_address: "192.168.150.204"   # WG tunnel IP only — never 0.0.0.0 on this
+                                     # public-IP VPS (sweetums Hard Rule #7 sign-off,
+                                     # 2026-06-02): unauthenticated S7comm endpoint
+                                     # must stay tunnel-reachable only.
   bind_port: 102                     # needs CAP_NET_BIND_SERVICE or root.
                                      # Use 1102 for unprivileged dev runs.
   max_connections: 16
@@ -215,7 +223,9 @@ s7comm_server:
 
   # WARNING: enables unauthenticated live block download mutation.
   # Lab/development only; unsuitable for exposed or production networks.
-  allow_live_block_download: false
+  # ADR-0084: must be true for the SIMATIC Manager download gate to proceed
+  # (without it the server returns 0x81/0x04 and rejects the download).
+  allow_live_block_download: true
 
 
 # ----------------------------------------------------------------------------

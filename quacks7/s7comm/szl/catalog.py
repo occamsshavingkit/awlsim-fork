@@ -26,6 +26,22 @@ class SzlNotSupportedError(Exception):
         self.szl_index = szl_index
 
 
+class SzlUnavailableError(Exception):
+    """Raised for SZL IDs that exist on the CPU but cannot be read.
+
+    Maps to error code 0xD401 ("information function unavailable") in the
+    S7 response — distinct from 0xD202 ("function not supported") which is
+    what SzlNotSupportedError produces.  Use this for SZL IDs that PLCSIM
+    rejects with 0xD401 so STEP 7 sees the same error code.
+    """
+
+    def __init__(self, szl_id, szl_index):
+        super(SzlUnavailableError, self).__init__(
+            "SZL 0x%04X index 0x%04X unavailable" % (szl_id, szl_index))
+        self.szl_id = szl_id
+        self.szl_index = szl_index
+
+
 class SzlCatalog(object):
     """A keyed registry: szl_id -> (record_length, handler(context, index)).
 
@@ -96,8 +112,23 @@ def default_catalog():
     from quacks7.s7comm.szl.mode import register as reg_mode
     from quacks7.s7comm.szl.diagbuf import register as reg_diag
     from quacks7.s7comm.szl.cpu_features import register as reg_feat
+    from quacks7.s7comm.szl.mem_areas import register as reg_mem
+    from quacks7.s7comm.szl.curr_mode import register as reg_curr_mode
     reg_id(catalog)
     reg_mode(catalog)
     reg_diag(catalog)
     reg_feat(catalog)
+    reg_mem(catalog)
+    reg_curr_mode(catalog)
+
+    # SZL 0x0071: PLCSIM returns error 0xD401 ("information function
+    # unavailable") for this SZL.  Register it so it raises
+    # SzlUnavailableError instead of SzlNotSupportedError (which would
+    # produce 0xD202 instead of 0xD401), matching PLCSIM behaviour.
+    def _unavailable_0071(context, index):
+        raise SzlUnavailableError(0x0071, index)
+    # Record length 1 is a placeholder; the handler always raises before
+    # the record length check in catalog.read() is reached.
+    catalog._entries[0x0071] = (1, _unavailable_0071)
+
     return catalog

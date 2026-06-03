@@ -52,6 +52,32 @@ from quacks7.mc7.model import (
 LIVE_DB_LOAD_MEMORY_HEADER_LENGTH = 36
 LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH = 36
 
+# Offset within the 36-byte header where the per-section length fields live.
+# Layout (big-endian, offsets from start of the "pp" block):
+#   [0:2]   "pp" signature
+#   [2]     version (0x01)
+#   [3]     version2 (0x01)
+#   [4]     attribute
+#   [5]     block_type
+#   [6:8]   block_number (u16 BE)
+#   [8:12]  load_memory_length (u32 BE)
+#   [12:28] timestamps / unknown fields
+#   [28:30] interface_section_length (u16 BE) — bytes of interface data after header
+#   [30:32] code_section_header_length (u16 BE) — extra bytes between iface and mc7
+#                                                 (0 when no interface section; 6 otherwise)
+#   [32:34] reserved / unknown (u16 BE)
+#   [34:36] mc7_length (u16 BE) — byte count of MC7 body
+#
+# Body layout:
+#   header(36) + iface(iface_len) + code_hdr(code_hdr_len) + mc7(mc7_len) + footer(36)
+#
+# Verified against:
+#   - /home/quackdcs/QuackS7/docs/notes/step7-plcsim-full-download.pcap (OB1, FC1)
+#   - /var/lib/quacks7/reject-log/*.mc7 corpus (cfad300a, daa6b17f, ae907653, c0d84ae7)
+_IFACE_LEN_OFFSET = 28        # u16 BE: interface section length
+_CODE_HDR_LEN_OFFSET = 30     # u16 BE: code-section-header extra bytes (0 or 6)
+_MC7_LEN_OFFSET = 34          # u16 BE: MC7 body length  (NOT u32 at offset 32!)
+
 
 class LiveDbLoadMemoryDecodeError(ValueError):
     """Malformed live DB load-memory image."""
@@ -162,9 +188,19 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
                                  expected_mc7_length):
     """Decode an OB/FC/FB/UDT live-download load-memory image.
 
-    The S1 live code path uses the same conservative outer framing as
-    the Phase 7 DB decoder: fixed 36-byte header, variable interface
-    bytes, MC7/body bytes, and a fixed 36-byte footer.
+    Layout (verified against PLCSIM pcap + reject-log corpus):
+      header(36) + iface(u16[28]) + code_hdr(u16[30]) + mc7(u16[34]) + footer(36)
+
+    Key corrections vs. the previous implementation:
+      - mc7_length is a u16 at offset 34, NOT a u32 at offset 32.
+        Offset 32 is a 2-byte reserved/unknown field; reading it as a u32
+        produces a garbage 32-bit value that does not match the declared
+        mc7 length from the Request-download.
+      - mc7_start = header_end + iface_len + code_hdr_len.
+        The 6-byte code-section sub-header (u16[30]) sits between the
+        interface section and the MC7 body.  When there is no interface
+        section (iface_len == 0) both fields are zero and the old formula
+        happened to be correct for those small blocks.
     """
     raw = bytes(raw_bytes)
     raw_len = len(raw)
@@ -178,8 +214,9 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
     observed_block_type = raw[5]
     observed_block_number = struct.unpack_from(">H", raw, 6)[0]
     observed_load_length = struct.unpack_from(">I", raw, 8)[0]
-    interface_length = struct.unpack_from(">H", raw, 28)[0]
-    mc7_length = struct.unpack_from(">I", raw, 32)[0]
+    interface_length = struct.unpack_from(">H", raw, _IFACE_LEN_OFFSET)[0]
+    code_hdr_length = struct.unpack_from(">H", raw, _CODE_HDR_LEN_OFFSET)[0]
+    mc7_length = struct.unpack_from(">H", raw, _MC7_LEN_OFFSET)[0]
 
     if raw[0:2] != b"pp":
         raise LiveCodeLoadMemoryDecodeError(
@@ -195,7 +232,7 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
         raise LiveCodeLoadMemoryDecodeError("code MC7 length mismatch")
 
     interface_start = LIVE_DB_LOAD_MEMORY_HEADER_LENGTH
-    mc7_start = interface_start + interface_length
+    mc7_start = interface_start + interface_length + code_hdr_length
     mc7_end = mc7_start + mc7_length
     if mc7_start > raw_len or mc7_end > raw_len:
         raise LiveCodeLoadMemoryDecodeError("code section bounds impossible")
@@ -209,7 +246,7 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
         load_memory_length=observed_load_length,
         interface_length=interface_length,
         mc7_length=mc7_length,
-        interface_bytes=raw[interface_start:mc7_start],
+        interface_bytes=raw[interface_start:interface_start + interface_length],
         mc7_bytes=raw[mc7_start:mc7_end])
 
 

@@ -30,6 +30,14 @@ class LiveCodeIngestError(ValueError):
     """Live code-block payload failed validation."""
 
 
+class LiveCodeDisasmIngestError(LiveCodeIngestError):
+    """Live code-block payload failed because the disassembler encountered
+    an opcode it does not recognise (coverage gap).  Callers that wish to
+    attempt a stub-AWL fallback should catch this subclass specifically so
+    that semantic errors (missing call targets, interface mismatches, etc.)
+    still propagate as the base LiveCodeIngestError and are rejected."""
+
+
 class LiveCodeArtifact(object):
     """Validated live code-block artifact awaiting activation."""
 
@@ -84,6 +92,8 @@ def validate_live_code_load_memory(
             replacing_block_number=parsed_block.header.block_number)
     except LiveCodeLoadMemoryDecodeError as exc:
         raise LiveCodeIngestError(str(exc))
+    except LiveCodeDisasmIngestError:
+        raise  # preserve subclass so callers can distinguish opcode gaps
     except LiveCodeIngestError:
         raise
     except Exception as exc:
@@ -124,9 +134,27 @@ def _reject_unknown_disassembly(parsed_block):
         return
     body = parsed_block.body.raw if parsed_block.body is not None else b""
     mc7_bytes = extract_mc7_from_mc5(body)
+    first_gap_insn = None
     for insn in disassemble_mc7(mc7_bytes):
         if insn.comment.startswith("UNKNOWN OPCODE"):
-            raise LiveCodeIngestError(insn.comment)
+            if first_gap_insn is None:
+                first_gap_insn = insn
+            # Log every gap occurrence for triage (fail-open: never blocks).
+            try:
+                from quacks7.mc7.gap_log import record_gap
+                # Extract the "0xXX 0xXX" portion after "UNKNOWN OPCODE: "
+                opcode_hex = insn.comment[len("UNKNOWN OPCODE: "):]
+                record_gap(
+                    block_type=int(parsed_block.header.block_type),
+                    block_number=parsed_block.header.block_number,
+                    opcode_hex=opcode_hex,
+                    byte_offset=insn.offset,
+                    mc7_bytes=mc7_bytes,
+                )
+            except Exception:
+                pass
+    if first_gap_insn is not None:
+        raise LiveCodeDisasmIngestError(first_gap_insn.comment)
 
 
 def _reject_ignored_udt_body(parsed_block):

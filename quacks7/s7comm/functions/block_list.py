@@ -7,6 +7,14 @@
 # Subfunction 0x02 (Get block info): returns metadata for a single block
 #                                 identified by ASCII block-type code
 #                                 ("0A" = OB, "0B" = DB, ...) and number.
+# Subfunction 0x03 (Block Info — MC7 codes): same response shape as 0x02
+#                                 but the request payload uses the MC7
+#                                 numeric block-type ASCII codes (08=OB,
+#                                 0A=DB, 0C=FC, 0E=FB, …) and includes an
+#                                 8-byte payload: type(2)+number(5)+
+#                                 filesystem(1). STEP 7 sends this between
+#                                 block downloads; leaving it unanswered
+#                                 causes a ~72 s timeout per block.
 #
 # Criterion 17 (Phase 4 Track D), CONTRACT-0038. The wire format is the
 # one documented in the Wireshark packet-s7comm.c dissector (see
@@ -39,6 +47,13 @@
 #       [ 0x30 ] [ ASCII type byte1 ] [ ASCII type byte2 ]
 #       [ ASCII block number, 5 bytes, zero-padded left ]
 #
+# 0x03 request payload (8 bytes — MC7 codes, STEP 7 inter-download query):
+#       [ ASCII MC7 type byte1 ] [ ASCII MC7 type byte2 ]
+#       [ ASCII block number, 5 bytes, zero-padded left ]
+#       [ filesystem, 1 byte: 'A'=active, 'P'=passive, 'B'=both ]
+#       Type codes: 08=OB, 0A=DB, 0C=FC, 0E=FB, 0B=SDB, 12=UDT
+#                   (same as STEP 7 download filename codes)
+#
 # 0x02 response payload (78 bytes):
 #       Wireshark's "Block info" record. This handler returns a v1-shaped
 #       record with load-bearing fields filled in and timestamps zero
@@ -59,6 +74,10 @@ from quacks7.s7comm import s7header, userdata
 BLOCK_LIST_FG = 0x03
 BLOCK_LIST_SUBFUNC_LIST = 0x01
 BLOCK_LIST_SUBFUNC_INFO = 0x02
+# Subfunction 0x03: Block Info with MC7 type codes (STEP 7 download-phase
+# inter-block query). Same response shape as 0x02; request payload uses
+# 8-byte format: type(2)+number(5)+filesystem(1) with MC7 codes.
+BLOCK_LIST_SUBFUNC_BLOCK_INFO = 0x03
 
 # Block type bytes (binary form, Wireshark "block type byte" field).
 BLOCK_TYPE_OB = 0x38
@@ -74,8 +93,15 @@ BLOCK_TYPE_UDT = 0x47
 # request payloads: 0x01 = "0A" (OB), 0x02 = "0B" (DB), etc. The
 # Wireshark convention maps each numeric type to a two-character ASCII
 # code — we accept both ASCII forms below.
+#
+# STEP 7 (real SIMATIC Manager) uses "08" for OB in download filenames
+# (e.g. "_0800001P") while the block-info subfunction uses "0A". Both
+# must resolve to BLOCK_TYPE_OB so Request Download (0x1A) accepts the
+# real STEP 7 filename format.  TYPE_ASCII_MAP keeps "0A" as the
+# canonical outbound code.
 ASCII_TYPE_MAP = {
-    b"0A": BLOCK_TYPE_OB,   # OB
+    b"08": BLOCK_TYPE_OB,   # OB — STEP 7 download filename variant
+    b"0A": BLOCK_TYPE_OB,   # OB — block-info / canonical
     b"0B": BLOCK_TYPE_DB,   # DB
     b"0C": BLOCK_TYPE_SDB,  # SDB
     b"0D": BLOCK_TYPE_FC,   # FC
@@ -85,6 +111,38 @@ ASCII_TYPE_MAP = {
     b"11": BLOCK_TYPE_UDT,  # UDT
 }
 TYPE_ASCII_MAP = {v: k for k, v in ASCII_TYPE_MAP.items()}
+# b"08" and b"0A" both map to BLOCK_TYPE_OB; "0A" wins in TYPE_ASCII_MAP
+# because dict comprehension keeps the last entry.  Explicitly pin "0A"
+# as the canonical outbound code for OB.
+TYPE_ASCII_MAP[BLOCK_TYPE_OB] = b"0A"
+
+# MC7 numeric block-type ASCII codes used in subfunction 0x03 requests
+# (same encoding as STEP 7 download filenames). These differ from
+# ASCII_TYPE_MAP which uses the subfunction 0x02 block-list codes.
+# Reference: Wireshark packet-s7comm.c s7comm_blocktype_names enum;
+# matches block_download.DOWNLOAD_FILENAME_TYPE_MAP overrides.
+MC7_ASCII_TYPE_MAP = {
+    b"08": BLOCK_TYPE_OB,   # OB
+    b"0A": BLOCK_TYPE_DB,   # DB
+    b"0B": BLOCK_TYPE_SDB,  # SDB
+    b"0C": BLOCK_TYPE_FC,   # FC
+    b"0E": BLOCK_TYPE_FB,   # FB
+    b"12": BLOCK_TYPE_UDT,  # UDT
+    # SFC/SFB not in standard downloads; best-effort fallback:
+    b"0D": BLOCK_TYPE_SFC,
+    b"0F": BLOCK_TYPE_SFB,
+}
+# Reverse: binary type byte -> MC7 ASCII code (canonical outbound).
+TYPE_MC7_ASCII_MAP = {
+    BLOCK_TYPE_OB:  b"08",
+    BLOCK_TYPE_DB:  b"0A",
+    BLOCK_TYPE_SDB: b"0B",
+    BLOCK_TYPE_FC:  b"0C",
+    BLOCK_TYPE_FB:  b"0E",
+    BLOCK_TYPE_UDT: b"12",
+    BLOCK_TYPE_SFC: b"0D",
+    BLOCK_TYPE_SFB: b"0F",
+}
 
 # Data-section framing (same as Read SZL).
 RETURN_CODE_SUCCESS = 0xFF
@@ -209,39 +267,84 @@ def _build_listing_payload(block_indices):
     return bytes(out)
 
 
+# Constant prefix bytes 0-7 of every block-info record (PLCSIM ground truth).
+_BLOCK_INFO_CONST_PREFIX = bytes([0x01, 0x00, 0x00, 0x4a, 0x12, 0x00, 0x70, 0x70])
+
+# Minimum length of the raw snapshot needed to apply the byte-exact formula.
+# mc7_raw must cover [6:42] (36 bytes) AND [78:90] (12 bytes) → need 90 bytes.
+_BLOCK_INFO_RAW_MIN_LEN = 90
+
+# Flag byte for each block type in the block-info record (byte [10]).
+# 0x05 = data block (DB), 0x01 = code block (OB/FC/FB/SFB/SFC).
+_BLOCK_INFO_FLAG_MAP = {
+    BLOCK_TYPE_DB: 0x05,
+}
+
+# Type byte for each block type in the block-info record (byte [11]).
+# These match PLCSIM's wire values (08=OB, 0a=DB, 0c=FC, 0e=FB, etc.).
+_BLOCK_INFO_TYPE_MAP = {
+    BLOCK_TYPE_OB:  0x08,
+    BLOCK_TYPE_DB:  0x0a,
+    BLOCK_TYPE_FC:  0x0c,
+    BLOCK_TYPE_FB:  0x0e,
+    BLOCK_TYPE_SDB: 0x0b,
+    BLOCK_TYPE_SFC: 0x0d,
+    BLOCK_TYPE_SFB: 0x0f,
+    BLOCK_TYPE_UDT: 0x12,
+}
+
+
 def _build_block_info_record(cpu, type_byte, block_number):
     """Build the 78-byte block-info response record.
 
     Returns the record bytes or ``None`` if no such block is loaded.
+
+    PLCSIM ground truth (plcsim-selective-download.pcap) shows the 78-byte
+    record is built directly from the raw MC7 load-memory header that STEP 7
+    sent in its Download-Block Ack-Data PDU, using the slice formula:
+
+        CONST_PREFIX(8) + mc7_raw[6:42] + zeros(22) + mc7_raw[78:90]
+
+    where CONST_PREFIX = 01 00 00 4a 12 00 70 70 and mc7_raw is the first
+    90 bytes of the block's load-memory payload as STEP 7 sent it.
+
+    When the raw snapshot is present (``_quacks7_block_info_raw``), this
+    formula is used byte-for-byte — timestamps, checksum, and all size fields
+    are echoed from the original download, so STEP 7's post-download
+    block-info verify passes and error 0294:23 is suppressed.
+
+    When the snapshot is absent (old path / pre-stamp blocks), a best-effort
+    synthetic record is returned so at least a non-error response is sent.
     """
     block = _find_block(cpu, type_byte, block_number)
     if block is None:
         return None
-    # Some blocks expose getMnemonics / getBlockInfo; for the wire format
-    # we only need length estimates. Pull what we can and fall back to
-    # 0 — Simatic Manager tolerates zero-length metadata.
-    mc7_length = _safe_len(getattr(block, "insns", None)) * 4
-    load_memory_length = max(mc7_length + 36, 36)
+
+    raw = getattr(block, "_quacks7_block_info_raw", None)
+    if raw is not None and len(raw) >= _BLOCK_INFO_RAW_MIN_LEN:
+        # Byte-exact reconstruction from the raw MC7 header (PLCSIM formula).
+        return (_BLOCK_INFO_CONST_PREFIX      # bytes [0:8]
+                + raw[6:42]                   # bytes [8:44]  (36 bytes)
+                + bytes(22)                   # bytes [44:66] (zero padding)
+                + raw[78:90])                 # bytes [66:78] (12 bytes: 0100+chksum+zeros)
+
+    # Fallback: no raw snapshot — build from declared/estimated lengths.
+    declared_mc7 = getattr(block, "_quacks7_mc7_length", None)
+    if declared_mc7 is not None:
+        mc7_length = declared_mc7
+    else:
+        mc7_length = _safe_len(getattr(block, "insns", None)) * 4
 
     rec = bytearray(BLOCK_INFO_RECORD_SIZE)
-    # byte  0     : block type byte (binary form)
-    rec[0] = type_byte
-    # bytes 1-2   : block number (big-endian)
-    rec[1:3] = struct.pack(">H", block_number & 0xFFFF)
-    # byte  3     : language byte (AWL for code, DB for data)
-    rec[3] = LANG_DB if type_byte == BLOCK_TYPE_DB else LANG_AWL
-    # byte  4     : block flags
-    rec[4] = BLOCK_FLAGS_LINKED
-    # bytes 5-8   : MC7 length (big-endian u32)
-    rec[5:9] = struct.pack(">I", mc7_length & 0xFFFFFFFF)
-    # bytes 9-12  : load memory length (big-endian u32)
-    rec[9:13] = struct.pack(">I", load_memory_length & 0xFFFFFFFF)
-    # byte  13    : security level
-    rec[13] = BLOCK_SECURITY_NONE
-    # bytes 14-19 : code timestamp (S7 "DATE_AND_TIME" 6-byte BCD form —
-    #                zero = epoch in Wireshark)
-    # bytes 20-25 : interface timestamp
-    # remainder   : author, family, version byte, checksum — left zero
+    rec[0:8] = _BLOCK_INFO_CONST_PREFIX
+    rec[9]   = 0x01
+    rec[10]  = _BLOCK_INFO_FLAG_MAP.get(type_byte, 0x01)
+    rec[11]  = _BLOCK_INFO_TYPE_MAP.get(type_byte, type_byte)
+    rec[12:14] = struct.pack(">H", block_number & 0xFFFF)
+    rec[16:18] = struct.pack(">H", mc7_length & 0xFFFF)
+    # bytes [66:68] = 0x0100 marker
+    rec[66] = 0x01
+    rec[67] = 0x00
     return bytes(rec)
 
 
@@ -405,6 +508,75 @@ def encode_info_request(pdu_ref, type_byte, block_number, sequence=0):
     return header + param_bytes + data_bytes
 
 
+def decode_block_info_request(request_pdu):
+    """Parse a subfunction 0x03 (Block Info, MC7 codes) request.
+
+    Returns (header, sub_header, type_byte, block_number, filesystem).
+    ``filesystem`` is the raw ASCII byte (b'A', b'B', or b'P').
+    """
+    header, param_bytes, data_bytes = s7header.split(request_pdu)
+    if header.msg_type != s7header.S7_TYPE_USERDATA:
+        raise BlockListError(
+            "Block-info-mc7 expects Userdata msg_type, got 0x%02X"
+            % header.msg_type)
+    sub = userdata.decode(param_bytes)
+    if sub.function_group != BLOCK_LIST_FG:
+        raise BlockListError(
+            "Block-info-mc7 wrong function group: 0x%02X"
+            % sub.function_group)
+    if sub.subfunction != BLOCK_LIST_SUBFUNC_BLOCK_INFO:
+        raise BlockListError(
+            "Block-info-mc7 wrong subfunction: 0x%02X" % sub.subfunction)
+    if sub.method != userdata.METHOD_REQUEST:
+        raise BlockListError(
+            "Block-info-mc7 method must be request, got 0x%02X"
+            % sub.method)
+
+    _rc, _tr, payload = _decode_data_section(data_bytes)
+    if len(payload) != 8:
+        raise BlockListError(
+            "Block-info-mc7 payload must be 8 bytes, got %d" % len(payload))
+    # payload[0:2] = ASCII MC7 type code (e.g. b"0E" for FB)
+    # payload[2:7] = ASCII decimal block number, zero-padded left
+    # payload[7]   = filesystem byte (b'A', b'B', or b'P')
+    ascii_code = bytes(payload[0:2])
+    if ascii_code not in MC7_ASCII_TYPE_MAP:
+        raise BlockListError(
+            "Block-info-mc7 unknown ASCII type: %r" % ascii_code)
+    type_byte = MC7_ASCII_TYPE_MAP[ascii_code]
+    number_ascii = bytes(payload[2:7])
+    try:
+        block_number = int(number_ascii.decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        raise BlockListError(
+            "Block-info-mc7 bad ASCII block number: %r" % number_ascii)
+    filesystem = bytes(payload[7:8])
+    return header, sub, type_byte, block_number, filesystem
+
+
+def encode_block_info_request(pdu_ref, type_byte, block_number,
+                               filesystem=b"B", sequence=0):
+    """Build a subfunction 0x03 (Block Info, MC7 codes) request.
+
+    Used by test helpers; mirrors what real STEP 7 sends between downloads.
+    """
+    sub = userdata.build_request_subheader(
+        function_group=BLOCK_LIST_FG,
+        subfunction=BLOCK_LIST_SUBFUNC_BLOCK_INFO,
+        sequence=sequence)
+    param_bytes = userdata.encode(sub)
+    ascii_type = TYPE_MC7_ASCII_MAP[type_byte]
+    ascii_num = ("%05d" % (block_number & 0xFFFF)).encode("ascii")
+    payload = ascii_type + ascii_num + filesystem
+    data_bytes = _encode_data_section(payload)
+    header = s7header.encode_job(
+        pdu_ref=pdu_ref,
+        param_length=len(param_bytes),
+        data_length=len(data_bytes),
+        msg_type=s7header.S7_TYPE_USERDATA)
+    return header + param_bytes + data_bytes
+
+
 # ---------------------------------------------------------------------
 # Response encoders
 # ---------------------------------------------------------------------
@@ -466,10 +638,42 @@ def handle_info(session, request_pdu, cpu):
             subfunction=BLOCK_LIST_SUBFUNC_INFO,
             sequence=sub.sequence,
             return_code=RETURN_CODE_ITEM_NOT_AVAILABLE,
-            error_code=0xD401)
+            error_code=0xD209)
 
     return encode_list_response(
         pdu_ref=header.pdu_ref,
         payload_bytes=record,
         subfunction=BLOCK_LIST_SUBFUNC_INFO,
+        sequence=sub.sequence)
+
+
+def handle_block_info(session, request_pdu, cpu):
+    """Subfunction 0x03 dispatcher (Block Info, MC7 codes).
+
+    STEP 7 sends this between block downloads to query each block's
+    metadata.  Leaving it unanswered causes a ~72 s timeout per block.
+    Returns the 78-byte info record for a known block, or the standard
+    "item not available" error for an unknown block — never None.
+    """
+    header, sub, type_byte, block_number, _fs = decode_block_info_request(
+        request_pdu)
+    session.touch()
+
+    record = None
+    if cpu is not None:
+        record = _build_block_info_record(cpu, type_byte, block_number)
+
+    if record is None:
+        return encode_list_response(
+            pdu_ref=header.pdu_ref,
+            payload_bytes=b"",
+            subfunction=BLOCK_LIST_SUBFUNC_BLOCK_INFO,
+            sequence=sub.sequence,
+            return_code=RETURN_CODE_ITEM_NOT_AVAILABLE,
+            error_code=0xD209)
+
+    return encode_list_response(
+        pdu_ref=header.pdu_ref,
+        payload_bytes=record,
+        subfunction=BLOCK_LIST_SUBFUNC_BLOCK_INFO,
         sequence=sub.sequence)

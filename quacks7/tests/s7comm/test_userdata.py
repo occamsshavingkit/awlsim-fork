@@ -15,6 +15,7 @@ from quacks7.s7comm.userdata import (
     MTYPE_RESPONSE,
     SUBFUNC_READ_SZL,
     USERDATA_PARAM_MARKER,
+    USERDATA_PARAM_SHORT,
     USERDATA_SUBHEADER_SIZE,
     UserdataError,
     UserdataSubHeader,
@@ -141,11 +142,29 @@ class UserdataDecodeTest(unittest.TestCase):
         with self.assertRaises(UserdataError):
             decode(bytes(bad))
 
-    def test_decode_wrong_param_length(self):
+    def test_decode_short_form_step7(self):
+        # STEP 7 / SIMATIC Manager sends plen=0x04 (short form, 8 bytes).
+        # Captured from real STEP 7: param = 0001120411440100
+        step7_param = bytes.fromhex("0001120411440100")
+        sub = decode(step7_param)
+        self.assertEqual(sub.method, METHOD_REQUEST)
+        self.assertEqual(sub.method_type, MTYPE_REQUEST)
+        self.assertEqual(sub.function_group, FG_CPU_FUNCTIONS)
+        self.assertEqual(sub.subfunction, SUBFUNC_READ_SZL)
+        self.assertEqual(sub.sequence, 0)
+        self.assertEqual(sub.error_code, 0)
+
+    def test_decode_short_form_too_short(self):
+        # Short-form marker + plen but truncated payload.
+        with self.assertRaises(UserdataError):
+            decode(bytes([0x00, 0x01, 0x12, USERDATA_PARAM_SHORT, 0x11]))
+
+    def test_decode_unsupported_param_length(self):
+        # A plen that is neither 0x04 nor 0x08 must raise.
         bad = bytearray(encode(build_request_subheader(
             function_group=FG_CPU_FUNCTIONS,
             subfunction=SUBFUNC_READ_SZL)))
-        bad[3] = 0x04  # short-form, unsupported in v1
+        bad[3] = 0x06  # not a known form
         with self.assertRaises(UserdataError):
             decode(bytes(bad))
 

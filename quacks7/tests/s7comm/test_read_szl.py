@@ -92,27 +92,25 @@ class Szl0011RecordTest(unittest.TestCase):
         self.assertEqual(len(rec), SZL_0011_RECORD_SIZE)
 
     def test_record_index_is_first_two_bytes(self):
+        # idx=0x0006 removed (not returned by real CPUs or PLCSIM); use idx=0x0007.
         cfg = FakeCpuConfig()
-        rec = build_0011_record(cfg, 0x0006)
-        self.assertEqual(rec[:2], b"\x00\x06")
+        rec = build_0011_record(cfg, 0x0007)
+        self.assertEqual(rec[:2], b"\x00\x07")
 
-    def test_mlfb_contains_order_number(self):
+    def test_mlfb_is_plcsim_verbatim(self):
+        # Identity is static; config order_number is ignored.
+        # PLCSIM MLFB = "6ES7 841-0CC05-0YA5 "
         cfg = FakeCpuConfig(order_number="6ES7 416-3ER05-0AB0")
         rec = build_0011_record(cfg, 0x0001)
         mlfb = rec[2:2 + MLFB_SIZE]
-        self.assertTrue(mlfb.startswith(b"6ES7 416-3ER05-0AB0"))
+        self.assertTrue(mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")))
 
-    def test_mlfb_padded_with_zeros(self):
+    def test_mlfb_is_always_plcsim_regardless_of_config(self):
+        # Short config values do NOT appear; static PLCSIM bytes are returned.
         cfg = FakeCpuConfig(order_number="SHORT")
         rec = build_0011_record(cfg, 0x0001)
         mlfb = rec[2:2 + MLFB_SIZE]
-        self.assertEqual(mlfb, b"SHORT" + b"\x00" * (MLFB_SIZE - len("SHORT")))
-
-    def test_mlfb_truncated_if_too_long(self):
-        cfg = FakeCpuConfig(order_number="A" * 30)
-        rec = build_0011_record(cfg, 0x0001)
-        mlfb = rec[2:2 + MLFB_SIZE]
-        self.assertEqual(mlfb, b"A" * MLFB_SIZE)
+        self.assertTrue(mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")))
 
     def test_default_order_number_when_unset(self):
         cfg = FakeCpuConfig()
@@ -120,30 +118,37 @@ class Szl0011RecordTest(unittest.TestCase):
         mlfb = rec[2:2 + MLFB_SIZE]
         self.assertTrue(mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")))
 
-    def test_firmware_version_encoded(self):
+    def test_firmware_version_is_plcsim_verbatim(self):
+        # Identity is static; config firmware_version is ignored.
+        # PLCSIM idx=0x0007: Ausbg1=0x5605, Ausbg2=0x0408
         cfg = FakeCpuConfig(firmware_version="V2.5.1")
-        rec = build_0011_record(cfg, 0x0006)
+        rec = build_0011_record(cfg, 0x0007)
         ausbg1 = struct.unpack(">H", rec[24:26])[0]
         ausbg2 = struct.unpack(">H", rec[26:28])[0]
-        self.assertEqual(ausbg1, (ord('V') << 8) | 2)
-        self.assertEqual(ausbg2, (5 << 8) | 1)
+        self.assertEqual(ausbg1, 0x5605)
+        self.assertEqual(ausbg2, 0x0408)
 
-    def test_index_0007_blanks_mlfb(self):
-        cfg = FakeCpuConfig(order_number="NOT USED", firmware_version="V1.0.0")
+    def test_index_0007_mlfb_is_plcsim_verbatim(self):
+        # PLCSIM: idx=0x0007 MLFB = "6ES7 841-0CC05-0YA5 "
+        cfg = FakeCpuConfig(order_number="6ES7 416-3ES07-0AB0",
+                            firmware_version="V1.0.0")
         rec = build_0011_record(cfg, 0x0007)
-        self.assertEqual(rec[2:2 + MLFB_SIZE], b"\x00" * MLFB_SIZE)
+        mlfb = rec[2:2 + MLFB_SIZE]
+        self.assertTrue(mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")))
 
     def test_unknown_index_returns_none(self):
         cfg = FakeCpuConfig()
         self.assertIsNone(build_0011_record(cfg, 0x0099))
 
-    def test_malformed_firmware_falls_back(self):
+    def test_malformed_firmware_no_effect_on_static_record(self):
+        # Config values don't affect static records; Ausbg1=0x5605 always.
         cfg = FakeCpuConfig(firmware_version="not-a-version")
-        rec = build_0011_record(cfg, 0x0006)
+        rec = build_0011_record(cfg, 0x0007)
         ausbg1 = struct.unpack(">H", rec[24:26])[0]
         ausbg2 = struct.unpack(">H", rec[26:28])[0]
-        self.assertEqual(ausbg1, (ord('V') << 8) | 1)
-        self.assertEqual(ausbg2, 0)
+        # Static PLCSIM bytes: Ausbg1=0x5605, Ausbg2=0x0408 always
+        self.assertEqual(ausbg1, 0x5605)
+        self.assertEqual(ausbg2, 0x0408)
 
 
 class ReadSzlRequestTest(unittest.TestCase):
@@ -285,9 +290,9 @@ class ReadSzlHandleTest(unittest.TestCase):
         self.assertEqual(n_dr, 1)
         record = payload[8:8 + SZL_0011_RECORD_SIZE]
         self.assertEqual(len(record), SZL_0011_RECORD_SIZE)
-        # MLFB carries the order number.
+        # MLFB is PLCSIM verbatim (config order_number ignored)
         mlfb = record[2:2 + MLFB_SIZE]
-        self.assertTrue(mlfb.startswith(b"6ES7 416-3ER05-0AB0"))
+        self.assertTrue(mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")))
 
     def test_handle_touches_session(self):
         sess, cat = self._fresh()

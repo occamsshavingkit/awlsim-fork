@@ -68,19 +68,31 @@ _TAG_ACTION = {
     PI_MEMORY_RESET: "memory_reset",
 }
 
+# BUG #2 fix: STEP 7 PI-service (_INSE/_DELE) block identifiers use the
+# same MC7 block-type codes as download filenames (08=OB, 0A=DB, 0C=FC,
+# 0E=FB).  The existing "0A/0B/0D/0F/11" entries use the block-list
+# subfunction codes sent by python-snap7 test helpers; both sets are kept
+# so real STEP 7 and test helpers both work.
 _DELETE_TYPE_MAP = {
-    b"0A": BlockInfo.TYPE_OB,
-    b"0B": BlockInfo.TYPE_DB,
-    b"0D": BlockInfo.TYPE_FC,
-    b"0F": BlockInfo.TYPE_FB,
+    b"08": BlockInfo.TYPE_OB,   # OB — STEP 7 MC7 type code
+    b"0A": BlockInfo.TYPE_OB,   # OB — block-list / test-helper code
+    b"0B": BlockInfo.TYPE_DB,   # DB — block-list / test-helper code
+    b"0C": BlockInfo.TYPE_FC,   # FC — STEP 7 MC7 type code
+    b"0D": BlockInfo.TYPE_FC,   # FC — block-list / test-helper code
+    b"0E": BlockInfo.TYPE_FB,   # FB — STEP 7 MC7 type code
+    b"0F": BlockInfo.TYPE_FB,   # FB — block-list / test-helper code
 }
 
 _INSERT_TYPE_MAP = {
-    b"0A": BlockInfo.TYPE_OB,
-    b"0B": BlockInfo.TYPE_DB,
-    b"0D": BlockInfo.TYPE_FC,
-    b"0F": BlockInfo.TYPE_FB,
-    b"11": BlockInfo.TYPE_UDT,
+    b"08": BlockInfo.TYPE_OB,   # OB — STEP 7 MC7 type code
+    b"0A": BlockInfo.TYPE_OB,   # OB — block-list / test-helper code
+    b"0B": BlockInfo.TYPE_DB,   # DB — block-list / test-helper code
+    b"0C": BlockInfo.TYPE_FC,   # FC — STEP 7 MC7 type code
+    b"0D": BlockInfo.TYPE_FC,   # FC — block-list / test-helper code
+    b"0E": BlockInfo.TYPE_FB,   # FB — STEP 7 MC7 type code
+    b"0F": BlockInfo.TYPE_FB,   # FB — block-list / test-helper code
+    b"11": BlockInfo.TYPE_UDT,  # UDT — block-list / test-helper code
+    b"12": BlockInfo.TYPE_UDT,  # UDT — STEP 7 MC7 type code
 }
 
 _PENDING_TO_BLOCK_INFO_TYPE = {
@@ -90,6 +102,12 @@ _PENDING_TO_BLOCK_INFO_TYPE = {
     block_download.BLOCK_TYPE_FB: BlockInfo.TYPE_FB,
     block_download.BLOCK_TYPE_UDT: BlockInfo.TYPE_UDT,
 }
+
+# SDB is not in BlockInfo (no TYPE_SDB constant).  In STEP 7 _INSE PI-service
+# blocks the SDB type code is "0B" which maps to BlockInfo.TYPE_DB in
+# _INSERT_TYPE_MAP — the same code STEP 7 uses for SDB download filenames.
+# A separate lookup is used to detect this case.
+_SDB_PENDING_KEY_BLOCK_TYPE = block_download.BLOCK_TYPE_SDB
 
 _BLOCK_INFO_TO_PENDING_TYPE = dict(
     (value, key) for key, value in _PENDING_TO_BLOCK_INFO_TYPE.items())
@@ -182,19 +200,22 @@ class PlcRunController(object):
     STATE_STOP = "stop"
     STATE_MEMRESET = "memreset"
 
-    __slots__ = ("state", "cpu")
+    __slots__ = ("state", "cpu", "_pending_rebuild")
 
     def __init__(self, state=STATE_RUN, cpu=None):
         self.state = state
         self.cpu = cpu
+        self._pending_rebuild = False
 
     def stop(self):
         self.state = self.STATE_STOP
 
     def warm_start(self):
+        self._rebuild_cpu_if_pending()
         self.state = self.STATE_RUN
 
     def cold_start(self):
+        self._rebuild_cpu_if_pending()
         self.state = self.STATE_RUN
 
     def memory_reset(self):
@@ -209,6 +230,21 @@ class PlcRunController(object):
 
     def can_activate_at_scan_boundary(self, targets, cpu):
         return False
+
+    @property
+    def has_pending_rebuild(self):
+        return self._pending_rebuild
+
+    def mark_rebuild_pending(self):
+        self._pending_rebuild = True
+
+    def _rebuild_cpu_if_pending(self):
+        if not self._pending_rebuild:
+            return
+        build = getattr(self.cpu, "build", None)
+        if build is not None:
+            build()
+        self._pending_rebuild = False
 
 
 # ---------------------------------------------------------------------------
@@ -296,12 +332,17 @@ def encode_control_request(pdu_ref, pi_service):
 
 
 def encode_control_response(pdu_ref):
-    """Ack-Data response for PLC Control. Spec says a 1-byte param of
-    0x00 follows the function byte; Wireshark and real CPUs both emit
-    an empty param block, so we do the same.
+    """Ack-Data response for PLC Control (_INSE, _DELE, etc.).
+
+    PLCSIM ground truth (plcsim-selective-download.pcap proxy log):
+      param_len=1, data_len=0, errclass=0, errcode=0, param = 0x28
+
+    The 0x28 function-code byte must be echoed in the param section.
+    An empty param (param_len=0) causes STEP 7 to treat the response
+    as malformed and roll back the block with error 0294:23.
     """
-    header = s7header.encode_ack_data(pdu_ref, 0, 0)
-    return header
+    header = s7header.encode_ack_data(pdu_ref, 1, 0)
+    return header + bytes([CONTROL_FUNCTION])
 
 
 def encode_control_error_response(pdu_ref, error_class=S7_ERROR_CLASS_APP,
@@ -629,12 +670,24 @@ def _db_download_filenames(block_number, filesystem):
 
 
 def _pending_download_filenames(block_type, block_number, filesystem):
-    type_code = block_list.TYPE_ASCII_MAP.get(block_type)
-    if type_code is None:
-        return ()
+    # Collect all ASCII type codes that resolve to this block_type from both
+    # the canonical block-list map and the STEP 7 download-filename map so
+    # that filenames using either namespace (e.g. "0D" vs "0C" for FC) are
+    # accepted.
     number = ("%05d" % block_number).encode("ascii")
-    base = type_code + number + filesystem
-    return (base, b"_" + base)
+    filenames = []
+    seen = set()
+    canonical = block_list.TYPE_ASCII_MAP.get(block_type)
+    if canonical is not None:
+        seen.add(canonical)
+        base = canonical + number + filesystem
+        filenames.extend((base, b"_" + base))
+    for code, bt in block_download.DOWNLOAD_FILENAME_TYPE_MAP.items():
+        if bt == block_type and code not in seen:
+            seen.add(code)
+            base = code + number + filesystem
+            filenames.extend((base, b"_" + base))
+    return tuple(filenames)
 
 
 def _activate_pending_code_download(
@@ -694,6 +747,45 @@ def _pending_key_for_identifier(session, identifier):
         pending_type, identifier.block_number)
 
 
+def _collect_sdb_insert_keys(session, identifiers):
+    """Return the pending-activation keys for all-SDB _INSE identifiers.
+
+    STEP 7 uses block-info code "0B" for both DB (in the block-info
+    subfunction) and SDB (in download filenames and _INSE PI-service
+    blocks).  When all identifiers resolve to staged SDB activations
+    (block_type == BLOCK_TYPE_SDB), return the set of activation keys
+    so the caller can clear them.  Returns None if any identifier does
+    not match a staged SDB activation.
+    """
+    keys = []
+    for identifier in identifiers:
+        # _INSERT_TYPE_MAP[b"0B"] == BlockInfo.TYPE_DB — same wire code
+        # that STEP 7 uses for SDB _INSE.  Accept TYPE_DB identifiers
+        # whose pending activation is actually an SDB block.
+        if identifier.block_type != BlockInfo.TYPE_DB:
+            return None
+        sdb_key = session.pending_activation_key(
+            _SDB_PENDING_KEY_BLOCK_TYPE, identifier.block_number)
+        # Check pending_download first (in-flight SDB activation).
+        pending = session.pending_download
+        if (pending is not None
+                and pending.block_type == _SDB_PENDING_KEY_BLOCK_TYPE
+                and pending.block_number == identifier.block_number):
+            staged = pending.pending_activation_state
+            if staged is None:
+                return None
+        else:
+            staged = session.pending_activations.get(sdb_key)
+        if staged is None:
+            return None
+        if staged.block_type != _SDB_PENDING_KEY_BLOCK_TYPE:
+            return None
+        if staged.deadline is not None and time.monotonic() > staged.deadline:
+            return None
+        keys.append(sdb_key)
+    return keys if keys else None
+
+
 def _collect_insert_activation_targets(session, identifiers):
     targets = []
     for identifier in identifiers:
@@ -714,6 +806,40 @@ def _collect_insert_activation_targets(session, identifiers):
         else:
             staged = session.pending_activations.get(key)
         if staged is None:
+            # STEP 7 DB disambiguation: STEP 7 uses MC7 type code "0A" for DB
+            # in both download filenames and _INSE PI-service block identifiers.
+            # _INSERT_TYPE_MAP maps "0A" to TYPE_OB (for test-helper
+            # compatibility), which means a real STEP 7 DB _INSE arrives here
+            # as identifier.block_type == TYPE_OB but resolves to an OB key
+            # that has no staged activation.  When that lookup misses and the
+            # identifier resolved from the OB namespace, check whether there is
+            # a staged DB activation for the same block number — that is the
+            # STEP 7 DB case.
+            if identifier.block_type == BlockInfo.TYPE_OB:
+                db_key = session.pending_activation_key(
+                    block_download.BLOCK_TYPE_DB, identifier.block_number)
+                db_staged = session.pending_activations.get(db_key)
+                if db_staged is not None:
+                    # Re-evaluate with the DB key and a synthetic DB identifier.
+                    db_identifier = PlcControlBlockIdentifier(
+                        BlockInfo.TYPE_DB,
+                        identifier.block_number,
+                        identifier.filesystem)
+                    if not _staged_activation_matches_identifier(
+                            db_staged, db_identifier):
+                        return None
+                    if (db_staged.deadline is not None
+                            and time.monotonic() > db_staged.deadline):
+                        return None
+                    if _db_image_from_staged_activation(db_staged) is None:
+                        return None
+                    LOG.warning(
+                        "live_block_download_inse_0A_remapped_to_DB "
+                        "block_number=%d (STEP 7 MC7 namespace: 0A=DB)",
+                        identifier.block_number)
+                    targets.append(
+                        _ActivationTarget(db_identifier, db_staged, db_key))
+                    continue
             return None
         if not _staged_activation_matches_identifier(staged, identifier):
             return None
@@ -784,6 +910,26 @@ def _targets_need_scan_boundary(cpu, targets):
         if _live_block_exists(cpu, block_type, block_number):
             return True
     return False
+
+
+def _targets_can_defer_rebuild(controller, targets):
+    if getattr(controller, "is_running", False):
+        return False
+    if getattr(controller, "mark_rebuild_pending", None) is None:
+        return False
+    return all(_target_can_defer_rebuild(target) for target in targets)
+
+
+def _target_can_defer_rebuild(target):
+    if target.identifier.block_type == BlockInfo.TYPE_DB:
+        return True
+    return target.identifier.block_type in _CODE_BLOCK_INFO_TYPES
+
+
+def _mark_rebuild_pending(controller):
+    mark = getattr(controller, "mark_rebuild_pending", None)
+    if mark is not None:
+        mark()
 
 
 def _run_target_interface_is_safe(cpu, shadow_cpu, target):
@@ -973,18 +1119,36 @@ def _targets_have_unavailable_replacement_snapshot(cpu, targets):
     return False
 
 
-def _build_activation_shadow(cpu, targets):
+def _build_activation_shadow(
+        cpu, targets, include_existing=True, allow_partial=False):
     sim = AwlSim()
     sim.reset()
     shadow_cpu = sim.getCPU()
     target_keys = set((target.identifier.block_type,
                        target.identifier.block_number)
                       for target in targets)
-    _seed_shadow_live_blocks(shadow_cpu, cpu, target_keys)
+    if include_existing:
+        _seed_shadow_live_blocks(shadow_cpu, cpu, target_keys)
     for target in targets:
         _add_staged_activation_to_shadow(shadow_cpu, target, cpu)
-    shadow_cpu.build()
+    try:
+        shadow_cpu.build()
+    except Exception:
+        if not allow_partial:
+            raise
+        _require_partial_shadow_targets(shadow_cpu, targets)
     return shadow_cpu
+
+
+def _require_partial_shadow_targets(shadow_cpu, targets):
+    for target in targets:
+        identifier = target.identifier
+        if identifier.block_type == BlockInfo.TYPE_DB:
+            continue
+        if _get_live_block(
+                shadow_cpu, identifier.block_type,
+                identifier.block_number) is None:
+            raise PlcControlError("Partial shadow target block missing")
 
 
 def _seed_shadow_live_blocks(shadow_cpu, source_cpu, target_keys):
@@ -1041,7 +1205,8 @@ def _db_is_instance(db):
         return bool(getattr(db, "codeBlock", None))
 
 
-def _commit_activation_targets(cpu, targets, shadow_cpu):
+def _commit_activation_targets(
+        cpu, targets, shadow_cpu, rebind_parameters=True):
     if cpu is None:
         return False
     targets = tuple(targets)
@@ -1065,15 +1230,42 @@ def _commit_activation_targets(cpu, targets, shadow_cpu):
                 shadow_cpu, identifier.block_type, identifier.block_number)
             if new_block is None:
                 raise PlcControlError("Shadow target block missing")
+            staged = getattr(target, "staged", None)
+            _stamp_download_metadata(new_block, staged)
             committed.append(key)
             _add_live_target(cpu, identifier.block_type, new_block)
-        _rebind_activation_call_parameters(cpu, committed, param_snapshots)
+            # Stamp live clone too; _add_live_target may clone without metadata.
+            _stamp_download_metadata(
+                _get_live_block(
+                    cpu, identifier.block_type, identifier.block_number),
+                staged)
+        if rebind_parameters:
+            _rebind_activation_call_parameters(cpu, committed, param_snapshots)
     except Exception:
         LOG.exception("live_block_download_activation_commit_failed")
         _restore_parameter_bindings(param_snapshots)
         _rollback_activation_commit(cpu, snapshots, committed)
         return False
     return True
+
+
+def _stamp_download_metadata(block, staged):
+    if block is None or staged is None:
+        return
+    # Stamp declared download lengths onto the block object so that
+    # block-info readback (subfunction 0x03) can echo the lengths that
+    # STEP 7 declared in the Request-Download (0x1A). Without this,
+    # block_list._build_block_info_record estimates lengths from the loaded
+    # NOP-stub insns, which do not match the declared lengths.
+    declared_mc7 = getattr(staged, "expected_mc7_length", None)
+    declared_load = getattr(staged, "expected_load_memory_length", None)
+    if declared_mc7 is not None:
+        block._quacks7_mc7_length = declared_mc7
+    if declared_load is not None:
+        block._quacks7_load_memory_length = declared_load
+    raw_hdr = getattr(staged, "block_info_header_raw", None)
+    if raw_hdr is not None:
+        block._quacks7_block_info_raw = raw_hdr
 
 
 def _activation_commit_order(targets):
@@ -1527,6 +1719,50 @@ def _write_db_image(db, image):
     memory.getDataBytes()[:len(data)] = data
 
 
+def _log_inse_reject(session, identifiers, reason, pending_out=None):
+    """Log a reject-log record for an _INSE that has no matching staged
+    activation, then clear the download exchange.
+
+    Never raises — fail-open.
+    """
+    try:
+        from quacks7.mc7.reject_log import record_reject, STAGE_INSERT_REJECTED
+        pending = session.pending_download
+        if pending is not None:
+            record_reject(
+                block_type=pending.block_type,
+                block_number=pending.block_number,
+                stage=STAGE_INSERT_REJECTED,
+                arrived_bytes=bytes(pending.arrived_bytes)
+                if pending.arrived_bytes else b"",
+                load_memory_length=pending.expected_load_memory_length,
+                mc7_length=pending.expected_mc7_length,
+            )
+        else:
+            # Staged in pending_activations, not pending_download.
+            for identifier in (identifiers or ()):
+                pending_type = _BLOCK_INFO_TO_PENDING_TYPE.get(
+                    identifier.block_type)
+                if pending_type is None:
+                    continue
+                key = session.pending_activation_key(
+                    pending_type, identifier.block_number)
+                staged = session.pending_activations.get(key)
+                if staged is not None:
+                    record_reject(
+                        block_type=staged.block_type,
+                        block_number=staged.block_number,
+                        stage=STAGE_INSERT_REJECTED,
+                        arrived_bytes=bytes(staged.decoded_data_bytes)
+                        if staged.decoded_data_bytes else b"",
+                        load_memory_length=staged.expected_load_memory_length,
+                        mc7_length=staged.expected_mc7_length,
+                    )
+    except Exception:
+        LOG.debug("_log_inse_reject failed (non-fatal)", exc_info=True)
+    block_download.clear_download_exchange(session, pending_out, reason)
+
+
 def handle_control(
         session, request_pdu, controller, allow_live_block_download=False,
         pending_out=None):
@@ -1563,26 +1799,41 @@ def handle_control(
         return encode_control_error_response(header.pdu_ref)
     session.touch()
     if request == PI_DELETE:
+        # _DELE = "clear load memory" (the two-phase STEP 7 download commit).
+        # PLCSIM always acks success (param=0x28, no error) regardless of
+        # whether the block is present on the CPU — _DELE is not a CPU-block
+        # deletion; it is STEP 7 telling the PLC "I'm done with load memory".
+        # Returning 0x810a ("object does not exist") here caused 0294:23
+        # because STEP 7 read it as "block not activated" and rolled back.
+        # Best-effort attempt to remove from CPU; ignore the result.
         block_infos = [identifier.to_block_info()
                        for identifier in request.block_identifiers]
         if hasattr(controller, "delete_blocks"):
-            missing_block = bool(controller.delete_blocks(block_infos))
+            controller.delete_blocks(block_infos)
         elif hasattr(controller, "removeBlock"):
-            missing_block = _remove_blocks_from_cpu(controller, block_infos)
+            _remove_blocks_from_cpu(controller, block_infos)
         else:
-            missing_block = _remove_blocks_from_cpu(
+            _remove_blocks_from_cpu(
                 getattr(controller, "cpu", None), block_infos)
-        if missing_block:
-            return encode_control_error_response(
-                header.pdu_ref,
-                error_code=S7_ERROR_CODE_OBJECT_DOES_NOT_EXIST)
     elif request == PI_INSERT:
         identifiers = request.block_identifiers
         cpu = getattr(controller, "cpu", None)
+        # SDB activation is a no-op: accept, log, and clear staged state.
+        sdb_keys = _collect_sdb_insert_keys(session, identifiers)
+        if sdb_keys is not None:
+            for sdb_key in sdb_keys:
+                session.pending_activations.pop(sdb_key, None)
+            block_download.clear_download_exchange(session, pending_out)
+            LOG.warning(
+                "live_sdb_insert_accepted peer=%r blocks=%d "
+                "(SDB hardware config stored but not applied)",
+                session.peer_address, len(sdb_keys))
+            return encode_control_response(header.pdu_ref)
         targets = _collect_insert_activation_targets(session, identifiers)
         if not targets:
-            block_download.clear_download_exchange(
-                session, pending_out, "insert_rejected")
+            _log_inse_reject(
+                session, identifiers, "insert_rejected",
+                pending_out=pending_out)
             return encode_control_error_response(header.pdu_ref)
         if _targets_have_unavailable_replacement_snapshot(cpu, targets):
             block_download.clear_download_exchange(
@@ -1600,8 +1851,12 @@ def handle_control(
                     header.pdu_ref,
                     error_class=S7_ERROR_CLASS_CPU_STATE,
                     error_code=S7_ERROR_CODE_CPU_STATE_CONFLICT)
+        defer_rebuild = _targets_can_defer_rebuild(controller, targets)
         try:
-            shadow_cpu = _build_activation_shadow(cpu, targets)
+            shadow_cpu = _build_activation_shadow(
+                cpu, targets,
+                include_existing=not defer_rebuild,
+                allow_partial=defer_rebuild)
         except Exception:
             LOG.exception("live_block_download_activation_shadow_failed")
             block_download.clear_download_exchange(
@@ -1616,10 +1871,14 @@ def handle_control(
                 header.pdu_ref,
                 error_class=S7_ERROR_CLASS_CPU_STATE,
                 error_code=S7_ERROR_CODE_CPU_STATE_CONFLICT)
-        if not _commit_activation_targets(cpu, targets, shadow_cpu):
+        if not _commit_activation_targets(
+                cpu, targets, shadow_cpu,
+                rebind_parameters=not defer_rebuild):
             block_download.clear_download_exchange(
                 session, pending_out, "insert_commit_failed")
             return encode_control_error_response(header.pdu_ref)
+        if defer_rebuild:
+            _mark_rebuild_pending(controller)
         LOG.warning(
             "live_block_download_activated peer=%r blocks=%d",
             session.peer_address, len(targets))

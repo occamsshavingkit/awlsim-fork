@@ -20,10 +20,12 @@ S7_UNAUTHENTICATED = "unauthenticated"
 S7_READY = "ready"
 
 
-# Default advertised limits. PDU length 240 is the universally-compatible
-# default; increase once the rest of v1 is stable
-# (06_S7COMM_PROTOCOL_V1.md §Setup Communication).
-DEFAULT_PDU_LENGTH = 240
+# PDU length 480 (0x01E0) matches PLCSIM (S7-400 class).
+# 240 (0x00F0) is the S7-300 limit and was the last "S7-300 tells" divergence
+# in the Setup Communication handshake.
+# STEP 7 proposes 480 and PLCSIM grants 480; we must match.
+# Source: plcsim-selective-download.pcap proxy log b4fsw5v9x.output line 7.
+DEFAULT_PDU_LENGTH = 480
 DEFAULT_MAX_AMQ_CALLING = 1
 DEFAULT_MAX_AMQ_CALLED = 1
 
@@ -46,6 +48,12 @@ class PendingActivationState(object):
         "parsed_block",
         "awl_text",
         "parse_tree",
+        # First 90 bytes of the raw MC7 load-memory payload as received from
+        # STEP 7 in the Download-Block Ack-Data exchange.  Used by the
+        # block-info (subfunction 0x03) response to echo the exact timestamps,
+        # sizes, and checksum that STEP 7 wrote into the block header.
+        # None when the raw bytes are unavailable (legacy path).
+        "block_info_header_raw",
     )
 
     def __init__(self, block_type, block_number, filename,
@@ -53,7 +61,8 @@ class PendingActivationState(object):
                  expected_load_memory_length, observed_load_memory_length,
                  expected_mc7_length, observed_mc7_length,
                  filesystem=b"P", deadline=None,
-                 parsed_block=None, awl_text=None, parse_tree=None):
+                 parsed_block=None, awl_text=None, parse_tree=None,
+                 block_info_header_raw=None):
         self.block_type = block_type
         self.block_number = block_number
         self.filename = filename
@@ -68,6 +77,7 @@ class PendingActivationState(object):
         self.parsed_block = parsed_block
         self.awl_text = awl_text
         self.parse_tree = parse_tree
+        self.block_info_header_raw = block_info_header_raw
 
 
 class PendingDownload(object):

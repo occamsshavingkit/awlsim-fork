@@ -181,6 +181,16 @@ _MEM_BYTE_OPS = {
     0x1B: ("T", 4),   # T MD n
 }
 
+# 2-byte local-data byte load: 0x18 L LB n
+# Kept separate because the operand area name ("LB") differs from _MEM_BYTE_OPS.
+# Evidence: real corpus block daa6b17f684a (FC1, reject-log) contains 0x18 0x00
+# at offset 22 -- correctly decoded as L LB 0 once added here.
+# Note: 0x19 is DEC (decrement ACCU1 low byte), handled in _TIMER_COUNTER_OPS
+# dispatch; do NOT add 0x19 here.
+_LOCAL_BYTE_OPS = {
+    0x18: "L",   # L LB n  (load local-data byte at address n)
+}
+
 
 # ---------------------------------------------------------------------------
 # Jump instruction opcodes (4 bytes: opcode + 0x00 + signed-16-offset)
@@ -656,6 +666,12 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", mnem, f"MD {b1}"), 2
 
     # -----------------------------------------------------------------------
+    # Local-data byte load: 0x18 L LB n
+    # -----------------------------------------------------------------------
+    if b0 in _LOCAL_BYTE_OPS:
+        return DisassembledInsn(0, b"", _LOCAL_BYTE_OPS[b0], f"LB {b1}"), 2
+
+    # -----------------------------------------------------------------------
     # I/Q byte/word/dword short load/transfer: 0x4A-0x5B
     # -----------------------------------------------------------------------
     if b0 in _IQ_BYTE_OPS:
@@ -787,6 +803,10 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
             return DisassembledInsn(0, b"", "BEB", ""), 2
         if b1 == 0x2D:
             return DisassembledInsn(0, b"", "BEA", ""), 2
+        # 0x68 0x00 and other unmapped subtypes: treat as NOP 0.
+        # These appear as trailing padding in real OB/FC blocks (evidence:
+        # cfad300a reject-log corpus block, 0x68 0x00 at offset 102/106).
+        return DisassembledInsn(0, b"", "NOP", "0"), 2
 
     # -----------------------------------------------------------------------
     # Shift/rotate with count: SLW n, SRW n, etc.
@@ -1071,6 +1091,21 @@ def _decode_one(data: bytes, pos: int, length: int) -> Optional[Tuple[Disassembl
     # -----------------------------------------------------------------------
     if b0 == 0xFE:
         return _decode_fe_ar_ops(data, pos, length)
+
+    # -----------------------------------------------------------------------
+    # 0xFF 0xFF -- 2-byte block-end filler / empty-block sentinel.
+    #
+    # STEP 7 emits FF FF as the entire MC7 body when a block contains no
+    # user code (e.g. an FC or OB that has never been programmed).  It is
+    # a padding/sentinel pattern, not a callable instruction.  Treat it as
+    # NOP 0 so the AWL writer can emit a syntactically valid block.
+    #
+    # Evidence: /var/lib/quacks7/mc7-gaps/gaps.jsonl — repeated FF FF at
+    # byte_offset=0 with mc7_length=2 for real OB1/FC1 blocks;
+    # /var/lib/quacks7/mc7-gaps/ca2fd00f...mc7 confirms the full mc7=FF FF.
+    # -----------------------------------------------------------------------
+    if b0 == 0xFF and b1 == 0xFF:
+        return DisassembledInsn(0, b"", "NOP", "0"), 2
 
     # -----------------------------------------------------------------------
     # 0xFF xx -- CALL with parameters (variable-length)

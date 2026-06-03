@@ -132,7 +132,7 @@ def _stage_pending_db(session, block_number=999, raw=None, deadline=None,
 
 
 def _stage_pending_code(session, block_type, block_number=1, filesystem=b"P",
-                        deadline=None, parse_tree=None):
+                        deadline=None, parse_tree=None, awl_text=None):
     type_code = {
         block_download.BLOCK_TYPE_OB: b"0A",
         block_download.BLOCK_TYPE_FC: b"0D",
@@ -163,6 +163,7 @@ def _stage_pending_code(session, block_type, block_number=1, filesystem=b"P",
         observed_load_memory_length=76,
         expected_mc7_length=4,
         observed_mc7_length=4,
+        awl_text=awl_text,
         parse_tree=parse_tree)
     return pending
 
@@ -400,6 +401,26 @@ class PlcRunControllerTest(unittest.TestCase):
     def test_warm_start_returns_to_run(self):
         c = PlcRunController(state=PlcRunController.STATE_STOP)
         c.warm_start()
+        self.assertEqual(c.state, PlcRunController.STATE_RUN)
+
+    def test_warm_start_rebuilds_pending_deferred_activation_once(self):
+        class Cpu(object):
+
+            def __init__(self):
+                self.build_calls = 0
+
+            def build(self):
+                self.build_calls += 1
+
+        cpu = Cpu()
+        c = PlcRunController(state=PlcRunController.STATE_STOP, cpu=cpu)
+        c.mark_rebuild_pending()
+
+        c.warm_start()
+        c.warm_start()
+
+        self.assertEqual(cpu.build_calls, 1)
+        self.assertFalse(c.has_pending_rebuild)
         self.assertEqual(c.state, PlcRunController.STATE_RUN)
 
     def test_cold_start_returns_to_run(self):
@@ -754,12 +775,14 @@ class DecodeControlRequestTest(unittest.TestCase):
 
 class EncodeControlResponseTest(unittest.TestCase):
 
-    def test_response_is_empty_ack_data(self):
+    def test_response_has_0x28_param(self):
+        # PLCSIM ground truth: PI-service success ack includes param=0x28.
+        # Empty param caused STEP 7 to reject blocks with 0294:23.
         pdu = encode_control_response(pdu_ref=0x99)
         header, param, data = s7header.split(pdu)
         self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
         self.assertEqual(header.pdu_ref, 0x99)
-        self.assertEqual(param, b"")
+        self.assertEqual(param, bytes([0x28]))
         self.assertEqual(data, b"")
 
 
@@ -843,7 +866,12 @@ class HandleControlTest(unittest.TestCase):
              (BlockInfo.TYPE_FC, 3),
              (BlockInfo.TYPE_FB, 4)])
 
-    def test_delete_missing_block_reports_error_and_removes_existing_blocks(self):
+    def test_delete_missing_block_still_succeeds(self):
+        # _DELE = "clear load memory": STEP 7 signals it is done with the
+        # transfer, not requesting a CPU block removal.  PLCSIM always acks
+        # success (param=0x28, errclass=0) regardless of whether a block
+        # is absent — returning 0x810a caused STEP 7 0294:23 + rollback.
+        # Best-effort removal still runs; missing blocks are silently ignored.
         cpu = FakeDeleteCpu({
             (BlockInfo.TYPE_DB, 1),
             (BlockInfo.TYPE_DB, 2),
@@ -857,14 +885,17 @@ class HandleControlTest(unittest.TestCase):
 
         resp = _handle_control_live(self.session, pdu, controller)
 
+        # Existing blocks were attempted for removal (best effort).
         self.assertEqual(
             cpu.removed,
             [((BlockInfo.TYPE_DB, 1), False),
              ((BlockInfo.TYPE_DB, 2), False)])
         self.assertEqual(cpu.blocks, set())
-        header, _, _ = s7header.split(resp)
-        self.assertNotEqual(header.error_class, 0)
-        self.assertNotEqual(header.error_code, 0)
+        # Response is always success with 0x28 param (PLCSIM ground truth).
+        header, param, _ = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
 
     def test_insert_activates_staged_db_from_decoded_bytes(self):
         cpu = FakeActivationCpu()
@@ -1090,8 +1121,89 @@ class HandleControlTest(unittest.TestCase):
         header, param, data = s7header.split(resp)
         self.assertEqual(header.error_class, 0)
         self.assertEqual(header.error_code, 0)
-        self.assertEqual(param, b"")
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: success acks echo 0x28
         self.assertEqual(data, b"")
+
+    def test_insert_stopped_stub_download_512_blocks_keeps_commit_time_flat(self):
+        build_sizes = []
+
+        class StubParseTree(object):
+
+            def __init__(self, block_number):
+                self.block_number = block_number
+
+        class ScalingShadowCpu(FakeMultiActivationCpu):
+
+            def load(self, parse_tree, rebuild=False):
+                if rebuild:
+                    raise AssertionError("stub activation must defer rebuild")
+                self.addOB(FakeBlock(
+                    parse_tree.block_number,
+                    "stub-ob-%d" % parse_tree.block_number))
+
+            def build(self):
+                size = len(self.blocks)
+                build_sizes.append(size)
+                time.sleep(size * 0.000002)
+
+        class ScalingAwlSim(object):
+
+            def __init__(self):
+                self.cpu = ScalingShadowCpu()
+
+            def reset(self):
+                pass
+
+            def getCPU(self):
+                return self.cpu
+
+        class ScalingLiveCpu(FakeMultiActivationCpu):
+
+            def allOBs(self):
+                return [
+                    block for (block_type, _number), block
+                    in sorted(self.blocks.items())
+                    if block_type == BlockInfo.TYPE_OB
+                ]
+
+        cpu = ScalingLiveCpu()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        timings = []
+
+        with patch.object(plc_control, "AwlSim", ScalingAwlSim):
+            for block_number in range(1, 513):
+                _stage_pending_code(
+                    self.session,
+                    block_download.BLOCK_TYPE_OB,
+                    block_number=block_number,
+                    parse_tree=StubParseTree(block_number),
+                    awl_text="ORGANIZATION_BLOCK OB %d\r\n" % block_number)
+                _complete_staged_activation(self.session)
+                pdu = _insert_request(
+                    0x2000 + block_number,
+                    [_delete_id(b"0A", block_number)])
+
+                start = time.perf_counter()
+                resp = _handle_control_live(self.session, pdu, controller)
+                timings.append(time.perf_counter() - start)
+
+                header, param, data = s7header.split(resp)
+                self.assertEqual(header.error_class, 0)
+                self.assertEqual(header.error_code, 0)
+                self.assertEqual(param, bytes([0x28]))
+                self.assertEqual(data, b"")
+                self.assertIsNotNone(cpu.getOB(block_number))
+
+        self.assertEqual(set(build_sizes), {1})
+        first = max(timings[:32])
+        last = max(timings[-32:])
+        self.assertLessEqual(
+            last,
+            first + 0.004,
+            "first=%0.6f last=%0.6f build_sizes=%r"
+            % (first, last, build_sizes[:3] + build_sizes[-3:]))
+        self.assertTrue(controller.has_pending_rebuild)
 
     def test_insert_multi_pending_stop_smoke_builds_shadow_and_commits_real_code_blocks_with_live_cpu(self):
         sim = AwlSim()
@@ -1156,7 +1268,7 @@ class HandleControlTest(unittest.TestCase):
         header, param, data = s7header.split(resp)
         self.assertEqual(header.error_class, 0)
         self.assertEqual(header.error_code, 0)
-        self.assertEqual(param, b"")
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: success acks echo 0x28
         self.assertEqual(data, b"")
 
     def test_insert_stop_rebinds_committed_call_params_to_live_callee_interface(self):
@@ -1194,6 +1306,14 @@ class HandleControlTest(unittest.TestCase):
 
         resp = _handle_control_live(self.session, pdu, controller)
 
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: success acks echo 0x28
+        self.assertEqual(data, b"")
+        self.assertTrue(controller.has_pending_rebuild)
+        controller.warm_start()
+
         live_fc = cpu.getFC(1)
         live_ob = cpu.getOB(2)
         call_params = [
@@ -1207,11 +1327,6 @@ class HandleControlTest(unittest.TestCase):
             call_params[0].interfaceFieldIndex,
             live_fc.interface.getFieldByName("IN_BYTE").fieldIndex)
         self.assertTrue(call_params[0].isInbound)
-        header, param, data = s7header.split(resp)
-        self.assertEqual(header.error_class, 0)
-        self.assertEqual(header.error_code, 0)
-        self.assertEqual(param, b"")
-        self.assertEqual(data, b"")
 
     def test_insert_stop_rebinds_existing_live_caller_after_callee_only_replacement(self):
         sim = AwlSim()
@@ -1252,6 +1367,14 @@ class HandleControlTest(unittest.TestCase):
 
         resp = _handle_control_live(self.session, pdu, controller)
 
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: 0x28 on success
+        self.assertEqual(data, b"")
+        self.assertTrue(controller.has_pending_rebuild)
+        controller.warm_start()
+
         live_fc = cpu.getFC(1)
         live_ob = cpu.getOB(2)
         call_params = {
@@ -1267,11 +1390,6 @@ class HandleControlTest(unittest.TestCase):
         self.assertNotEqual(
             call_params["IN_BYTE"].interfaceFieldIndex,
             old_fc.interface.getFieldByName("IN_BYTE").fieldIndex)
-        header, param, data = s7header.split(resp)
-        self.assertEqual(header.error_class, 0)
-        self.assertEqual(header.error_code, 0)
-        self.assertEqual(param, b"")
-        self.assertEqual(data, b"")
 
     def test_insert_instance_db_before_fb_rebinds_db_to_new_live_fb(self):
         sim = AwlSim()
@@ -1321,7 +1439,7 @@ class HandleControlTest(unittest.TestCase):
         header, param, data = s7header.split(resp)
         self.assertEqual(header.error_class, 0)
         self.assertEqual(header.error_code, 0)
-        self.assertEqual(param, b"")
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: success acks echo 0x28
         self.assertEqual(data, b"")
 
     def test_insert_multi_pending_missing_id_activates_nothing(self):
@@ -1458,7 +1576,7 @@ class HandleControlTest(unittest.TestCase):
         self.assertEqual(len(controller.boundary_calls), 1)
         self.assertEqual(controller.boundary_calls[0][1], cpu)
         self.assertEqual(self.session.pending_activations, {})
-        self.assertEqual(param, b"")
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: success acks echo 0x28
         self.assertEqual(data, b"")
 
     def test_insert_rejects_code_loader_and_clears_pending(self):
@@ -1605,7 +1723,7 @@ class HandleControlTest(unittest.TestCase):
         header, param, data = s7header.split(resp)
         self.assertEqual(header.error_class, 0)
         self.assertEqual(header.error_code, 0)
-        self.assertEqual(param, b"")
+        self.assertEqual(param, bytes([0x28]))  # PLCSIM: success acks echo 0x28
         self.assertEqual(data, b"")
 
     def test_insert_staged_unequal_code_replacement_in_run_returns_8304(self):
@@ -1863,6 +1981,105 @@ class StopThenWarmRestartRoundTripTest(unittest.TestCase):
         warm = encode_control_request(2, PI_WARM_RESTART)
         _handle_control_live(session, warm, controller)
         self.assertEqual(controller.state, PlcRunController.STATE_RUN)
+
+
+class PIServiceResponseBytesTest(unittest.TestCase):
+    """Lock the exact PI-service (_INSE / _DELE) response bytes to PLCSIM.
+
+    PLCSIM ground truth (plcsim-selective-download.pcap proxy log):
+      Both _INSE and _DELE acks = param_len=1, datalen=0, err=00/00, param=0x28.
+      Full frame e.g.: 0300001402f080320300001000 00010000000028
+
+    Empty param (old behaviour) caused STEP 7 to treat the ack as malformed
+    and roll back the block with error 0294:23.
+    _DELE returning 0x810a (old behaviour for missing block) had the same effect.
+    """
+
+    def setUp(self):
+        self.session = _ready_session()
+        self.controller = PlcRunController(
+            state=PlcRunController.STATE_STOP,
+            cpu=FakeActivationCpu())
+
+    def _insert_pdu(self, pdu_ref, block_ids):
+        return _insert_request(pdu_ref, block_ids)
+
+    def _delete_pdu(self, pdu_ref, block_ids):
+        return _delete_request(pdu_ref, block_ids)
+
+    def test_inse_success_response_has_param_0x28(self):
+        """_INSE success ack must carry param=0x28, not empty param."""
+        cpu = FakeActivationCpu()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_db(self.session, block_number=5, decoded_data=b"\xAB\xCD")
+        pdu = _insert_request(0x1234, [_delete_id(b"0B", 5)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        # PLCSIM: param = single byte 0x28
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_dele_always_succeeds_with_param_0x28(self):
+        """_DELE always acks success with param=0x28, never returns 0x810a."""
+        cpu = FakeDeleteCpu({
+            (BlockInfo.TYPE_DB, 1),
+        })
+        controller = PlcRunController(cpu=cpu)
+        # Mix of present (1) and absent (99) blocks — must still succeed.
+        pdu = _delete_request(0x5678, [
+            _delete_id(b"0B", 1),
+            _delete_id(b"0B", 99),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
+        self.assertEqual(header.error_class, 0,
+                         "_DELE must succeed, not 0x81/0x810a")
+        self.assertEqual(header.error_code, 0)
+        # PLCSIM: param = single byte 0x28
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_dele_absent_only_succeeds_with_param_0x28(self):
+        """_DELE on a block that was never loaded must still succeed."""
+        cpu = FakeDeleteCpu(set())  # empty CPU
+        controller = PlcRunController(cpu=cpu)
+        pdu = _delete_request(0x9ABC, [_delete_id(b"0B", 42)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        header, param, _ = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(param, bytes([0x28]))
+
+    def test_inse_and_dele_byte_layout_matches_plcsim(self):
+        """Full TPKT-level byte comparison against PLCSIM captures.
+
+        PLCSIM _INSE ack (proxy log b4fsw5v9x.output line 53):
+          0300001402f080320300001000 00010000000028
+        The pdu_ref varies per session; we verify the S7 structural bytes.
+        """
+        # Encode the response directly
+        resp = encode_control_response(pdu_ref=0x0010)
+        # S7 portion: 32 03 00 00 00 10 00 01 00 00 00 00 28
+        # header(12) + param(1) = 13 bytes
+        self.assertEqual(len(resp), 13)
+        self.assertEqual(resp[0], 0x32)          # S7 protocol ID
+        self.assertEqual(resp[1], 0x03)          # Ack-Data
+        self.assertEqual(resp[4:6], b'\x00\x10') # pdu_ref
+        self.assertEqual(resp[6:8], b'\x00\x01') # param_len = 1
+        self.assertEqual(resp[8:10], b'\x00\x00')# data_len = 0
+        self.assertEqual(resp[10], 0x00)         # error_class = 0
+        self.assertEqual(resp[11], 0x00)         # error_code = 0
+        self.assertEqual(resp[12], 0x28)         # param = 0x28
 
 
 if __name__ == "__main__":

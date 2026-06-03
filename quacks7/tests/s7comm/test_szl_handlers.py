@@ -23,6 +23,8 @@ from quacks7.s7comm.szl.catalog import (
 from quacks7.s7comm.szl.cpu_features import (
     SZL_0132_RECORD_SIZE,
     SZL_ID_COMM_STATUS,
+    _0132_0002_RECORD,
+    _0132_0004_RECORD,
     build_0132_record,
 )
 from quacks7.s7comm.szl.diagbuf import (
@@ -81,42 +83,45 @@ class Szl001CRecordTest(unittest.TestCase):
         rec = build_001C_record(cfg, 0x0003)
         self.assertEqual(rec[:2], b"\x00\x03")
 
-    def test_plc_name_carried(self):
+    def test_plc_name_is_plcsim_verbatim_empty(self):
+        # PLCSIM idx=0x0001 (PLC name) = all zeros (empty). Config ignored.
         cfg = FakeCpuConfig(plc_name="BRAUMAT-42")
         rec = build_001C_record(cfg, 0x0001)
-        self.assertEqual(self._payload(rec), b"BRAUMAT-42")
+        self.assertEqual(self._payload(rec), b"")
 
-    def test_module_name_carried(self):
+    def test_module_name_is_plcsim_verbatim_empty(self):
         cfg = FakeCpuConfig(module_name="CPU-416")
         rec = build_001C_record(cfg, 0x0002)
-        self.assertEqual(self._payload(rec), b"CPU-416")
+        self.assertEqual(self._payload(rec), b"")
 
-    def test_plant_designation_carried(self):
+    def test_plant_designation_is_plcsim_verbatim_empty(self):
         cfg = FakeCpuConfig(plant_designation="Brewery Hall 3")
         rec = build_001C_record(cfg, 0x0003)
-        self.assertEqual(self._payload(rec), b"Brewery Hall 3")
+        self.assertEqual(self._payload(rec), b"")
 
-    def test_copyright_carried(self):
-        cfg = FakeCpuConfig(copyright="Original Siemens Equipment")
+    def test_copyright_is_original_siemens_equipment(self):
+        # PLCSIM idx=0x0004 = "Original Siemens Equipment"
+        cfg = FakeCpuConfig()
         rec = build_001C_record(cfg, 0x0004)
         self.assertEqual(self._payload(rec), b"Original Siemens Equipment")
 
-    def test_serial_number_carried(self):
+    def test_serial_number_is_plcsim_verbatim_empty(self):
         cfg = FakeCpuConfig(serial_number="SN-4242-XY")
         rec = build_001C_record(cfg, 0x0005)
-        self.assertEqual(self._payload(rec), b"SN-4242-XY")
+        self.assertEqual(self._payload(rec), b"")
 
-    def test_plant_width_is_32(self):
-        # Plant designation is the longest (32-char) field.
-        cfg = FakeCpuConfig(plant_designation="A" * 100)
-        rec = build_001C_record(cfg, 0x0003)
-        self.assertEqual(rec[2:34], b"A" * 32)
+    def test_all_records_returns_n_dr_8(self):
+        # PLCSIM N_DR=8 for idx=0x0000
+        cfg = FakeCpuConfig()
+        result = build_001C_record(cfg, 0x0000)
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 8)
 
-    def test_defaults_when_unset(self):
+    def test_defaults_when_unset_plc_name_is_empty(self):
+        # PLCSIM returns empty (not "QuackS7") for idx=0x0001
         cfg = FakeCpuConfig()
         rec = build_001C_record(cfg, 0x0001)
-        # Default plc_name is "QuackS7".
-        self.assertEqual(self._payload(rec), b"QuackS7")
+        self.assertEqual(self._payload(rec), b"")
 
     def test_unknown_index_returns_none(self):
         self.assertIsNone(build_001C_record(FakeCpuConfig(), 0x0099))
@@ -257,6 +262,16 @@ class Szl0132CommStatusTest(unittest.TestCase):
         rec = build_0132_record(FakeCpuConfig(), 0x0005)
         self.assertEqual(rec[8:], b"\x00" * (SZL_0132_RECORD_SIZE - 8))
 
+    def test_index_0004_matches_plcsim_bytes(self):
+        self.assertEqual(
+            build_0132_record(FakeCpuConfig(), 0x0004),
+            _0132_0004_RECORD)
+
+    def test_index_0002_matches_plcsim_bytes(self):
+        self.assertEqual(
+            build_0132_record(FakeCpuConfig(), 0x0002),
+            _0132_0002_RECORD)
+
     def test_unknown_index_returns_none(self):
         self.assertIsNone(build_0132_record(FakeCpuConfig(), 0x0008))
 
@@ -335,6 +350,220 @@ class CatalogSfc51ParityTest(unittest.TestCase):
                 sfc_cat.read(cfg, szl_id, index),
                 wire_cat.read(cfg, szl_id, index),
                 "Mismatch for SZL 0x%04X idx 0x%04X" % (szl_id, index))
+
+
+# ---------------------------------------------------------------------------
+# SZL 0x0013 memory areas
+# ---------------------------------------------------------------------------
+
+class MemAreasHandlerTest(unittest.TestCase):
+    """SZL 0x0013 — memory area records, PLCSIM ground truth.
+
+    PLCSIM (plcsim-selective-download.pcap) returns LENTHDR=36, N_DR=6.
+    Tests verify byte-exact match to PLCSIM records.
+    """
+
+    # PLCSIM ground-truth records (36 bytes each, no granu word).
+    # Source: plcsim-selective-download.pcap proxy log b4fsw5v9x.output line 15.
+    PLCSIM_RECORDS = [
+        bytes.fromhex('000100017fffffff000100007fffffff000169607ffe969f000000000000000000000000'),
+        bytes.fromhex('000200017fffffff000100007fffffff000000007fffffff000000000000000000000000'),
+        bytes.fromhex('000300010000000000010000000000000000000000000000000000000000000000000000'),
+        bytes.fromhex('000400010000000000000000000000000000000000000000000000000000000000000000'),
+        bytes.fromhex('000500000000000000000000000000000000000000000000000000000000000000000000'),
+        bytes.fromhex('000600010000000000010000000000000000000000000000000000000000000000000000'),
+    ]
+
+    def setUp(self):
+        from quacks7.s7comm.szl.mem_areas import (
+            SZL_0013_RECORD_SIZE,
+            SZL_ID_MEM_AREAS,
+            build_0013_record,
+        )
+        self.build = build_0013_record
+        self.RECORD_SIZE = SZL_0013_RECORD_SIZE
+        self.cfg = FakeCpuConfig()
+
+    def test_record_size_is_36(self):
+        # PLCSIM LENTHDR=36, not 38 (no granu word).
+        self.assertEqual(self.RECORD_SIZE, 36)
+
+    def test_idx0_returns_six_records(self):
+        result = self.build(self.cfg, 0x0000)
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 6)
+
+    def test_each_record_is_36_bytes(self):
+        result = self.build(self.cfg, 0x0000)
+        for r in result:
+            self.assertEqual(len(r), 36)
+
+    def test_idx0_matches_plcsim_bytes(self):
+        # All 6 records must match PLCSIM ground truth byte-for-byte.
+        result = self.build(self.cfg, 0x0000)
+        for i, (got, expected) in enumerate(
+                zip(result, self.PLCSIM_RECORDS)):
+            self.assertEqual(got, expected,
+                             "record %d mismatch" % i)
+
+    def test_rec1_index_and_code(self):
+        rec = self.build(self.cfg, 0x0001)
+        self.assertIsNotNone(rec)
+        self.assertEqual(len(rec), 36)
+        self.assertEqual(struct.unpack('>H', rec[0:2])[0], 0x0001)
+        self.assertEqual(struct.unpack('>H', rec[2:4])[0], 0x0001)
+
+    def test_rec1_size_is_0x7fffffff(self):
+        rec = self.build(self.cfg, 0x0001)
+        self.assertEqual(struct.unpack('>I', rec[4:8])[0], 0x7fffffff)
+
+    def test_rec1_mode_has_s7400_class_bit(self):
+        # mode=0x00010000: bit 16 set. S7-300 CPUs have different mode patterns.
+        rec = self.build(self.cfg, 0x0001)
+        mode = struct.unpack('>I', rec[8:12])[0]
+        self.assertEqual(mode, 0x00010000)
+
+    def test_rec1_ber1_is_0x7fffffff(self):
+        rec = self.build(self.cfg, 0x0001)
+        # In 36-byte layout (no granu): ber1 at offset 12
+        ber1 = struct.unpack('>I', rec[12:16])[0]
+        self.assertEqual(ber1, 0x7fffffff)
+
+    def test_unknown_index_returns_none(self):
+        self.assertIsNone(self.build(self.cfg, 0x0099))
+
+    def test_catalog_has_0x0013(self):
+        cat = default_catalog()
+        self.assertTrue(cat.has(0x0013))
+
+    def test_catalog_returns_six_records_for_idx0(self):
+        cat = default_catalog()
+        result = cat.read(self.cfg, 0x0013, 0x0000)
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 6)
+
+
+# ---------------------------------------------------------------------------
+# SZL 0x0131 communication capabilities + SZL 0x0111 single module ident
+# ---------------------------------------------------------------------------
+
+class CommCapsAndModuleIdentSingleTest(unittest.TestCase):
+    """SZL 0x0131/0x0004 and SZL 0x0111/0x0001."""
+
+    # PLCSIM ground-truth for 0x0131/0x0004 (40 bytes).
+    # Source: plcsim-selective-download.pcap proxy log line 18.
+    PLCSIM_0131_0004 = bytes.fromhex(
+        '0004fe832042020000003838380a0000'
+        '00000000000000000000000000000000'
+        '0000000000000000'
+    )
+
+    def test_catalog_has_0131(self):
+        cat = default_catalog()
+        self.assertTrue(cat.has(0x0131))
+
+    def test_catalog_has_0111(self):
+        cat = default_catalog()
+        self.assertTrue(cat.has(0x0111))
+
+    def test_0131_idx0004_returns_40_bytes(self):
+        cat = default_catalog()
+        rec = cat.read(FakeCpuConfig(), 0x0131, 0x0004)
+        self.assertIsInstance(rec, bytes)
+        self.assertEqual(len(rec), 40)
+
+    def test_0131_idx0004_matches_plcsim(self):
+        cat = default_catalog()
+        rec = cat.read(FakeCpuConfig(), 0x0131, 0x0004)
+        self.assertEqual(rec, self.PLCSIM_0131_0004)
+
+    def test_0131_unknown_index_returns_none(self):
+        cat = default_catalog()
+        result = cat.read(FakeCpuConfig(), 0x0131, 0x0000)
+        self.assertIsNone(result)
+
+    def test_0111_idx0001_returns_28_bytes(self):
+        cat = default_catalog()
+        rec = cat.read(FakeCpuConfig(), 0x0111, 0x0001)
+        self.assertIsInstance(rec, bytes)
+        self.assertEqual(len(rec), 28)
+
+    def test_0111_idx0001_index_field_is_0001(self):
+        cat = default_catalog()
+        rec = cat.read(FakeCpuConfig(), 0x0111, 0x0001)
+        self.assertEqual(struct.unpack('>H', rec[0:2])[0], 0x0001)
+
+    def test_0111_unknown_index_returns_none(self):
+        cat = default_catalog()
+        result = cat.read(FakeCpuConfig(), 0x0111, 0x0099)
+        self.assertIsNone(result)
+
+
+# ---------------------------------------------------------------------------
+# SZL 0x0424 / 0x0524 mode transition
+# ---------------------------------------------------------------------------
+
+class CurrModeHandlerTest(unittest.TestCase):
+    """SZL 0x0424 (current mode) and 0x0524 (specified mode)."""
+
+    def setUp(self):
+        from quacks7.s7comm.szl.curr_mode import (
+            SZL_MODE_RECORD_SIZE,
+            SZL_ID_CURR_MODE,
+            SZL_ID_SPEC_MODE,
+            _MODE_RECORD,
+            build_0424_record,
+            build_0524_record,
+        )
+        self.build_0424 = build_0424_record
+        self.build_0524 = build_0524_record
+        self.RECORD_SIZE = SZL_MODE_RECORD_SIZE
+        self.GROUND_TRUTH = _MODE_RECORD
+        self.cfg = FakeCpuConfig()
+
+    def test_0424_idx0_returns_20_bytes(self):
+        rec = self.build_0424(self.cfg, 0x0000)
+        self.assertIsNotNone(rec)
+        self.assertEqual(len(rec), self.RECORD_SIZE)
+
+    def test_0424_matches_plcsim_ground_truth(self):
+        rec = self.build_0424(self.cfg, 0x0000)
+        self.assertEqual(rec, self.GROUND_TRUTH)
+
+    def test_0424_unknown_index_returns_none(self):
+        self.assertIsNone(self.build_0424(self.cfg, 0x0001))
+
+    def test_0524_idx_5000_returns_20_bytes(self):
+        rec = self.build_0524(self.cfg, 0x5000)
+        self.assertIsNotNone(rec)
+        self.assertEqual(len(rec), self.RECORD_SIZE)
+
+    def test_0524_matches_plcsim_ground_truth(self):
+        rec = self.build_0524(self.cfg, 0x5000)
+        self.assertEqual(rec, self.GROUND_TRUTH)
+
+    def test_0524_unknown_index_returns_none(self):
+        self.assertIsNone(self.build_0524(self.cfg, 0x0000))
+
+    def test_catalog_has_0x0424(self):
+        cat = default_catalog()
+        self.assertTrue(cat.has(0x0424))
+
+    def test_catalog_has_0x0524(self):
+        cat = default_catalog()
+        self.assertTrue(cat.has(0x0524))
+
+    def test_catalog_0424_returns_bytes(self):
+        cat = default_catalog()
+        result = cat.read(self.cfg, 0x0424, 0x0000)
+        self.assertIsInstance(result, bytes)
+        self.assertEqual(len(result), self.RECORD_SIZE)
+
+    def test_catalog_0524_returns_bytes(self):
+        cat = default_catalog()
+        result = cat.read(self.cfg, 0x0524, 0x5000)
+        self.assertIsInstance(result, bytes)
+        self.assertEqual(len(result), self.RECORD_SIZE)
 
 
 if __name__ == "__main__":

@@ -135,6 +135,7 @@ class CpuConfig(BaseModel):
 
     plc_name: str = "QuackS7"
     module_name: str = "QuackS7"
+    module_type: str = "QuackS7"
     plant_designation: str = ""
     copyright: str = "Original Siemens Equipment"
     serial_number: str = ""

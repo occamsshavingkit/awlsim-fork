@@ -239,7 +239,9 @@ class ReadSzlRoundTripTest(unittest.TestCase):
         self.assertEqual(param[:3], userdata.USERDATA_PARAM_MARKER)
         self.assertEqual(param[3], userdata.USERDATA_PARAM_LONG)
 
-    def test_read_szl_returns_order_number(self):
+    def test_read_szl_returns_plcsim_mlfb(self):
+        # Identity is static; config order_number is ignored.
+        # PLCSIM MLFB = "6ES7 841-0CC05-0YA5 "
         session = self._session()
         cpu_config = FakeCpuConfig(order_number="6ES7 416-3ER05-0AB0",
                                    firmware_version="V6.0.3")
@@ -248,12 +250,12 @@ class ReadSzlRoundTripTest(unittest.TestCase):
         resp_frame = _server_reply_read_szl(session, req_frame, cpu_config)
         s7_bytes, _ = cotp.decode_dt(tpkt.decode(resp_frame))
         _, _, data = s7header.split(s7_bytes)
-        payload = data[4:]  # skip [return_code | transport | length]
+        payload = data[4:]
         _, _, _, n_dr = struct.unpack(">HHHH", payload[:8])
         self.assertEqual(n_dr, 1)
         record = payload[8:8 + SZL_0011_RECORD_SIZE]
         mlfb = record[2:2 + MLFB_SIZE]
-        self.assertTrue(mlfb.startswith(b"6ES7 416-3ER05-0AB0"))
+        self.assertTrue(mlfb.startswith(b"6ES7 841-0CC05-0YA5"))
 
 
 class FullSessionReplayTest(unittest.TestCase):

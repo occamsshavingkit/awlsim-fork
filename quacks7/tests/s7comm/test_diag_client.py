@@ -111,8 +111,9 @@ class DiagClientSzl0011Test(unittest.TestCase):
         thread.join(timeout=2.0)
         server.close()
 
-    def test_read_szl_0011_index_1_returns_order_number(self):
-        """SZL 0x0011 index 0x0001 carries the CPU order number."""
+    def test_read_szl_0011_index_1_returns_plcsim_mlfb(self):
+        """SZL 0x0011 index 0x0001 returns PLCSIM verbatim bytes."""
+        # Identity is static (not config-driven); config arg is ignored.
         config = FakeCpuConfig(order_number="6ES7 416-3ER05-0AB0")
         server, thread, host, port = self._start_server(config=config)
         try:
@@ -128,20 +129,20 @@ class DiagClientSzl0011Test(unittest.TestCase):
 
                 rec = result.records[0]
                 self.assertEqual(len(rec), SZL_0011_RECORD_SIZE)
-                # First 2 bytes are the index.
                 self.assertEqual(struct.unpack(">H", rec[:2])[0], 0x0001)
-                # Next 20 bytes are the MLFB (order number, null-padded).
+                # PLCSIM verbatim: MLFB = "6ES7 841-0CC05-0YA5 "
                 mlfb = rec[2:2 + MLFB_SIZE]
                 self.assertTrue(
-                    mlfb.startswith(b"6ES7 416-3ER05-0AB0"),
-                    f"MLFB does not contain order number: {mlfb!r}")
+                    mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")),
+                    f"MLFB must be PLCSIM identity, got: {mlfb!r}")
             finally:
                 client.disconnect()
         finally:
             self._stop(server, thread)
 
-    def test_read_szl_0011_index_7_returns_firmware_version(self):
-        """SZL 0x0011 index 0x0007 carries the firmware version."""
+    def test_read_szl_0011_index_7_returns_plcsim_firmware(self):
+        """SZL 0x0011 index 0x0007 returns PLCSIM verbatim bytes (V5.6)."""
+        # Identity is static; config firmware_version arg is ignored.
         config = FakeCpuConfig(firmware_version="V4.2.1")
         server, thread, host, port = self._start_server(config=config)
         try:
@@ -152,21 +153,20 @@ class DiagClientSzl0011Test(unittest.TestCase):
                 self.assertEqual(len(result.records), 1)
 
                 rec = result.records[0]
-                # Ausbg1 (bytes 24-25) = 'V' << 8 | major.
+                # PLCSIM verbatim: Ausbg1=0x5605 (V5.6), Ausbg2=0x0408
                 ausbg1 = struct.unpack(">H", rec[24:26])[0]
-                self.assertEqual(ausbg1, (ord('V') << 8) | 4)
-                # Ausbg2 (bytes 26-27) = minor << 8 | patch.
+                self.assertEqual(ausbg1, 0x5605)
                 ausbg2 = struct.unpack(">H", rec[26:28])[0]
-                self.assertEqual(ausbg2, (2 << 8) | 1)
+                self.assertEqual(ausbg2, 0x0408)
             finally:
                 client.disconnect()
         finally:
             self._stop(server, thread)
 
     def test_read_szl_0011_default_order_number(self):
-        """When no order_number is configured, the default appears."""
+        """Identity is always PLCSIM verbatim regardless of config."""
         config = FakeCpuConfig()
-        config.order_number = None  # Force default.
+        config.order_number = None
         server, thread, host, port = self._start_server(config=config)
         try:
             client = S7Client(timeout=2.0)
@@ -177,7 +177,7 @@ class DiagClientSzl0011Test(unittest.TestCase):
                 mlfb = rec[2:2 + MLFB_SIZE]
                 self.assertTrue(
                     mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")),
-                    f"Expected default order number in MLFB: {mlfb!r}")
+                    f"Expected PLCSIM MLFB, got: {mlfb!r}")
             finally:
                 client.disconnect()
         finally:
@@ -409,12 +409,13 @@ class DiagClientFullSessionTest(unittest.TestCase):
                 self.assertEqual(ident.szl_id, SZL_ID_MODULE_IDENT)
                 self.assertEqual(len(ident.records), 1)
                 mlfb = ident.records[0][2:2 + MLFB_SIZE]
-                self.assertTrue(mlfb.startswith(b"6ES7 416-3ER05-0AB0"))
+                # PLCSIM verbatim identity (config order_number ignored)
+                self.assertTrue(mlfb.startswith(DEFAULT_ORDER_NUMBER.encode("ascii")))
 
-                # Firmware version via index 0x0007.
+                # Firmware version via index 0x0007: PLCSIM Ausbg1=0x5605
                 fw = client.read_szl(SZL_ID_MODULE_IDENT, 0x0007)
                 ausbg1 = struct.unpack(">H", fw.records[0][24:26])[0]
-                self.assertEqual(ausbg1, (ord('V') << 8) | 6)
+                self.assertEqual(ausbg1, 0x5605)
 
                 # -- Step 3: Read SZL 0x00A0 (diagnostic buffer) --
                 diag = client.read_szl(SZL_ID_DIAG_BUFFER, 0x0000)

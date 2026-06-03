@@ -269,8 +269,14 @@ class S7commServer(object):
                     conn.sock.sendall(response)
                 self._queue_pending_download_jobs(conn)
                 self._send_pending_out(conn)
-        except (tpkt.TPKTError, cotp.COTPError, s7header.S7HeaderError,
-                OSError, ValueError, KeyError):
+        except Exception as e:
+            # Catch any per-frame handler exception so a single bad frame
+            # drops only this connection, never the whole server process.
+            # KeyboardInterrupt/SystemExit derive from BaseException, not
+            # Exception, so they still propagate normally.
+            # Log the traceback for dropped-connection diagnosis.
+            LOG.exception("DROP conn %s after dispatch error (%s)",
+                          getattr(conn, "peer", "?"), type(e).__name__)
             self._drop(conn)
 
     @staticmethod
@@ -310,11 +316,21 @@ class S7commServer(object):
 
         if cotp_type == cotp.COTP_PDU_DT:
             s7_pdu, _last = cotp.decode_dt(cotp_bytes)
+            # STEP 7 (and some other Siemens clients) occasionally send a
+            # zero-length DT with EOT=0 immediately after Setup-Comm.  This
+            # is a valid ISO 8073 Class 0 "null segment" / non-terminating
+            # fragment — it carries no S7 payload and requires no response.
+            # Dispatching it to _dispatch_s7 would call s7header.decode on
+            # an empty buffer and raise S7HeaderError, which dropped the
+            # connection.  Silently ignoring it keeps the connection alive.
+            if not s7_pdu:
+                return b""
             response_s7 = self._dispatch_s7(
                 session, s7_pdu, pending_out=conn.pending_out)
             if response_s7 is None:
                 return b""
-            return tpkt.encode(cotp.encode_dt(response_s7, last_data_unit=True))
+            tx_frame = tpkt.encode(cotp.encode_dt(response_s7, last_data_unit=True))
+            return tx_frame
 
         # CC from a client, DR/DC/ED — not accepted.
         return b""
@@ -369,6 +385,9 @@ class S7commServer(object):
                         session, s7_pdu, self.cpu)
                 if sub.subfunction == block_list.BLOCK_LIST_SUBFUNC_INFO:
                     return block_list.handle_info(
+                        session, s7_pdu, self.cpu)
+                if sub.subfunction == block_list.BLOCK_LIST_SUBFUNC_BLOCK_INFO:
+                    return block_list.handle_block_info(
                         session, s7_pdu, self.cpu)
             return None
 

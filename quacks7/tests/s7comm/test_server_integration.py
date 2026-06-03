@@ -257,7 +257,7 @@ def _insert_request(pdu_ref, identifiers):
 
 def _request_download_pdu(pdu_ref, block_number=999,
                           load_memory_length=88, mc7_length=2):
-    filename = (b"_0B"
+    filename = (b"_0A"
                 + ("%05d" % block_number).encode("ascii") + b"P")
     length_part = (b"0"
                    + ("%06d" % load_memory_length).encode("ascii")
@@ -564,9 +564,11 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                 _header, param, data = s7header.split(s7_ack)
 
                 self.assertEqual(header.msg_type, s7header.S7_TYPE_ACK_DATA)
-                self.assertNotEqual(header.error_class, 0)
-                self.assertNotEqual(header.error_code, 0)
-                self.assertEqual(param, b"")
+                # _DELE always succeeds (PLCSIM ground truth): missing blocks
+                # are silently ignored; returning an error caused 0294:23.
+                self.assertEqual(header.error_class, 0)
+                self.assertEqual(header.error_code, 0)
+                self.assertEqual(param, bytes([0x28]))
                 self.assertEqual(data, b"")
                 self.assertEqual(cpu.blocks, set())
                 self.assertEqual(
@@ -859,6 +861,55 @@ class ServerFramingTest(unittest.TestCase):
                                 "server did not drop connection on malformed frame")
             finally:
                 sock.close()
+        finally:
+            thread.stop()
+            thread.join(timeout=2.0)
+            server.close()
+
+    def test_empty_cotp_dt_does_not_drop_connection(self):
+        """Regression: STEP 7 sends a zero-length COTP DT (EOT=0, no S7
+        payload) after Setup-Comm.  The server must silently ignore it and
+        keep the connection alive — not crash into S7HeaderError."""
+        server, thread, host, port = self._start_server()
+        try:
+            client = _SocketClient(host, port)
+            try:
+                # --- CR / CC ---
+                cr = tpkt.encode(cotp.encode_connect(cotp.CotpConnect(
+                    pdu_type=cotp.COTP_PDU_CR,
+                    dst_ref=0x0000, src_ref=0x0018,
+                    src_tsap=bytes.fromhex("0100"),
+                    dst_tsap=bytes.fromhex("0103"))))
+                cc_frame = client.exchange(cr)
+                cc = cotp.decode_connect(tpkt.decode(cc_frame))
+                self.assertEqual(cc.pdu_type, cotp.COTP_PDU_CC)
+
+                # --- Setup-Comm job (exact bytes captured from real STEP 7) ---
+                setup_raw = bytes.fromhex(
+                    "0300001902f080"
+                    "32010000020000080000f0000001000101e0")
+                ack_frame = client.exchange(setup_raw)
+                ack_s7, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+                ack_hdr = s7header.decode(ack_s7)
+                self.assertEqual(ack_hdr.msg_type, s7header.S7_TYPE_ACK_DATA)
+
+                # --- Empty DT EOT=0 (STEP 7 null segment) ---
+                # Captured: 03 00 00 07 02 f0 00 — TPKT len=7, COTP DT, EOT=0,
+                # zero S7 payload.  Before the fix this crashed the server.
+                empty_dt = bytes.fromhex("0300000702f000")
+                client.send_no_reply(empty_dt)
+                # No response expected; give the server a tick to process it.
+                time.sleep(0.1)
+
+                # Connection must still be alive: a second Setup-Comm succeeds.
+                ack_frame2 = client.exchange(setup_raw)
+                ack_s7_2, _ = cotp.decode_dt(tpkt.decode(ack_frame2))
+                ack_hdr2 = s7header.decode(ack_s7_2)
+                self.assertEqual(
+                    ack_hdr2.msg_type, s7header.S7_TYPE_ACK_DATA,
+                    "connection dropped after empty COTP DT — fix regressed")
+            finally:
+                client.close()
         finally:
             thread.stop()
             thread.join(timeout=2.0)

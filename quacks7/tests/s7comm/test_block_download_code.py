@@ -28,7 +28,7 @@ def _ready_session():
     return session
 
 
-def _request_download_pdu(pdu_ref=0x2600, type_code=b"0A",
+def _request_download_pdu(pdu_ref=0x2600, type_code=b"08",
                           block_number=1, load_memory_length=76,
                           mc7_length=4, length_prefix=b"1"):
     filename = (b"_" + type_code
@@ -52,7 +52,7 @@ def _request_download_pdu(pdu_ref=0x2600, type_code=b"0A",
 
 def _download_block_type_for_ascii(type_code):
     return {
-        b"0A": block_download.BLOCK_TYPE_OB,
+        b"08": block_download.BLOCK_TYPE_OB,
         b"0D": block_download.BLOCK_TYPE_FC,
         b"0F": block_download.BLOCK_TYPE_FB,
         b"11": block_download.BLOCK_TYPE_UDT,
@@ -142,7 +142,7 @@ class CodeRequestDownloadTest(unittest.TestCase):
 
     def test_gated_code_requests_accept_ob_fc_fb_udt_identifiers(self):
         cases = [
-            (b"0A", block_download.BLOCK_TYPE_OB, 1),
+            (b"08", block_download.BLOCK_TYPE_OB, 1),
             (b"0D", block_download.BLOCK_TYPE_FC, 2),
             (b"0F", block_download.BLOCK_TYPE_FB, 3),
             (b"11", block_download.BLOCK_TYPE_UDT, 4),
@@ -167,7 +167,9 @@ class CodeRequestDownloadTest(unittest.TestCase):
                     session.pending_download.block_number, block_number)
 
     def test_system_and_unsupported_types_reject_before_allocation(self):
-        for type_code in (b"0C", b"0E", b"10", b"ZZ"):
+        # "0C"/"0E" now map to FC/FB (supported) per BUG #3 fix.
+        # "10"=SFB and unknown codes remain unsupported.
+        for type_code in (b"10", b"ZZ"):
             with self.subTest(type_code=type_code):
                 session = _ready_session()
 
@@ -186,7 +188,7 @@ class CodeRequestDownloadTest(unittest.TestCase):
     def test_server_default_gate_rejects_code_request_before_handler(self):
         server = S7commServer()
         session = _ready_session()
-        req = _request_download_pdu(type_code=b"0A")
+        req = _request_download_pdu(type_code=b"08")
 
         resp = server._dispatch_s7(session, req)
 
@@ -204,7 +206,7 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
 
     def test_code_download_ended_stages_validated_ob_fc_fb_udt_artifact(self):
         cases = [
-            (b"0A", BlockType.OB, 1),
+            (b"08", BlockType.OB, 1),
             (b"0D", BlockType.FC, 2),
             (b"0F", BlockType.FB, 3),
             (b"11", BlockType.UDT, 4),
@@ -242,7 +244,7 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
         session = _ready_session()
         raw = _raw_code_payload(BlockType.OB, block_number=2)
         req = _request_download_pdu(
-            type_code=b"0A", block_number=1,
+            type_code=b"08", block_number=1,
             load_memory_length=len(raw), mc7_length=4)
 
         resp = _complete_download(session, req, raw)
@@ -256,18 +258,25 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
         self.assertEqual(data, b"")
         self.assertIsNone(session.pending_download)
 
-    def test_code_download_ended_rejects_unknown_mc7_and_cleans_state(self):
+    def test_code_download_ended_stubs_unknown_mc7_via_framing_fallback(self):
+        # BUG #1 fix: unknown MC7 opcodes now trigger a stub-AWL fallback
+        # rather than a hard rejection.  The block is staged (pending_download
+        # cleared, pending_activations populated) so _INSE can activate it.
         session = _ready_session()
         raw = _raw_code_payload(BlockType.OB, mc7=b"\xff\xff")
         req = _request_download_pdu(
-            type_code=b"0A", load_memory_length=len(raw), mc7_length=2)
+            type_code=b"08", load_memory_length=len(raw), mc7_length=2)
 
         resp = _complete_download(session, req, raw)
 
-        header, _param, _data = s7header.split(resp)
-        self.assertEqual(
-            header.error_code, block_download.S7_ERROR_CODE_BLOCK_CONSISTENCY)
+        # Fallback succeeded: handle_download_ended_ack_data returns None
+        self.assertIsNone(resp)
         self.assertIsNone(session.pending_download)
+        # Staged activation is present with a stub parse_tree
+        staged = session.pending_activations.get(
+            session.pending_activation_key(block_download.BLOCK_TYPE_OB, 1))
+        self.assertIsNotNone(staged)
+        self.assertIsNotNone(staged.parse_tree)
 
     def test_code_download_ended_uses_existing_cpu_context_for_calls(self):
         cpu = _cpu_with_fc1()
@@ -276,7 +285,7 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
         raw = _raw_code_payload(
             BlockType.OB, block_number=2, mc7=b"\x7f\xf8\x00\x01")
         req = _request_download_pdu(
-            type_code=b"0A", block_number=2,
+            type_code=b"08", block_number=2,
             load_memory_length=len(raw), mc7_length=4)
 
         block_download.handle(session, req)
@@ -322,7 +331,7 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
             raw = _raw_code_payload(
                 BlockType.OB, block_number=2, mc7=b"\x7f\xf8\x00\x01")
             req = _request_download_pdu(
-                type_code=b"0A", block_number=2,
+                type_code=b"08", block_number=2,
                 load_memory_length=len(raw), mc7_length=4)
 
             block_download.handle(session, req)

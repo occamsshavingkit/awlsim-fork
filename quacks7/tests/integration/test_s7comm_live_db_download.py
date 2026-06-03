@@ -166,7 +166,11 @@ class SubprocessLiveDbDownloadTest(unittest.TestCase):
             _insert_request(pdu_ref, [_delete_id(b"0B", block_number)]))))
         insert_s7, _last = cotp.decode_dt(tpkt.decode(insert_ack))
         header, param, data = s7header.split(insert_s7)
-        self.assertEqual(param, b"")
+        # Success responses carry param=0x28 (PLCSIM ground truth).
+        # Error responses have no param (error info is in errclass/errcode).
+        if header.error_class == 0 and header.error_code == 0:
+            self.assertEqual(param, bytes([0x28]),
+                             "success _INSE response must echo 0x28 param")
         self.assertEqual(data, b"")
         return header
 

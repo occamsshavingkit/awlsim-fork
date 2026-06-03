@@ -35,7 +35,13 @@ class _CloseOnlySocket(object):
         self.closed = True
 
 
-def _request_download_pdu(pdu_ref=0x2600, type_code=b"0B",
+class _StubValidationCpu(object):
+
+    def allOBs(self):
+        return [object() for _ in range(512)]
+
+
+def _request_download_pdu(pdu_ref=0x2600, type_code=b"0A",
                           block_number=999, load_memory_length=88,
                           mc7_length=2, length_prefix=b"0"):
     filename = (b"_" + type_code
@@ -193,7 +199,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
     def test_db_request_success_acknowledges_and_creates_pending_state(self):
         session = _ready_session()
         req = _request_download_pdu(
-            pdu_ref=0x2600, type_code=b"0B", block_number=999,
+            pdu_ref=0x2600, type_code=b"0A", block_number=999,
             load_memory_length=88, mc7_length=2, length_prefix=b"1")
 
         resp = block_download.handle(session, req)
@@ -210,15 +216,16 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertIsNotNone(pending)
         self.assertEqual(pending.block_type, block_download.BLOCK_TYPE_DB)
         self.assertEqual(pending.block_number, 999)
-        self.assertEqual(pending.filename, b"_0B00999P")
+        self.assertEqual(pending.filename, b"_0A00999P")
         self.assertEqual(pending.filesystem, b"P")
         self.assertEqual(pending.expected_load_memory_length, 88)
         self.assertEqual(pending.expected_mc7_length, 2)
         self.assertEqual(bytes(pending.arrived_bytes), b"")
 
     def test_system_block_request_returns_error_without_pending_state(self):
+        # "10" maps to SFB which is not in _CODE_BLOCK_TYPES — stays unsupported.
         session = _ready_session()
-        req = _request_download_pdu(type_code=b"0C", block_number=1)
+        req = _request_download_pdu(type_code=b"10", block_number=1)
 
         resp = block_download.handle(session, req)
 
@@ -232,7 +239,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
     def test_over_ceiling_request_returns_error_without_pending_state(self):
         session = _ready_session()
         req = _request_download_pdu(
-            type_code=b"0B", load_memory_length=89, mc7_length=2)
+            type_code=b"0A", load_memory_length=89, mc7_length=2)
 
         resp = block_download.handle(
             session, req, max_load_memory_bytes=88)
@@ -245,11 +252,12 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertIsNone(session.pending_download)
 
     def test_preallocation_rejects_are_audited_without_pending_state(self):
+        # "10" = SFB — not in _CODE_BLOCK_TYPES, so still unsupported.
         cases = [
-            ("unsupported_block_type", _request_download_pdu(type_code=b"0C"),
+            ("unsupported_block_type", _request_download_pdu(type_code=b"10"),
              {}),
             ("resource_limit", _request_download_pdu(
-                type_code=b"0B", load_memory_length=89, mc7_length=2),
+                type_code=b"0A", load_memory_length=89, mc7_length=2),
              {"max_load_memory_bytes": 88}),
             ("malformed_request",
              s7header.encode_job(
@@ -274,7 +282,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
     def test_server_dispatch_routes_function_0x1a(self):
         server = S7commServer(config=_enabled_config())
         session = _ready_session()
-        req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0B")
+        req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0A")
 
         resp = server._dispatch_s7(session, req)
 
@@ -456,7 +464,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
     def test_server_dispatch_rejects_0x1a_by_default_before_handler(self):
         server = S7commServer()
         session = _ready_session()
-        req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0B")
+        req = _request_download_pdu(pdu_ref=0x1234, type_code=b"0A")
         pending_out = bytearray()
 
         with patch.object(block_download, "handle") as handle:
@@ -493,7 +501,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
     def test_emit_download_block_job_records_outstanding_pdu_ref(self):
         session = _ready_session()
         req = _request_download_pdu(
-            pdu_ref=0x2600, type_code=b"0B", block_number=999,
+            pdu_ref=0x2600, type_code=b"0A", block_number=999,
             load_memory_length=88, mc7_length=2, length_prefix=b"1")
         block_download.handle(session, req)
 
@@ -504,7 +512,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(header.pdu_ref, 0x4300)
         self.assertEqual(
             param,
-            bytes.fromhex("1b00000000000000095f3042303039393950"))
+            bytes.fromhex("1b00000000000000095f3041303039393950"))
         self.assertEqual(data, b"")
         self.assertEqual(
             session.pending_download.outstanding_download_pdu_ref, 0x4300)
@@ -722,7 +730,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertEqual(header.pdu_ref, 0x4500)
         self.assertEqual(
             param,
-            bytes.fromhex("1c00000000000000095f3042303039393950"))
+            bytes.fromhex("1c00000000000000095f3041303039393950"))
         self.assertEqual(data, b"")
         self.assertEqual(
             session.pending_download.outstanding_download_ended_pdu_ref,
@@ -777,7 +785,7 @@ class RequestDownloadHandleTest(unittest.TestCase):
         self.assertIsNotNone(staged)
         self.assertEqual(staged.block_type, block_download.BLOCK_TYPE_DB)
         self.assertEqual(staged.block_number, 999)
-        self.assertEqual(staged.filename, b"_0B00999P")
+        self.assertEqual(staged.filename, b"_0A00999P")
         self.assertEqual(staged.decoded_data_bytes, b"\xa5\x5a")
         self.assertEqual(staged.interface_bytes, raw[36:50])
         self.assertEqual(staged.expected_load_memory_length, 88)
@@ -955,6 +963,74 @@ class RequestDownloadHandleTest(unittest.TestCase):
                     block_download.BLOCK_TYPE_DB,
                     999)].decoded_data_bytes,
             b"\xa5\x5a")
+
+    def test_stub_awl_validation_does_not_seed_or_rebuild_validation_cpu(self):
+        load_calls = []
+
+        class FakeCpu(object):
+
+            def build(self):
+                pass
+
+        class FakeAwlSim(object):
+
+            def __init__(self):
+                self.cpu = FakeCpu()
+
+            def reset(self):
+                pass
+
+            def getCPU(self):
+                return self.cpu
+
+            def load(self, parse_tree, rebuild=True):
+                load_calls.append(rebuild)
+
+        awl = block_download._make_stub_awl(
+            block_download.BlockType.FC, 501)
+
+        with patch("awlsim.core.main.AwlSim", FakeAwlSim), \
+                patch("quacks7.mc7.pipeline._seed_shadow_cpu") as seed:
+            block_download._parse_stub_awl(
+                awl,
+                block_model_type=block_download.BlockType.FC,
+                block_number=501,
+                validation_cpu=_StubValidationCpu())
+
+        self.assertEqual(load_calls, [False])
+        self.assertEqual(seed.call_count, 0)
+
+    def test_capture_mode_real_code_validation_does_not_seed_validation_cpu(self):
+        session = _ready_session()
+        pending = session.begin_download(
+            block_type=block_download.BLOCK_TYPE_FC,
+            block_number=501,
+            filename=b"_0D00501P",
+            filesystem=b"P",
+            expected_load_memory_length=90,
+            expected_mc7_length=4)
+        pending.arrived_bytes.extend(bytes(90))
+        validation_cpu = _StubValidationCpu()
+        artifact = SimpleNamespace(
+            mc7_bytes=b"\x00\x00\x65\x00",
+            interface_bytes=b"",
+            load_memory_length=90,
+            mc7_length=4,
+            parsed_block=object(),
+            awl_text="FUNCTION FC 501 : VOID\r\nEND_FUNCTION\r\n",
+            parse_tree=object())
+
+        with patch.dict(
+                block_download.os.environ,
+                {"AWLSIM_DOWNLOAD_CAPTURE_MODE": "1"}), \
+                patch.object(
+                    block_download, "validate_live_code_load_memory",
+                    return_value=artifact) as validate:
+            staged = block_download._decode_code_activation_payload(
+                pending, validation_cpu=validation_cpu)
+
+        self.assertIs(staged.parsed_block, artifact.parsed_block)
+        self.assertIsNone(validate.call_args.kwargs["validation_cpu"])
 
 
 if __name__ == "__main__":

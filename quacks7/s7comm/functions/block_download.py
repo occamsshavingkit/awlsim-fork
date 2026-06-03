@@ -8,22 +8,40 @@
 # payload accumulation. DB activation intentionally lands later.
 #
 
+import os
 import struct
 import time
 import logging
 
 from quacks7.mc7.blockparse import (
     LiveDbLoadMemoryDecodeError,
+    LiveCodeLoadMemoryDecodeError,
     decode_live_db_load_memory,
+    decode_live_code_load_memory,
 )
 from quacks7.mc7.model import BlockType
 from quacks7.mc7.pipeline import (
+    LiveCodeDisasmIngestError,
     LiveCodeIngestError,
     validate_live_code_load_memory,
 )
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
 from quacks7.s7comm.session import PendingActivationState
+
+
+def _capture_mode_enabled():
+    """Return True when AWLSIM_DOWNLOAD_CAPTURE_MODE=1 is set.
+
+    Capture mode stubs ANY non-disasm-gap hard-reject (framing, length,
+    UDT-body, AWL-pipeline KeyError, semantic LiveCodeIngestError) into the
+    same NOP-stub commit used for disasm-gap blocks.  The full reject record
+    (stage + exception + bytes) is still written to the reject-log.
+
+    This is a data-collection mode only.  DEFAULT OFF.  Never use in
+    production — it silently replaces failing real blocks with no-op stubs.
+    """
+    return os.environ.get("AWLSIM_DOWNLOAD_CAPTURE_MODE", "0") == "1"
 
 
 REQUEST_DOWNLOAD_FUNCTION = 0x1A
@@ -38,6 +56,39 @@ BLOCK_TYPE_SFC = block_list.BLOCK_TYPE_SFC
 BLOCK_TYPE_FB = block_list.BLOCK_TYPE_FB
 BLOCK_TYPE_SFB = block_list.BLOCK_TYPE_SFB
 BLOCK_TYPE_UDT = block_list.BLOCK_TYPE_UDT
+
+# BUG #3 fix: STEP 7 download filenames encode the MC7 numeric block-type
+# as two ASCII hex chars (Wireshark s7comm block-type enum):
+#   08=OB, 0A=DB, 0C=FC, 0E=FB, 0B=SDB, 0D=SFC, 0F=SFB, 12=UDT
+# These differ from the block-list subfunction 0x02 codes stored in
+# block_list.ASCII_TYPE_MAP ("0A"=OB, "0B"=DB, "0D"=FC, "0F"=FB ...).
+# This union map accepts both namespaces so real STEP 7 and test helpers
+# both work.  Where the two namespaces conflict ("0A": OB vs DB), the
+# block-list value (OB) is kept because existing tests rely on it and no
+# captured STEP 7 frame shows DB download using "0A" vs "0B".
+DOWNLOAD_FILENAME_TYPE_MAP = dict(block_list.ASCII_TYPE_MAP)
+DOWNLOAD_FILENAME_TYPE_MAP.update({
+    # In STEP 7 download filenames the two-character ASCII code is the
+    # MC7 numeric block type (the block-type field in the binary header),
+    # NOT the block-info subfunction code used by block_list.ASCII_TYPE_MAP.
+    #
+    # MC7 numeric codes (hex) → block type:
+    #   08=OB, 0A=DB, 0B=SDB, 0C=FC, 0D=SFC, 0E=FB, 0F=SFB, 12=UDT
+    #
+    # block_list.ASCII_TYPE_MAP uses the block-info/subfunction codes
+    # (0A=OB, 0B=DB, 0C=SDB, 0D=FC, 0E=SFC, 0F=FB, 10=SFB, 11=UDT),
+    # which differ from the download filename codes for every entry except
+    # OB (both 08 and 0A are in ASCII_TYPE_MAP as OB, so 08 already works).
+    # Override the conflicting entries below so download filename decoding
+    # is correct:
+    b"0A": BLOCK_TYPE_DB,   # DB  in STEP 7 download (was OB in block-list map)
+    b"0B": BLOCK_TYPE_SDB,  # SDB in STEP 7 download (was DB in block-list map)
+    b"0C": BLOCK_TYPE_FC,   # FC  in STEP 7 download (was SDB in block-list map)
+    b"0E": BLOCK_TYPE_FB,   # FB  in STEP 7 download (was SFC in block-list map)
+    b"12": BLOCK_TYPE_UDT,  # UDT in STEP 7 download (was absent)
+    # b"0D" = SFC, b"0F" = SFB: unsupported for download; left as FC/FB
+    # from ASCII_TYPE_MAP so the unsupported-block-type rejection fires.
+})
 
 S7_ERROR_CLASS_APP = 0x81
 S7_ERROR_CODE_UNSUPPORTED = 0x04
@@ -249,8 +300,8 @@ def _decode_filename(filename):
         raise BlockDownloadError(
             "Request Download bad block number: %r" % number_ascii)
 
-    if type_code in block_list.ASCII_TYPE_MAP:
-        block_type = block_list.ASCII_TYPE_MAP[type_code]
+    if type_code in DOWNLOAD_FILENAME_TYPE_MAP:
+        block_type = DOWNLOAD_FILENAME_TYPE_MAP[type_code]
     else:
         # Treat unknown block type codes as unsupported block types, not
         # malformed transport, so the caller can emit the deterministic
@@ -281,15 +332,39 @@ def _is_ascii_digits(data):
     return all(0x30 <= b <= 0x39 for b in data)
 
 
-def clear_download_exchange(session, pending_out=None, reason=None):
+def clear_download_exchange(session, pending_out=None, reason=None,
+                            stage=None, exc=None):
+    """Clear session download state and log the rejection.
+
+    If ``stage`` and/or ``exc`` are supplied they are included in the
+    WARNING line so the live-server log is immediately diagnostic.
+    """
+    pending = session.pending_download
     session.clear_pending_download()
     session.clear_pending_activations()
     if pending_out is not None:
         del pending_out[:]
     if reason is not None:
-        LOG.warning(
-            "live_block_download_rejected peer=%r reason=%s",
-            session.peer_address, reason)
+        if stage is not None and exc is not None:
+            LOG.warning(
+                "live_block_download_rejected peer=%r reason=%s "
+                "stage=%s exc=%s(%r)",
+                session.peer_address, reason, stage,
+                type(exc).__name__, str(exc))
+        elif stage is not None:
+            LOG.warning(
+                "live_block_download_rejected peer=%r reason=%s stage=%s",
+                session.peer_address, reason, stage)
+        elif exc is not None:
+            LOG.warning(
+                "live_block_download_rejected peer=%r reason=%s exc=%s(%r)",
+                session.peer_address, reason,
+                type(exc).__name__, str(exc))
+        else:
+            LOG.warning(
+                "live_block_download_rejected peer=%r reason=%s",
+                session.peer_address, reason)
+    return pending
 
 
 def handle(session, request_pdu,
@@ -305,6 +380,7 @@ def handle(session, request_pdu,
         max_mc7_bytes = max_load_memory_bytes
 
     if (request.block_type != BLOCK_TYPE_DB
+            and request.block_type != BLOCK_TYPE_SDB
             and request.block_type not in _CODE_BLOCK_TYPES):
         clear_download_exchange(session, pending_out, "unsupported_block_type")
         return encode_error_response(header.pdu_ref)
@@ -364,9 +440,24 @@ def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None,
         pending.pending_activation_state = _decode_activation_payload(
             pending, validation_cpu=validation_cpu)
         session.stage_pending_activation(pending.pending_activation_state)
-    except (DownloadEndedAckDataError, s7header.S7HeaderError):
+    except (DownloadEndedAckDataError, s7header.S7HeaderError) as _exc:
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
-        clear_download_exchange(session, pending_out, "download_ended_ack")
+        # Surface stage + exception in the rejection log and warning line.
+        # _log_reject is also called by the inner _decode_activation_payload
+        # for deep pipeline failures so it captures the original exception
+        # type.  This outer call captures transport-level / framing failures
+        # (_matching_pending_download_ended, _decode_download_ended_ack_data)
+        # as well as any other path that didn't log internally.  Duplicate
+        # records are harmless — both carry useful diagnostic context.
+        _pending = session.pending_download
+        _stage = None
+        if _pending is not None:
+            from quacks7.mc7.reject_log import classify_exception
+            _stage = classify_exception(_exc)
+            _log_reject(_pending, _exc, stage_override=_stage)
+        clear_download_exchange(
+            session, pending_out, "download_ended_ack",
+            stage=_stage, exc=_exc)
         return encode_block_consistency_response(pdu_ref)
 
     pending.outstanding_download_ended_pdu_ref = None
@@ -447,10 +538,32 @@ def _matching_pending_download_ended(session, pdu_ref):
 def _decode_activation_payload(pending, validation_cpu=None):
     if pending.block_type == BLOCK_TYPE_DB:
         return _decode_db_activation_payload(pending)
+    if pending.block_type == BLOCK_TYPE_SDB:
+        return _decode_sdb_activation_payload(pending)
     if pending.block_type in _CODE_BLOCK_TYPES:
         return _decode_code_activation_payload(
             pending, validation_cpu=validation_cpu)
     raise DownloadEndedAckDataError("Unsupported pending block type")
+
+
+# Number of raw MC7 bytes to snapshot for block-info echo-back.
+# The block-info response uses bytes [6:42] (36 bytes) and [78:90] (12 bytes)
+# of this snapshot.  90 bytes covers both slices with room to spare.
+_BLOCK_INFO_RAW_SNAP_LEN = 90
+
+
+def _snap_block_info_raw(pending):
+    """Return the first 90 bytes of pending.arrived_bytes, or None.
+
+    These bytes are stamped onto the activated block as
+    ``_quacks7_block_info_raw`` so the block-info (subfunction 0x03)
+    response can echo the exact MC7 header that STEP 7 sent — including
+    timestamps, checksum, and size words.
+    """
+    raw = pending.arrived_bytes
+    if not raw or len(raw) < _BLOCK_INFO_RAW_SNAP_LEN:
+        return None
+    return bytes(raw[:_BLOCK_INFO_RAW_SNAP_LEN])
 
 
 def _decode_db_activation_payload(pending):
@@ -464,8 +577,10 @@ def _decode_db_activation_payload(pending):
             expected_load_memory_length=expected_load_length,
             expected_data_length=expected_mc7_length)
     except LiveDbLoadMemoryDecodeError as exc:
+        _log_reject(pending, exc)
         raise DownloadEndedAckDataError(str(exc))
     except Exception as exc:
+        _log_reject(pending, exc)
         raise DownloadEndedAckDataError(str(exc))
 
     return PendingActivationState(
@@ -479,24 +594,109 @@ def _decode_db_activation_payload(pending):
         observed_load_memory_length=decoded.load_memory_length,
         expected_mc7_length=expected_mc7_length,
         observed_mc7_length=decoded.data_length,
-        deadline=pending.deadline)
+        deadline=pending.deadline,
+        block_info_header_raw=_snap_block_info_raw(pending))
+
+
+def _decode_sdb_activation_payload(pending):
+    """Accept an SDB download without decoding the binary content.
+
+    SDB blocks (System Data Blocks, hardware configuration) are not
+    executed by the awlsim CPU.  We store the raw bytes so the
+    PendingActivationState exists (required for the _INSE path), but
+    the CPU ignores the content.  The activation is a no-op.
+    """
+    raw = bytes(pending.arrived_bytes)
+    LOG.warning(
+        "live_sdb_download_stored peer=%r block_number=%d bytes=%d "
+        "(content ignored — SDB hardware config not applied)",
+        pending.filesystem, pending.block_number, len(raw))
+    return PendingActivationState(
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        filename=pending.filename,
+        filesystem=pending.filesystem,
+        decoded_data_bytes=raw,
+        interface_bytes=b"",
+        expected_load_memory_length=pending.expected_load_memory_length,
+        observed_load_memory_length=len(raw),
+        expected_mc7_length=pending.expected_mc7_length,
+        observed_mc7_length=pending.expected_mc7_length,
+        deadline=pending.deadline,
+        block_info_header_raw=_snap_block_info_raw(pending))
 
 
 def _decode_code_activation_payload(pending, validation_cpu=None):
     raw = bytes(pending.arrived_bytes)
     expected_load_length = pending.expected_load_memory_length
     expected_mc7_length = pending.expected_mc7_length
+    block_model_type = _CODE_BLOCK_MODEL_TYPES.get(pending.block_type)
+    if block_model_type is None:
+        raise DownloadEndedAckDataError(
+            "Unknown code block type 0x%02X" % pending.block_type)
+
     try:
+        validation_cpu_for_load = (
+            None if _capture_mode_enabled() else validation_cpu)
         artifact = validate_live_code_load_memory(
             raw,
-            expected_block_type=_CODE_BLOCK_MODEL_TYPES[pending.block_type],
+            expected_block_type=block_model_type,
             expected_block_number=pending.block_number,
             expected_load_memory_length=expected_load_length,
             expected_mc7_length=expected_mc7_length,
+            validation_cpu=validation_cpu_for_load)
+    except LiveCodeDisasmIngestError as exc:
+        # Opcode coverage gap (2.9% disassembler gap): fall back to NOP stub
+        # so the download handshake completes.  The stub replaces the real
+        # block — monitoring will show dead values until ADR-0099 closes the
+        # gap.  Honest log: "stub" not "real".
+        # reject_log cross-reference only (bytes already in gap_log):
+        _log_reject(pending, exc, stage_override="disasm_gap",
+                    dump_bytes=False)
+        LOG.warning(
+            "live_block_download_stub_commit peer=%r "
+            "block_type=0x%02X block_number=%d reason=disasm_gap(%s) — "
+            "committing NOP stub; real MC7 NOT executed",
+            pending.filesystem, pending.block_type, pending.block_number, exc)
+        return _decode_code_activation_framing_fallback(
+            pending, raw, block_model_type,
+            expected_load_length, expected_mc7_length,
             validation_cpu=validation_cpu)
-    except (KeyError, LiveCodeIngestError) as exc:
+    except KeyError as exc:
+        _log_reject(pending, exc)
+        if _capture_mode_enabled():
+            LOG.warning(
+                "live_block_download_capture_stub peer=%r "
+                "block_type=0x%02X block_number=%d "
+                "stage=awl_pipeline_keyerror exc=KeyError(%r) — "
+                "capture mode: stubbing instead of hard-reject",
+                pending.filesystem, pending.block_type,
+                pending.block_number, str(exc))
+            return _capture_mode_stub_with_fallback(
+                pending, raw, block_model_type,
+                expected_load_length, expected_mc7_length,
+                validation_cpu=validation_cpu)
+        raise DownloadEndedAckDataError(str(exc))
+    except LiveCodeIngestError as exc:
+        _log_reject(pending, exc)
+        if _capture_mode_enabled():
+            from quacks7.mc7.reject_log import classify_exception
+            stage = classify_exception(exc)
+            LOG.warning(
+                "live_block_download_capture_stub peer=%r "
+                "block_type=0x%02X block_number=%d "
+                "stage=%s exc=%s(%r) — "
+                "capture mode: stubbing instead of hard-reject",
+                pending.filesystem, pending.block_type,
+                pending.block_number, stage,
+                type(exc).__name__, str(exc))
+            return _capture_mode_stub_with_fallback(
+                pending, raw, block_model_type,
+                expected_load_length, expected_mc7_length,
+                validation_cpu=validation_cpu)
         raise DownloadEndedAckDataError(str(exc))
     except Exception as exc:
+        _log_reject(pending, exc)
         raise DownloadEndedAckDataError(str(exc))
 
     return PendingActivationState(
@@ -513,7 +713,240 @@ def _decode_code_activation_payload(pending, validation_cpu=None):
         deadline=pending.deadline,
         parsed_block=artifact.parsed_block,
         awl_text=artifact.awl_text,
-        parse_tree=artifact.parse_tree)
+        parse_tree=artifact.parse_tree,
+        block_info_header_raw=_snap_block_info_raw(pending))
+
+
+def _capture_mode_stub_with_fallback(
+        pending, raw, block_model_type,
+        expected_load_length, expected_mc7_length,
+        validation_cpu=None):
+    """Capture-mode stub dispatch: framing-fallback first, force-stub second.
+
+    Try the existing framing fallback (which works when only the AWL pipeline
+    fails but the MC7 header/lengths are valid).  If the framing fallback also
+    raises (e.g. length mismatch means decode_live_code_load_memory fails too),
+    fall back to _capture_mode_force_stub which bypasses ALL byte-level checks
+    and builds the stub purely from pending identity metadata.
+
+    This is the single call-site for capture-mode stubbing so the disasm-gap
+    path (which also calls _decode_code_activation_framing_fallback) is not
+    affected.
+    """
+    try:
+        return _decode_code_activation_framing_fallback(
+            pending, raw, block_model_type,
+            expected_load_length, expected_mc7_length,
+            validation_cpu=validation_cpu)
+    except DownloadEndedAckDataError:
+        # Framing fallback also failed (bad lengths, bad pp-header, etc.).
+        # Force-stub: build a NOP directly from pending identity.
+        return _capture_mode_force_stub(
+            pending, block_model_type, validation_cpu=validation_cpu)
+
+
+def _capture_mode_force_stub(pending, block_model_type, validation_cpu=None):
+    """Capture-mode unconditional stub: bypass ALL framing/length checks.
+
+    Called only when AWLSIM_DOWNLOAD_CAPTURE_MODE=1 and the normal
+    pipeline + framing-fallback both failed (e.g. length mismatch means
+    decode_live_code_load_memory would also raise).  Builds a NOP stub
+    PendingActivationState using only the declared identity from ``pending``
+    — no bytes from the raw payload are trusted.
+
+    The resulting staged block has empty interface bytes, NOP body, and
+    observed lengths set to expected (so _INSE staging checks pass).
+    """
+    stub_awl = _make_stub_awl(block_model_type, pending.block_number)
+    try:
+        parse_tree = _parse_stub_awl(
+            stub_awl,
+            block_model_type=block_model_type,
+            block_number=pending.block_number,
+            validation_cpu=validation_cpu)
+    except Exception as exc:
+        raise DownloadEndedAckDataError(
+            "capture force-stub load failed: " + str(exc))
+
+    LOG.warning(
+        "live_block_download_capture_force_stub peer=%r "
+        "block_type=0x%02X block_number=%d "
+        "framing bypassed — capture mode unconditional stub",
+        pending.filesystem, pending.block_type, pending.block_number)
+    return PendingActivationState(
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        filename=pending.filename,
+        filesystem=pending.filesystem,
+        decoded_data_bytes=b"",
+        interface_bytes=b"",
+        expected_load_memory_length=pending.expected_load_memory_length,
+        observed_load_memory_length=pending.expected_load_memory_length,
+        expected_mc7_length=pending.expected_mc7_length,
+        observed_mc7_length=pending.expected_mc7_length,
+        deadline=pending.deadline,
+        parsed_block=None,
+        awl_text=stub_awl,
+        parse_tree=parse_tree,
+        block_info_header_raw=_snap_block_info_raw(pending))
+
+
+def _decode_code_activation_framing_fallback(
+        pending, raw, block_model_type,
+        expected_load_length, expected_mc7_length,
+        validation_cpu=None):
+    """BUG #1 fallback: validate framing only and build a minimal stub AWL.
+
+    Real STEP 7 MC7 may contain opcodes the disassembler does not recognise,
+    causing validate_live_code_load_memory to raise LiveCodeIngestError.
+    When framing is valid (pp signature, correct identity and lengths) we
+    stage a minimal stub AWL so the protocol handshake completes and the CPU
+    gets a loadable block.  The stub body is NOP 0 / BE — it replaces the
+    live block with a no-op, not the real downloaded code.
+    """
+    try:
+        decoded = decode_live_code_load_memory(
+            raw,
+            expected_block_type=block_model_type,
+            expected_block_number=pending.block_number,
+            expected_load_memory_length=expected_load_length,
+            expected_mc7_length=expected_mc7_length)
+    except LiveCodeLoadMemoryDecodeError as exc:
+        _log_reject(pending, exc)
+        raise DownloadEndedAckDataError(
+            "framing fallback: " + str(exc))
+    except Exception as exc:
+        _log_reject(pending, exc)
+        raise DownloadEndedAckDataError(str(exc))
+
+    stub_awl = _make_stub_awl(block_model_type, pending.block_number)
+    try:
+        parse_tree = _parse_stub_awl(
+            stub_awl,
+            block_model_type=block_model_type,
+            block_number=pending.block_number,
+            validation_cpu=validation_cpu)
+    except Exception as exc:
+        raise DownloadEndedAckDataError(
+            "framing fallback stub load failed: " + str(exc))
+
+    LOG.warning(
+        "live_block_download_stub_staged peer=%r "
+        "block_type=0x%02X block_number=%d "
+        "stub replaces real MC7 — disassembler coverage incomplete",
+        pending.filesystem, pending.block_type, pending.block_number)
+    return PendingActivationState(
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        filename=pending.filename,
+        filesystem=pending.filesystem,
+        decoded_data_bytes=decoded.mc7_bytes,
+        interface_bytes=decoded.interface_bytes,
+        expected_load_memory_length=expected_load_length,
+        observed_load_memory_length=decoded.load_memory_length,
+        expected_mc7_length=expected_mc7_length,
+        observed_mc7_length=decoded.mc7_length,
+        deadline=pending.deadline,
+        parsed_block=None,
+        awl_text=stub_awl,
+        parse_tree=parse_tree,
+        block_info_header_raw=_snap_block_info_raw(pending))
+
+
+# AWL stub templates for each code block type.
+# OB stub includes a 20-byte TEMP array to satisfy awlsim's OB pre-set machinery.
+_AWL_STUB_TEMPLATES = {
+    BlockType.OB: (
+        "ORGANIZATION_BLOCK OB {n}\r\n"
+        "VAR_TEMP\r\n"
+        "    OB_TEMP : ARRAY[0..19] OF BYTE;\r\n"
+        "END_VAR\r\n"
+        "BEGIN\r\n"
+        "    NOP 0\r\n"
+        "END_ORGANIZATION_BLOCK\r\n"
+    ),
+    BlockType.FC: (
+        "FUNCTION FC {n} : VOID\r\n"
+        "BEGIN\r\n"
+        "    NOP 0\r\n"
+        "END_FUNCTION\r\n"
+    ),
+    BlockType.FB: (
+        "FUNCTION_BLOCK FB {n}\r\n"
+        "BEGIN\r\n"
+        "    NOP 0\r\n"
+        "END_FUNCTION_BLOCK\r\n"
+    ),
+    BlockType.UDT: (
+        "TYPE UDT {n}\r\n"
+        "STRUCT\r\n"
+        "    _stub : BYTE;\r\n"
+        "END_STRUCT;\r\n"
+        "END_TYPE\r\n"
+    ),
+}
+
+
+def _make_stub_awl(block_model_type, block_number):
+    template = _AWL_STUB_TEMPLATES.get(block_model_type)
+    if template is None:
+        raise DownloadEndedAckDataError(
+            "No stub template for block type %r" % block_model_type)
+    return template.format(n=block_number)
+
+
+def _parse_stub_awl(awl_text, block_model_type, block_number,
+                    validation_cpu=None):
+    from awlsim.awlcompiler.tokenizer import AwlParser
+    from awlsim.common.sources import AwlSource
+    from awlsim.core.main import AwlSim
+    parser = AwlParser()
+    parser.parseData(awl_text.encode(AwlSource.ENCODING))
+    parse_tree = parser.getParseTree()
+    sim = AwlSim()
+    sim.reset()
+    sim.load(parse_tree, rebuild=False)
+    sim.getCPU().build()
+    return parse_tree
+
+
+def _log_reject(pending, exc, stage_override=None, dump_bytes=True):
+    """Write a reject-log record for ``pending`` + ``exc``.
+
+    Never raises — fail-open.  Called from every hard-reject / non-commit
+    point so failing blocks self-report their exact stage and bytes.
+
+    Parameters
+    ----------
+    pending:         the ``PendingDownload`` at the time of rejection.
+    exc:             the exception that caused the reject (may be None).
+    stage_override:  supply a STAGE_* constant to bypass classify_exception()
+                     (used for disasm_gap cross-references).
+    dump_bytes:      forwarded to reject_log.record_reject(); pass False for
+                     disasm_gap cross-refs (bytes already in gap_log).
+    """
+    try:
+        from quacks7.mc7.reject_log import classify_exception, record_reject
+        if stage_override is not None:
+            stage = stage_override
+        elif exc is not None:
+            stage = classify_exception(exc)
+        else:
+            from quacks7.mc7.reject_log import STAGE_UNKNOWN
+            stage = STAGE_UNKNOWN
+        record_reject(
+            block_type=pending.block_type,
+            block_number=pending.block_number,
+            stage=stage,
+            arrived_bytes=bytes(pending.arrived_bytes)
+            if pending.arrived_bytes else b"",
+            load_memory_length=pending.expected_load_memory_length,
+            mc7_length=pending.expected_mc7_length,
+            exc=exc,
+            dump_bytes=dump_bytes,
+        )
+    except Exception:
+        LOG.debug("_log_reject failed (non-fatal)", exc_info=True)
 
 
 def _best_effort_pdu_ref(pdu):

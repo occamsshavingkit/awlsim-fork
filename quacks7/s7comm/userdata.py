@@ -8,7 +8,9 @@
 # with parameter_length = 8; the short form (parameter_length = 4)
 # exists but is not used for any v1 handler.
 #
-# Long-form parameter sub-header (12 bytes):
+# Two sub-header forms exist on the wire:
+#
+# Long-form parameter sub-header (plen=0x08, 12 bytes total):
 #   0-2  parameter head:    0x00 0x01 0x12 (marker)
 #   3    parameter length:  0x08
 #   4    method:            0x11 = request, 0x12 = response
@@ -21,6 +23,20 @@
 #   9    last data unit flag (0 = more, 1 = this is last)
 #   10-11 error code (big-endian)
 #
+# Short-form parameter sub-header (plen=0x04, 8 bytes total):
+#   0-2  parameter head:    0x00 0x01 0x12 (marker)
+#   3    parameter length:  0x04
+#   4    method:            0x11 = request
+#   5    method type (upper nibble) | function group (lower nibble)
+#   6    subfunction
+#   7    sequence number
+#   (no data_unit_ref / last_data_unit / error_code — absent from
+#    request PDUs sent by real STEP 7 v5.x / SIMATIC Manager)
+#
+# Our own client (S7Client.read_szl) emits the long form (plen=0x08).
+# Real STEP 7 / SIMATIC Manager sends the short form (plen=0x04).
+# decode() accepts both; encode() always produces the long form.
+#
 # Reference: docs/architecture/06_S7COMM_PROTOCOL_V1.md §Layer 4 / Userdata.
 #
 
@@ -29,7 +45,9 @@ import struct
 
 USERDATA_PARAM_MARKER = bytes([0x00, 0x01, 0x12])
 USERDATA_PARAM_LONG = 0x08
-USERDATA_SUBHEADER_SIZE = 12
+USERDATA_PARAM_SHORT = 0x04
+USERDATA_SUBHEADER_SIZE = 12        # long-form (plen=0x08)
+USERDATA_SUBHEADER_SIZE_SHORT = 8   # short-form (plen=0x04, STEP 7 requests)
 
 # Method direction.
 METHOD_REQUEST = 0x11
@@ -94,32 +112,60 @@ def encode(sub):
 
 
 def decode(data):
-    """Parse a 12-byte userdata sub-header."""
-    if len(data) < USERDATA_SUBHEADER_SIZE:
+    """Parse a userdata parameter sub-header.
+
+    Accepts both the long form (plen=0x08, 12 bytes) used by our own
+    client and the short form (plen=0x04, 8 bytes) sent by real STEP 7 /
+    SIMATIC Manager.  The short form omits data_unit_ref, last_data_unit,
+    and error_code; those fields are left at their defaults (0, END, 0).
+    """
+    # Need at least the marker + plen byte to identify the form.
+    if len(data) < 4:
         raise UserdataError(
             "Userdata sub-header too short: %d bytes" % len(data))
     if data[:3] != USERDATA_PARAM_MARKER:
         raise UserdataError(
             "Userdata marker bytes wrong: %s" % data[:3].hex())
     plen = data[3]
-    if plen != USERDATA_PARAM_LONG:
-        raise UserdataError(
-            "Userdata param length %d unsupported (v1 long-form only)" % plen)
-    method = data[4]
-    mt_fg = data[5]
-    method_type = mt_fg & 0xF0
-    function_group = mt_fg & 0x0F
-    subfunction = data[6]
-    sequence = data[7]
-    data_unit_ref = data[8]
-    last_data_unit = data[9]
-    error_code = struct.unpack(">H", data[10:12])[0]
-    return UserdataSubHeader(
-        method=method, method_type=method_type,
-        function_group=function_group,
-        subfunction=subfunction, sequence=sequence,
-        data_unit_ref=data_unit_ref,
-        last_data_unit=last_data_unit, error_code=error_code)
+    if plen == USERDATA_PARAM_SHORT:
+        # Short form: 8 bytes total (marker[3] + plen[1] + 4 payload bytes).
+        if len(data) < USERDATA_SUBHEADER_SIZE_SHORT:
+            raise UserdataError(
+                "Userdata short-form sub-header too short: %d bytes" % len(data))
+        method = data[4]
+        mt_fg = data[5]
+        method_type = mt_fg & 0xF0
+        function_group = mt_fg & 0x0F
+        subfunction = data[6]
+        sequence = data[7]
+        return UserdataSubHeader(
+            method=method, method_type=method_type,
+            function_group=function_group,
+            subfunction=subfunction, sequence=sequence,
+            data_unit_ref=0,
+            last_data_unit=LAST_DATA_UNIT_END, error_code=0)
+    if plen == USERDATA_PARAM_LONG:
+        # Long form: 12 bytes total.
+        if len(data) < USERDATA_SUBHEADER_SIZE:
+            raise UserdataError(
+                "Userdata long-form sub-header too short: %d bytes" % len(data))
+        method = data[4]
+        mt_fg = data[5]
+        method_type = mt_fg & 0xF0
+        function_group = mt_fg & 0x0F
+        subfunction = data[6]
+        sequence = data[7]
+        data_unit_ref = data[8]
+        last_data_unit = data[9]
+        error_code = struct.unpack(">H", data[10:12])[0]
+        return UserdataSubHeader(
+            method=method, method_type=method_type,
+            function_group=function_group,
+            subfunction=subfunction, sequence=sequence,
+            data_unit_ref=data_unit_ref,
+            last_data_unit=last_data_unit, error_code=error_code)
+    raise UserdataError(
+        "Userdata param length 0x%02X unsupported (expected 0x04 or 0x08)" % plen)
 
 
 def build_request_subheader(function_group, subfunction, sequence=0):
