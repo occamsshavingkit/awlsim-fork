@@ -3,8 +3,11 @@
 # QuackS7 — Tests for live code-block Request Download (S7 function 0x1A).
 #
 
+import os
 import struct
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from awlsim.awlcompiler.tokenizer import AwlParser
 from awlsim.common.sources import AwlSource
@@ -101,14 +104,74 @@ def _raw_code_payload(block_type, block_number=1, mc7=b"\x00\x00\x65\x00",
     return bytes(raw)
 
 
-def _complete_download(session, req, raw):
+def _complete_download(session, req, raw, validation_cpu=None):
     block_download.handle(session, req)
     block_download.encode_download_block_job(session, pdu_ref=0x4300)
     block_download.handle_download_block_ack_data(
         session, _download_block_ack_data_pdu(0x4300, raw))
     block_download.encode_download_ended_job(session, pdu_ref=0x4500)
     return block_download.handle_download_ended_ack_data(
-        session, _download_ended_ack_data_pdu(0x4500))
+        session, _download_ended_ack_data_pdu(0x4500),
+        validation_cpu=validation_cpu)
+
+
+def _record_value(record, field):
+    if isinstance(record, dict):
+        return record[field]
+    return getattr(record, field)
+
+
+def _transfer_records(session):
+    accessors = (
+        "get_transfer_evidence_records",
+        "transfer_evidence_records",
+        "s7comm_transfer_evidence",
+        "block_transfer_evidence",
+        "block_transfer_records",
+    )
+    for accessor in accessors:
+        if not hasattr(session, accessor):
+            continue
+        records = getattr(session, accessor)
+        if callable(records):
+            records = records()
+        return list(records)
+    raise AssertionError(
+        "S7Session must expose S7comm Block Transfer evidence records")
+
+
+def _finish_record(session):
+    records = [
+        record for record in _transfer_records(session)
+        if _record_value(record, "boundary") == "finish"
+    ]
+    if len(records) != 1:
+        raise AssertionError("expected exactly one finish record")
+    return records[0]
+
+
+def _assert_activation_rejected(testcase, session, block_type, block_number,
+                                observed_length=None, mc7_length=None,
+                                mc7_gate_status="pass"):
+    testcase.assertEqual(session.pending_activations, {})
+    record = _finish_record(session)
+    testcase.assertEqual(_record_value(record, "state"), "guard_blocked")
+    testcase.assertEqual(
+        _record_value(record, "completion_status"), "activation_rejected")
+    testcase.assertEqual(
+        _record_value(record, "mc7_gate_status"), mc7_gate_status)
+    testcase.assertEqual(_record_value(record, "activation_gate"), "blocked")
+    testcase.assertEqual(_record_value(record, "block_type"), block_type)
+    testcase.assertEqual(_record_value(record, "block_number"), block_number)
+    testcase.assertIsNotNone(_record_value(record, "frame_ref"))
+    if observed_length is not None:
+        testcase.assertEqual(
+            _record_value(record, "observed_length"), observed_length)
+    if mc7_length is not None:
+        testcase.assertIn(
+            ":mc7=%d:" % mc7_length,
+            _record_value(record, "frame_ref"))
+    return record
 
 
 def _cpu_with_fc1():
@@ -124,6 +187,20 @@ def _cpu_with_fc1():
         "BEGIN\r\n"
         "    NOP 0\r\n"
         "END_FUNCTION\r\n")
+    parser = AwlParser()
+    parser.parseData(awl.encode(AwlSource.ENCODING))
+    sim = AwlSim()
+    sim.reset()
+    sim.load(parser.getParseTree(), rebuild=True)
+    return sim.getCPU()
+
+
+def _cpu_with_fb41():
+    awl = (
+        "FUNCTION_BLOCK FB 41\r\n"
+        "BEGIN\r\n"
+        "    NOP 0\r\n"
+        "END_FUNCTION_BLOCK\r\n")
     parser = AwlParser()
     parser.parseData(awl.encode(AwlSource.ENCODING))
     sim = AwlSim()
@@ -200,6 +277,18 @@ class CodeRequestDownloadTest(unittest.TestCase):
         self.assertEqual(param, b"")
         self.assertEqual(data, b"")
         self.assertIsNone(session.pending_download)
+        self.assertEqual(session.pending_activations, {})
+        records = _transfer_records(session)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(_record_value(record, "boundary"), "request")
+        self.assertEqual(_record_value(record, "status"), "rejected")
+        self.assertEqual(_record_value(record, "state"), "guard_blocked")
+        self.assertEqual(
+            _record_value(record, "completion_status"), "request_rejected")
+        self.assertEqual(
+            _record_value(record, "mc7_gate_status"), "not_evaluated")
+        self.assertEqual(_record_value(record, "activation_gate"), "blocked")
 
 
 class CodeDownloadEndedValidationTest(unittest.TestCase):
@@ -227,18 +316,17 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
 
                 self.assertIsNone(resp)
                 self.assertIsNone(session.pending_download)
-                staged = session.pending_activations[
-                    session.pending_activation_key(
-                        _download_block_type_for_ascii(type_code),
-                        block_number)]
-                self.assertIsNotNone(staged)
-                self.assertEqual(staged.block_number, block_number)
-                self.assertEqual(staged.observed_load_memory_length, len(raw))
-                self.assertEqual(
-                    staged.observed_mc7_length,
-                    0 if model_block_type == BlockType.UDT else 4)
-                self.assertIn("END_", staged.awl_text)
-                self.assertIsNotNone(staged.parse_tree)
+                _assert_activation_rejected(
+                    self,
+                    session,
+                    _download_block_type_for_ascii(type_code),
+                    block_number,
+                    observed_length=len(raw),
+                    mc7_length=(
+                        0 if model_block_type == BlockType.UDT else 4),
+                    mc7_gate_status=(
+                        "not_applicable"
+                        if model_block_type == BlockType.UDT else "pass"))
 
     def test_code_download_ended_rejects_identity_mismatch_and_cleans_state(self):
         session = _ready_session()
@@ -260,8 +348,8 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
 
     def test_code_download_ended_stubs_unknown_mc7_via_framing_fallback(self):
         # BUG #1 fix: unknown MC7 opcodes now trigger a stub-AWL fallback
-        # rather than a hard rejection.  The block is staged (pending_download
-        # cleared, pending_activations populated) so _INSE can activate it.
+        # rather than a hard rejection. T113 keeps the validation path but
+        # blocks live activation.
         session = _ready_session()
         raw = _raw_code_payload(BlockType.OB, mc7=b"\xff\xff")
         req = _request_download_pdu(
@@ -269,14 +357,11 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
 
         resp = _complete_download(session, req, raw)
 
-        # Fallback succeeded: handle_download_ended_ack_data returns None
         self.assertIsNone(resp)
         self.assertIsNone(session.pending_download)
-        # Staged activation is present with a stub parse_tree
-        staged = session.pending_activations.get(
-            session.pending_activation_key(block_download.BLOCK_TYPE_OB, 1))
-        self.assertIsNotNone(staged)
-        self.assertIsNotNone(staged.parse_tree)
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_OB, 1,
+            observed_length=len(raw), mc7_length=2)
 
     def test_code_download_ended_uses_existing_cpu_context_for_calls(self):
         cpu = _cpu_with_fc1()
@@ -298,10 +383,125 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
 
         self.assertIsNone(resp)
         self.assertIsNone(session.pending_download)
-        self.assertIsNotNone(session.pending_activations[
-            session.pending_activation_key(block_download.BLOCK_TYPE_OB, 2)])
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_OB, 2,
+            observed_length=len(raw), mc7_length=4)
         self.assertIsNotNone(cpu.getOB(1))
         self.assertIsNone(cpu.getOB(2))
+
+    def test_fast_capture_stages_stub_and_writes_raw_without_validation(self):
+        session = _ready_session()
+        raw = _raw_code_payload(
+            BlockType.FC, block_number=7, mc7=b"\x00\x00\x65\x00")
+        req = _request_download_pdu(
+            type_code=b"0D", block_number=7,
+            load_memory_length=len(raw), mc7_length=4)
+
+        with tempfile.TemporaryDirectory() as capture_dir, \
+                patch.dict(os.environ, {
+                    "AWLSIM_DOWNLOAD_FAST_CAPTURE": "1",
+                    "AWLSIM_DOWNLOAD_FAST_CAPTURE_DIR": capture_dir,
+                }), \
+                patch.object(
+                    block_download, "validate_live_code_load_memory",
+                    side_effect=AssertionError(
+                        "fast capture must not validate live code")) \
+                as validate_live_code:
+            with self.assertLogs(
+                    "quacks7.s7comm.functions.block_download",
+                    level="WARNING") as logs:
+                resp = _complete_download(session, req, raw)
+
+            self.assertFalse(validate_live_code.called)
+            self.assertIsNone(resp)
+            self.assertIsNone(session.pending_download)
+            capture_files = os.listdir(capture_dir)
+            self.assertEqual(len(capture_files), 1)
+            capture_path = os.path.join(capture_dir, capture_files[0])
+            with open(capture_path, "rb") as capture_file:
+                self.assertEqual(capture_file.read(), raw)
+
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_FC, 7,
+            observed_length=len(raw), mc7_length=4,
+            mc7_gate_status="fail")
+        self.assertTrue(any(
+            "captured real MC7" in line
+            and "real MC7 NOT executed" in line
+            for line in logs.output))
+
+    def test_code_download_ended_accepts_missing_sfb_call_dependency(self):
+        session = _ready_session()
+        raw = _raw_code_payload(
+            BlockType.FC, block_number=99,
+            mc7=b"\xff\xbf\x00\x63\x65\x00")
+        req = _request_download_pdu(
+            type_code=b"0D", block_number=99,
+            load_memory_length=len(raw), mc7_length=6)
+
+        resp = _complete_download(session, req, raw)
+
+        self.assertIsNone(resp)
+        self.assertIsNone(session.pending_download)
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_FC, 99,
+            observed_length=len(raw), mc7_length=6)
+
+    def test_code_download_ended_accepts_mixed_deferred_call_and_db_reference(self):
+        session = _ready_session()
+        raw = _raw_code_payload(
+            BlockType.FC, block_number=99,
+            mc7=(
+                b"\xff\xb8\x00\x29"
+                b"\x7f\x00\x00\x63"
+                b"\x41\x40\x00\x00"
+                b"\x65\x00"))
+        req = _request_download_pdu(
+            type_code=b"0D", block_number=99,
+            load_memory_length=len(raw), mc7_length=14)
+
+        resp = _complete_download(session, req, raw)
+
+        self.assertIsNone(resp)
+        self.assertIsNone(session.pending_download)
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_FC, 99,
+            observed_length=len(raw), mc7_length=14)
+
+    def test_code_download_ended_accepts_deferred_fb_call_missing_instance_db(self):
+        session = _ready_session()
+        raw = _raw_code_payload(
+            BlockType.FC, block_number=99,
+            mc7=b"\xff\xf1\x00\x29\x00\x63\x65\x00")
+        req = _request_download_pdu(
+            type_code=b"0D", block_number=99,
+            load_memory_length=len(raw), mc7_length=8)
+
+        resp = _complete_download(session, req, raw)
+
+        self.assertIsNone(resp)
+        self.assertIsNone(session.pending_download)
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_FC, 99,
+            observed_length=len(raw), mc7_length=8)
+
+    def test_code_download_ended_accepts_call_fb_without_instance_db(self):
+        session = _ready_session()
+        raw = _raw_code_payload(
+            BlockType.FC, block_number=99,
+            mc7=b"\xff\xb8\x00\x29\x65\x00")
+        req = _request_download_pdu(
+            type_code=b"0D", block_number=99,
+            load_memory_length=len(raw), mc7_length=6)
+
+        resp = _complete_download(
+            session, req, raw, validation_cpu=_cpu_with_fb41())
+
+        self.assertIsNone(resp)
+        self.assertIsNone(session.pending_download)
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_FC, 99,
+            observed_length=len(raw), mc7_length=6)
 
     def test_code_download_validation_does_not_share_live_blocks(self):
         cpu = _cpu_with_fc1()
@@ -353,8 +553,9 @@ class CodeDownloadEndedValidationTest(unittest.TestCase):
         self.assertIsNot(shadow_fc1, live_fc1)
         self.assertIsNot(shadow_ob1_lstack, live_ob1_lstack)
         self.assertIsNone(session.pending_download)
-        self.assertIsNotNone(session.pending_activations[
-            session.pending_activation_key(block_download.BLOCK_TYPE_OB, 2)])
+        _assert_activation_rejected(
+            self, session, block_download.BLOCK_TYPE_OB, 2,
+            observed_length=len(raw), mc7_length=4)
         self.assertIs(cpu.getOB(1), live_ob1)
         self.assertIs(cpu.getFC(1), live_fc1)
         self.assertIs(live_ob1.lstack, live_ob1_lstack)

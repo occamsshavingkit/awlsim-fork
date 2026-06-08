@@ -17,6 +17,7 @@ import struct
 import threading
 import time
 import unittest
+from unittest import mock
 
 from awlsim.common.blockinfo import BlockInfo
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
@@ -585,6 +586,70 @@ class S7CommServerIntegrationTest(unittest.TestCase):
                 self.assertEqual(
                     s7header.decode(s7_ctl_ack).msg_type,
                     s7header.S7_TYPE_ACK_DATA)
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_ready_job_is_tracked_only_while_handler_runs(self):
+        server, thread, host, port, cpu = self._start_server()
+        try:
+            client = self._connect_ready_client(host, port)
+            session = self._single_session(server)
+            observed = {}
+            original_handle = read_var.handle
+
+            def tracking_handle(handler_session, s7_pdu, handler_cpu):
+                header = s7header.decode(s7_pdu)
+                observed["job"] = handler_session.outstanding_jobs.get(
+                    header.pdu_ref)
+                return original_handle(handler_session, s7_pdu, handler_cpu)
+
+            try:
+                with mock.patch.object(read_var, "handle", tracking_handle):
+                    rv_req = read_var.encode_request(
+                        pdu_ref=0x0820,
+                        items=[(address.TS_BYTE, 1, 0,
+                                address.AREA_FLAGS, 10, 0)])
+                    rv_ack = client.exchange(
+                        tpkt.encode(cotp.encode_dt(rv_req)))
+
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(rv_ack))
+                self.assertEqual(
+                    s7header.decode(s7_ack).msg_type,
+                    s7header.S7_TYPE_ACK_DATA)
+                job = observed.get("job")
+                self.assertIsNotNone(job)
+                self.assertEqual(job.pdu_reference, 0x0820)
+                self.assertEqual(job.direction, "server_inbound")
+                self.assertEqual(session.outstanding_jobs, {})
+            finally:
+                client.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_ready_job_over_negotiated_inbound_queue_gets_no_response(self):
+        server, thread, host, port, cpu = self._start_server()
+        try:
+            client = self._connect_ready_client(host, port)
+            session = self._single_session(server)
+            try:
+                existing = session.register_outstanding_job(
+                    pdu_ref=0x0830,
+                    operation="test_existing_inbound",
+                    expected_msg_types=(s7header.S7_TYPE_ACK_DATA,),
+                    direction="server_inbound")
+                self.assertEqual(existing.pdu_reference, 0x0830)
+
+                rv_req = read_var.encode_request(
+                    pdu_ref=0x0831,
+                    items=[(address.TS_BYTE, 1, 0,
+                            address.AREA_FLAGS, 10, 0)])
+                client.sock.settimeout(0.2)
+                client.send_no_reply(tpkt.encode(cotp.encode_dt(rv_req)))
+                with self.assertRaises(socket.timeout):
+                    client.sock.recv(1)
+                self.assertEqual(list(session.outstanding_jobs), [0x0830])
             finally:
                 client.close()
         finally:

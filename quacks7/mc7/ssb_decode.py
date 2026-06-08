@@ -59,6 +59,10 @@ SSB_TYPE_CODES = {
     0x11: "STRUCT",
 }
 
+_DB_STORAGE_TYPE_ALIASES = {
+    "ANY": "ARRAY[0..9] OF BYTE",
+}
+
 
 class SSBVariable:
     """A single variable decoded from the SSB."""
@@ -252,7 +256,9 @@ def format_ssb_as_awl(sections: List[SSBSection], block_type: int,
             lines.append("\tSTRUCT")
             for i, var in enumerate(all_vars):
                 name = f"var_{i:04d}"
-                lines.append(f"\t\t{name} : {var.data_type};\t// @{var.byte_offset}.{var.bit_offset}")
+                data_type = _DB_STORAGE_TYPE_ALIASES.get(
+                    var.data_type, var.data_type)
+                lines.append(f"\t\t{name} : {data_type};\t// @{var.byte_offset}.{var.bit_offset}")
             lines.append("\tEND_STRUCT")
         return "\r\n".join(lines)
 

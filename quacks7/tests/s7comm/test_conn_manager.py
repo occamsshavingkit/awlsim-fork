@@ -140,6 +140,53 @@ class ConnectionReadWriteTest(unittest.TestCase):
             conn.close()
             self._stop(server, thread)
 
+    def test_exposes_client_owned_session_lifecycle(self):
+        """S7Connection exposes the active S7Client session without mirroring it."""
+        server, thread, host, port, cpu = self._start_server()
+        try:
+            conn = S7Connection(1, host, port)
+            self.assertIsNone(conn.session)
+            self.assertFalse(hasattr(conn, "accepted_route"))
+
+            conn.read_var([
+                (address.TS_BYTE, 1, 0, address.AREA_FLAGS, 0, 0),
+            ])
+            session = conn.session
+            self.assertIs(session, conn._client._session)
+            self.assertTrue(session.is_ready)
+
+            session.configure_redundant_routes(
+                expected_role="active",
+                active_tsap=session.tsap_local,
+                standby_tsap=b"\x01\x23",
+                evidence_ref="EV-001:s7-400h-route-validation",
+            )
+            session.validate_redundant_route(
+                route_source="TSAP",
+                redundancy_id=0x0000,
+            )
+            accepted = session.accepted_route
+
+            conn.write_var([
+                ((address.TS_BYTE, 1, 0, address.AREA_FLAGS, 1, 0),
+                 b"\x5A"),
+            ])
+            self.assertIs(conn.session, session)
+            self.assertIs(session.accepted_route, accepted)
+
+            conn.close()
+            self.assertIsNone(conn.session)
+
+            conn.read_var([
+                (address.TS_BYTE, 1, 0, address.AREA_FLAGS, 1, 0),
+            ])
+            self.assertIsNot(conn.session, session)
+            self.assertTrue(conn.session.is_ready)
+            self.assertIsNone(conn.session.accepted_route)
+        finally:
+            conn.close()
+            self._stop(server, thread)
+
 
 if __name__ == "__main__":
     unittest.main()

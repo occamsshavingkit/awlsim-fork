@@ -65,6 +65,40 @@ class CotpEncodeConnectTest(unittest.TestCase):
         # LI = 6 fixed + 3 for tpdu_size param = 9
         self.assertEqual(wire[0], 9)
 
+    def test_encode_decode_cc_reference_boundaries(self):
+        cc = CotpConnect(
+            pdu_type=COTP_PDU_CC,
+            dst_ref=0xFFFF, src_ref=0x0000,
+            class_options=0x00,
+            tpdu_size_code=0x0D,
+            src_tsap=b"\x03\x00", dst_tsap=b"\x03\x03")
+        parsed = decode_connect(encode_connect(cc))
+        self.assertEqual(parsed.pdu_type, COTP_PDU_CC)
+        self.assertEqual(parsed.dst_ref, 0xFFFF)
+        self.assertEqual(parsed.src_ref, 0x0000)
+        self.assertEqual(parsed.tpdu_size_code, 0x0D)
+        self.assertEqual(parsed.src_tsap, b"\x03\x00")
+        self.assertEqual(parsed.dst_tsap, b"\x03\x03")
+
+    def test_encode_rejects_non_cr_cc_pdu_type(self):
+        bad = CotpConnect(
+            pdu_type=COTP_PDU_DT,
+            dst_ref=0, src_ref=1,
+            src_tsap=b"\x01\x00", dst_tsap=b"\x01\x02")
+        with self.assertRaises(COTPError):
+            encode_connect(bad)
+
+    def test_encode_rejects_tpdu_size_outside_s7_range(self):
+        for tpdu_size_code in (0x06, 0x0E):
+            cr = CotpConnect(
+                pdu_type=COTP_PDU_CR,
+                dst_ref=0, src_ref=1,
+                tpdu_size_code=tpdu_size_code,
+                src_tsap=b"\x01\x00", dst_tsap=b"\x01\x02")
+            with self.subTest(tpdu_size_code=tpdu_size_code):
+                with self.assertRaises(COTPError):
+                    encode_connect(cr)
+
 
 class CotpDecodeConnectTest(unittest.TestCase):
 
@@ -105,6 +139,41 @@ class CotpDecodeConnectTest(unittest.TestCase):
         fixed_li[0] = len(with_vendor) - 1  # LI = bytes following LI
         parsed = decode_connect(bytes(fixed_li))
         self.assertEqual(parsed.tpdu_size_code, 0x0A)
+
+    def test_decode_cr_requires_src_tsap(self):
+        missing_src_tsap = bytes.fromhex(
+            "0de000000001" "00"
+            "c0010a"
+            "c2020102")
+        with self.assertRaises(COTPError):
+            decode_connect(missing_src_tsap)
+
+    def test_decode_cr_requires_dst_tsap(self):
+        missing_dst_tsap = bytes.fromhex(
+            "0de000000001" "00"
+            "c0010a"
+            "c1020100")
+        with self.assertRaises(COTPError):
+            decode_connect(missing_dst_tsap)
+
+    def test_decode_cc_requires_tsaps(self):
+        missing_tsaps = bytes.fromhex("09d000010002" "00" "c0010a")
+        with self.assertRaises(COTPError):
+            decode_connect(missing_tsaps)
+
+    def test_decode_cr_rejects_unsupported_class_options(self):
+        bad = bytearray(REF_CR_BYTES)
+        bad[6] = 0x01
+        with self.assertRaises(COTPError):
+            decode_connect(bytes(bad))
+
+    def test_decode_cr_rejects_tpdu_size_outside_s7_range(self):
+        for tpdu_size_code in (0x06, 0x0E):
+            bad = bytearray(REF_CR_BYTES)
+            bad[9] = tpdu_size_code
+            with self.subTest(tpdu_size_code=tpdu_size_code):
+                with self.assertRaises(COTPError):
+                    decode_connect(bytes(bad))
 
 
 class CotpMakeCCTest(unittest.TestCase):
@@ -161,6 +230,20 @@ class CotpDTTest(unittest.TestCase):
     def test_decode_dt_bad_li_raises(self):
         with self.assertRaises(COTPError):
             decode_dt(b"\x03\xf0\x80\x00")
+
+    def test_decode_dt_preserves_not_last_boundary(self):
+        payload = b"\x32\x01"
+        got, last = decode_dt(b"\x02\xf0\x00" + payload)
+        self.assertEqual(got, payload)
+        self.assertFalse(last)
+
+    def test_decode_dt_rejects_empty_s7_payload(self):
+        with self.assertRaises(COTPError):
+            decode_dt(b"\x02\xf0\x80")
+
+    def test_decode_dt_rejects_reserved_tpdu_number_bits(self):
+        with self.assertRaises(COTPError):
+            decode_dt(b"\x02\xf0\x01\x32")
 
 
 class CotpPDUTypeTest(unittest.TestCase):

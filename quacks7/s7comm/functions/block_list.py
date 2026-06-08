@@ -66,6 +66,7 @@
 # / 0x03" for the layout.
 #
 
+import hashlib
 import struct
 
 from quacks7.s7comm import s7header, userdata
@@ -169,6 +170,71 @@ BLOCK_SECURITY_NONE = 0x00
 
 class BlockListError(Exception):
     """Malformed block-list / block-info request."""
+
+
+# ---------------------------------------------------------------------
+# Upload transfer evidence helpers
+# ---------------------------------------------------------------------
+
+def _pdu_reference(pdu_ref=None, pdu_reference=None):
+    if pdu_reference is not None:
+        return pdu_reference
+    return pdu_ref
+
+
+def start_upload_transfer(session, metadata, pdu_ref=None,
+                          pdu_reference=None):
+    """Record the start boundary for a classic S7comm upload transfer."""
+    return session.begin_block_transfer(
+        metadata,
+        boundary="start",
+        pdu_reference=_pdu_reference(pdu_ref, pdu_reference))
+
+
+def append_upload_chunk(session, chunk, offset=None, pdu_ref=None,
+                        pdu_reference=None):
+    """Record one public-safe upload chunk boundary."""
+    return session.append_block_transfer_chunk(
+        chunk,
+        offset=offset,
+        boundary="chunk",
+        status="accepted",
+        pdu_reference=_pdu_reference(pdu_ref, pdu_reference))
+
+
+def finish_upload_transfer(session, pdu_ref=None, pdu_reference=None,
+                           status="completed",
+                           completion_status="completed", **kwargs):
+    """Record the end boundary for a classic S7comm upload transfer."""
+    return session.finish_block_transfer(
+        boundary="end",
+        status=status,
+        completion_status=completion_status,
+        pdu_reference=_pdu_reference(pdu_ref, pdu_reference),
+        **kwargs)
+
+
+def _classic_upload_filename(type_byte, block_number, filesystem):
+    ascii_type = TYPE_MC7_ASCII_MAP[type_byte]
+    ascii_num = ("%05d" % (block_number & 0xFFFF)).encode("ascii")
+    return b"_" + ascii_type + ascii_num + bytes(filesystem)
+
+
+def _record_block_info_upload_evidence(session, header, type_byte,
+                                       block_number, filesystem, record):
+    session.record_block_transfer_evidence(
+        direction="upload",
+        boundary="block_info",
+        status="completed",
+        filename=_classic_upload_filename(type_byte, block_number, filesystem),
+        block_type=type_byte,
+        block_number=block_number,
+        destination=filesystem,
+        filesystem=filesystem,
+        reported_length=BLOCK_INFO_RECORD_SIZE,
+        observed_length=len(record),
+        payload_sha256=hashlib.sha256(record).hexdigest(),
+        pdu_reference=header.pdu_ref)
 
 
 # ---------------------------------------------------------------------
@@ -655,8 +721,8 @@ def handle_block_info(session, request_pdu, cpu):
     Returns the 78-byte info record for a known block, or the standard
     "item not available" error for an unknown block — never None.
     """
-    header, sub, type_byte, block_number, _fs = decode_block_info_request(
-        request_pdu)
+    header, sub, type_byte, block_number, filesystem = (
+        decode_block_info_request(request_pdu))
     session.touch()
 
     record = None
@@ -671,6 +737,9 @@ def handle_block_info(session, request_pdu, cpu):
             sequence=sub.sequence,
             return_code=RETURN_CODE_ITEM_NOT_AVAILABLE,
             error_code=0xD209)
+
+    _record_block_info_upload_evidence(
+        session, header, type_byte, block_number, filesystem, record)
 
     return encode_list_response(
         pdu_ref=header.pdu_ref,

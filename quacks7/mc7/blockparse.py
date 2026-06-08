@@ -41,11 +41,24 @@ import struct
 from typing import Any, Dict, List, Optional, Tuple
 
 from quacks7.mc7.model import (
+    BLOCK_FRAME_SOURCE_S7COMM_DOWNLOAD,
+    BLOCK_FRAME_SOURCE_S7COMM_UPLOAD,
+    BLOCK_FRAME_VALIDATION_INCOMPLETE,
+    BLOCK_FRAME_VALIDATION_REJECTED,
+    BLOCK_FRAME_VALIDATION_VALIDATED,
     BlockBody,
+    BlockFrameValidation,
     BlockHeader,
     BlockType,
     InterfaceSection,
+    MC7_CLASSIC_EXCLUDED_BLOCK_TYPES,
+    MC7_CLASSIC_ORDINARY_BLOCK_TYPES,
     ParsedBlock,
+)
+from quacks7.mc7.reject_log import (
+    DIAG_INCOMPLETE_BLOCK_TRANSFER_PAYLOAD,
+    DIAG_UNSUPPORTED_BLOCK_CLASS,
+    classify_mc7_exclusion,
 )
 
 
@@ -69,14 +82,420 @@ LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH = 36
 #   [34:36] mc7_length (u16 BE) — byte count of MC7 body
 #
 # Body layout:
-#   header(36) + iface(iface_len) + code_hdr(code_hdr_len) + mc7(mc7_len) + footer(36)
+#   header(36) + mc7(mc7_len) + non-code/interface suffix + footer(36)
 #
 # Verified against:
-#   - /home/quackdcs/QuackS7/docs/notes/step7-plcsim-full-download.pcap (OB1, FC1)
-#   - /var/lib/quacks7/reject-log/*.mc7 corpus (cfad300a, daa6b17f, ae907653, c0d84ae7)
+#   - QuackS7 local notes capture `docs/notes/step7-plcsim-full-download.pcap`
+#     (OB1, FC1; raw capture remains local-only)
+#   - local reject-log corpus summaries (cfad300a, daa6b17f, ae907653, c0d84ae7)
 _IFACE_LEN_OFFSET = 28        # u16 BE: interface section length
-_CODE_HDR_LEN_OFFSET = 30     # u16 BE: code-section-header extra bytes (0 or 6)
 _MC7_LEN_OFFSET = 34          # u16 BE: MC7 body length  (NOT u32 at offset 32!)
+
+_BLOCK_FRAME_HEADER_LENGTH = LIVE_DB_LOAD_MEMORY_HEADER_LENGTH
+_BLOCK_FRAME_FOOTER_LENGTH = LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH
+_BLOCK_FRAME_MARKER = b"pp"
+
+_PROPERTY_SDB = 0x10
+_PROPERTY_DB_INSTANCE = 0x20
+
+
+def parse_block_frame(source):
+    """Parse public structural metadata from one MC7 block frame."""
+    raw = _payload_bytes(source.payload_ref)
+    raw_len = len(raw)
+
+    if raw_len < 2:
+        return _frame_result(
+            status=_incomplete_or_rejected(source, raw_len, 2),
+            diagnostic=_incomplete_diag_or(source, "marker truncated"),
+        )
+    if raw[0:2] != _BLOCK_FRAME_MARKER:
+        return _frame_result(
+            status=BLOCK_FRAME_VALIDATION_REJECTED,
+            diagnostic="malformed block marker",
+        )
+    if raw_len < _BLOCK_FRAME_HEADER_LENGTH:
+        return _frame_result(
+            status=_incomplete_or_rejected(
+                source,
+                raw_len,
+                _BLOCK_FRAME_HEADER_LENGTH,
+            ),
+            diagnostic=_incomplete_diag_or(source, "header truncated"),
+        )
+
+    version = raw[2]
+    language_marker = _language_marker(raw)
+    raw_flags = raw[4]
+    block_type = _block_type(raw[5])
+    block_number = struct.unpack_from(">H", raw, 6)[0]
+    declared_block_length = struct.unpack_from(">I", raw, 8)[0]
+    local_data_size = _local_data_size(raw, block_type)
+    interface_length = struct.unpack_from(">H", raw, _IFACE_LEN_OFFSET)[0]
+    declared_body_length = _declared_body_length(raw, block_type)
+    properties = _frame_properties(
+        raw_flags,
+        block_type,
+        interface_length,
+        raw,
+    )
+
+    if declared_block_length != raw_len:
+        return _frame_result(
+            status=_incomplete_or_rejected(
+                source,
+                raw_len,
+                declared_block_length,
+            ),
+            block_type=block_type,
+            block_number=block_number,
+            language_marker=language_marker,
+            properties=properties,
+            version=version,
+            declared_block_length=declared_block_length,
+            declared_body_length=declared_body_length,
+            local_data_size=local_data_size,
+            diagnostic=_incomplete_diag_or(
+                source,
+                "declared block length mismatch",
+            ),
+        )
+
+    footer_start = declared_block_length - _BLOCK_FRAME_FOOTER_LENGTH
+    if footer_start < _BLOCK_FRAME_HEADER_LENGTH:
+        return _frame_result(
+            status=BLOCK_FRAME_VALIDATION_REJECTED,
+            block_type=block_type,
+            block_number=block_number,
+            language_marker=language_marker,
+            properties=properties,
+            version=version,
+            declared_block_length=declared_block_length,
+            declared_body_length=declared_body_length,
+            local_data_size=local_data_size,
+            diagnostic="declared block length leaves no footer",
+        )
+
+    footer_marker = raw[footer_start:footer_start + 4]
+    exclusion = classify_mc7_exclusion(
+        block_type=block_type,
+        properties=properties,
+        source_kind=source.source_kind,
+        source_ref=source.source_ref,
+        transfer_ref=source.transfer_ref,
+        offline_record_ref=source.offline_record_ref,
+        footer_marker=footer_marker,
+    )
+    if exclusion is not None:
+        return _excluded_result(
+            block_type,
+            block_number,
+            language_marker,
+            properties,
+            version,
+            declared_block_length,
+            declared_body_length,
+            local_data_size,
+            exclusion.diagnostic,
+        )
+
+    block_type_diag = _block_type_diagnostic(block_type, footer_marker)
+    if block_type_diag is not None:
+        return _excluded_result(
+            block_type,
+            block_number,
+            language_marker,
+            properties,
+            version,
+            declared_block_length,
+            declared_body_length,
+            local_data_size,
+            block_type_diag,
+        )
+
+    shape_diag = _section_shape_diagnostic(
+        block_type,
+        interface_length,
+        declared_body_length,
+        local_data_size,
+        footer_start,
+    )
+    if shape_diag is not None:
+        return _frame_result(
+            status=BLOCK_FRAME_VALIDATION_REJECTED,
+            block_type=block_type,
+            block_number=block_number,
+            language_marker=language_marker,
+            properties=properties,
+            version=version,
+            declared_block_length=declared_block_length,
+            declared_body_length=declared_body_length,
+            local_data_size=local_data_size,
+            diagnostic=shape_diag,
+        )
+
+    body_start, body_end = _body_bounds(
+        block_type,
+        interface_length,
+        declared_body_length,
+    )
+    if body_end > footer_start:
+        return _frame_result(
+            status=BLOCK_FRAME_VALIDATION_REJECTED,
+            block_type=block_type,
+            block_number=block_number,
+            language_marker=language_marker,
+            properties=properties,
+            version=version,
+            declared_block_length=declared_block_length,
+            declared_body_length=declared_body_length,
+            local_data_size=local_data_size,
+            diagnostic="body range overlaps footer",
+        )
+
+    footer_metadata = _footer_metadata(
+        raw,
+        footer_start,
+        interface_length,
+    )
+    footer_diag = _footer_diagnostic(
+        raw,
+        footer_start,
+        block_type,
+        block_number,
+        version,
+    )
+    if footer_diag is not None:
+        return _frame_result(
+            status=BLOCK_FRAME_VALIDATION_REJECTED,
+            block_type=block_type,
+            block_number=block_number,
+            language_marker=language_marker,
+            properties=properties,
+            version=version,
+            declared_block_length=declared_block_length,
+            declared_body_length=declared_body_length,
+            local_data_size=local_data_size,
+            footer_metadata=footer_metadata,
+            diagnostic=footer_diag,
+        )
+
+    body_ref = raw[body_start:body_end]
+    return _frame_result(
+        status=BLOCK_FRAME_VALIDATION_VALIDATED,
+        block_type=block_type,
+        block_number=block_number,
+        language_marker=language_marker,
+        properties=properties,
+        version=version,
+        declared_block_length=declared_block_length,
+        declared_body_length=declared_body_length,
+        observed_body_length=len(body_ref),
+        local_data_size=local_data_size,
+        body_ref=body_ref,
+        footer_metadata=footer_metadata,
+    )
+
+
+def _payload_bytes(payload_ref):
+    if isinstance(payload_ref, bytes):
+        return payload_ref
+    if isinstance(payload_ref, bytearray):
+        return bytes(payload_ref)
+    if isinstance(payload_ref, memoryview):
+        return payload_ref.tobytes()
+    if hasattr(payload_ref, "read"):
+        return bytes(payload_ref.read())
+    return bytes(payload_ref)
+
+
+def _is_s7comm_transfer(source):
+    return source.source_kind in (
+        BLOCK_FRAME_SOURCE_S7COMM_DOWNLOAD,
+        BLOCK_FRAME_SOURCE_S7COMM_UPLOAD,
+    )
+
+
+def _incomplete_or_rejected(source, observed_length, expected_length):
+    if _is_s7comm_transfer(source) and observed_length < expected_length:
+        return BLOCK_FRAME_VALIDATION_INCOMPLETE
+    return BLOCK_FRAME_VALIDATION_REJECTED
+
+
+def _incomplete_diag_or(source, fallback):
+    if _is_s7comm_transfer(source):
+        return DIAG_INCOMPLETE_BLOCK_TRANSFER_PAYLOAD
+    return fallback
+
+
+def _language_marker(raw):
+    if raw[12] != 0:
+        return raw[12]
+    return raw[3]
+
+
+def _block_type(raw_block_type):
+    try:
+        return BlockType(raw_block_type)
+    except ValueError:
+        return raw_block_type
+
+
+def _declared_body_length(raw, block_type):
+    if block_type == BlockType.DB:
+        return struct.unpack_from(">I", raw, 32)[0]
+    return struct.unpack_from(">H", raw, _MC7_LEN_OFFSET)[0]
+
+
+def _local_data_size(raw, block_type):
+    if block_type in (BlockType.DB, BlockType.UDT):
+        return 0
+    return struct.unpack_from(">H", raw, 24)[0]
+
+
+def _frame_properties(raw_flags, block_type, interface_length, raw):
+    properties = {
+        "raw_flags": raw_flags,
+        "executable": block_type in (BlockType.OB, BlockType.FC, BlockType.FB),
+        "protected": bool(raw_flags & 0x40),
+        "encrypted": bool(raw_flags & 0x80),
+        "sdb": bool(raw_flags & _PROPERTY_SDB),
+        "ordinary": block_type in MC7_CLASSIC_ORDINARY_BLOCK_TYPES,
+        "runtime_state_changed": False,
+    }
+    if block_type == BlockType.DB:
+        db_kind = "instance" if raw_flags & _PROPERTY_DB_INSTANCE else "shared"
+        properties["db_kind"] = db_kind
+        if db_kind == "instance" and interface_length >= 2:
+            assoc_offset = _BLOCK_FRAME_HEADER_LENGTH + interface_length - 2
+            if assoc_offset + 2 <= len(raw):
+                properties["associated_fb"] = struct.unpack_from(
+                    ">H", raw, assoc_offset)[0]
+    elif block_type == BlockType.UDT:
+        properties["db_kind"] = "udt_layout_source"
+    return properties
+
+
+def _block_type_diagnostic(block_type, footer_marker):
+    if block_type in MC7_CLASSIC_EXCLUDED_BLOCK_TYPES:
+        return DIAG_UNSUPPORTED_BLOCK_CLASS
+    if block_type not in MC7_CLASSIC_ORDINARY_BLOCK_TYPES:
+        return DIAG_UNSUPPORTED_BLOCK_CLASS
+    return None
+
+
+def _section_shape_diagnostic(block_type, interface_length,
+                              declared_body_length, local_data_size,
+                              footer_start):
+    if interface_length > footer_start - _BLOCK_FRAME_HEADER_LENGTH:
+        return "interface length exceeds block body range"
+    if block_type == BlockType.DB:
+        expected_footer_start = (
+            _BLOCK_FRAME_HEADER_LENGTH + interface_length
+            + declared_body_length
+        )
+        if expected_footer_start != footer_start:
+            return "DB declared body length mismatch"
+    elif block_type == BlockType.UDT:
+        if declared_body_length != 0:
+            return "UDT frame declares executable body bytes"
+        expected_footer_start = _BLOCK_FRAME_HEADER_LENGTH + interface_length
+        if expected_footer_start != footer_start:
+            return "UDT layout length mismatch"
+    else:
+        suffix_length = (
+            footer_start - _BLOCK_FRAME_HEADER_LENGTH - declared_body_length
+        )
+        if suffix_length < 0:
+            return "body range overlaps footer"
+        if interface_length > suffix_length:
+            return "interface length exceeds block suffix"
+    return None
+
+
+def _body_bounds(block_type, interface_length, declared_body_length):
+    if block_type == BlockType.DB:
+        body_start = _BLOCK_FRAME_HEADER_LENGTH + interface_length
+    elif block_type == BlockType.UDT:
+        body_start = _BLOCK_FRAME_HEADER_LENGTH + interface_length
+    else:
+        body_start = _BLOCK_FRAME_HEADER_LENGTH
+    return body_start, body_start + declared_body_length
+
+
+def _footer_metadata(raw, footer_start, interface_length):
+    marker = raw[footer_start:footer_start + 2]
+    shape = raw[footer_start:footer_start + 4]
+    return {
+        "marker": marker,
+        "shape": shape,
+        "footer_length": _BLOCK_FRAME_FOOTER_LENGTH,
+        "layout_length": interface_length,
+    }
+
+
+def _footer_diagnostic(raw, footer_start, block_type, block_number, version):
+    marker = raw[footer_start:footer_start + 4]
+    footer = raw[footer_start:footer_start + _BLOCK_FRAME_FOOTER_LENGTH]
+    if footer == b"\x00" * _BLOCK_FRAME_FOOTER_LENGTH:
+        return None
+    if marker == b"DBFT":
+        if block_type != BlockType.DB:
+            return "footer metadata mismatch"
+        return None
+    if marker == b"UDTF":
+        if block_type != BlockType.UDT:
+            return "footer metadata mismatch"
+        return None
+    if marker[0:2] != b"\x00\x00":
+        return "malformed footer metadata"
+    footer_number = struct.unpack_from(">H", raw, footer_start + 2)[0]
+    footer_type = _block_type(raw[footer_start + 4])
+    footer_version = raw[footer_start + 5]
+    if (footer_number != block_number
+            or footer_type != block_type
+            or footer_version != version):
+        return "footer metadata mismatch"
+    return None
+
+
+def _frame_result(status, block_type=None, block_number=None,
+                  language_marker=None, properties=None, version=None,
+                  declared_block_length=None, declared_body_length=None,
+                  observed_body_length=None, local_data_size=None,
+                  body_ref=None, footer_metadata=None, diagnostic=None):
+    return BlockFrameValidation(
+        status=status,
+        block_type=block_type,
+        block_number=block_number,
+        language_marker=language_marker,
+        properties=properties or {},
+        version=version,
+        declared_block_length=declared_block_length,
+        declared_body_length=declared_body_length,
+        observed_body_length=observed_body_length,
+        local_data_size=local_data_size,
+        body_ref=body_ref,
+        footer_metadata=footer_metadata or {},
+        diagnostic=diagnostic,
+    )
+
+
+def _excluded_result(block_type, block_number, language_marker, properties,
+                     version, declared_block_length, declared_body_length,
+                     local_data_size, diagnostic):
+    return _frame_result(
+        status=BLOCK_FRAME_VALIDATION_REJECTED,
+        block_type=block_type,
+        block_number=block_number,
+        language_marker=language_marker,
+        properties=properties,
+        version=version,
+        declared_block_length=declared_block_length,
+        declared_body_length=declared_body_length,
+        local_data_size=local_data_size,
+        diagnostic=diagnostic,
+    )
 
 
 class LiveDbLoadMemoryDecodeError(ValueError):
@@ -189,18 +608,17 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
     """Decode an OB/FC/FB/UDT live-download load-memory image.
 
     Layout (verified against PLCSIM pcap + reject-log corpus):
-      header(36) + iface(u16[28]) + code_hdr(u16[30]) + mc7(u16[34]) + footer(36)
+      header(36) + mc7(u16[34]) + non-code/interface suffix + footer(36)
 
     Key corrections vs. the previous implementation:
       - mc7_length is a u16 at offset 34, NOT a u32 at offset 32.
         Offset 32 is a 2-byte reserved/unknown field; reading it as a u32
         produces a garbage 32-bit value that does not match the declared
         mc7 length from the Request-download.
-      - mc7_start = header_end + iface_len + code_hdr_len.
-        The 6-byte code-section sub-header (u16[30]) sits between the
-        interface section and the MC7 body.  When there is no interface
-        section (iface_len == 0) both fields are zero and the old formula
-        happened to be correct for those small blocks.
+      - mc7_start is the first byte after the fixed live header.
+      - interface_length at offset 28 is used only to trim the SSB bytes
+        returned to downstream parsers when it fits in the suffix before
+        the footer.
     """
     raw = bytes(raw_bytes)
     raw_len = len(raw)
@@ -214,8 +632,8 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
     observed_block_type = raw[5]
     observed_block_number = struct.unpack_from(">H", raw, 6)[0]
     observed_load_length = struct.unpack_from(">I", raw, 8)[0]
-    interface_length = struct.unpack_from(">H", raw, _IFACE_LEN_OFFSET)[0]
-    code_hdr_length = struct.unpack_from(">H", raw, _CODE_HDR_LEN_OFFSET)[0]
+    declared_interface_length = struct.unpack_from(">H", raw,
+                                                   _IFACE_LEN_OFFSET)[0]
     mc7_length = struct.unpack_from(">H", raw, _MC7_LEN_OFFSET)[0]
 
     if raw[0:2] != b"pp":
@@ -231,14 +649,21 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
     if mc7_length != expected_mc7_length:
         raise LiveCodeLoadMemoryDecodeError("code MC7 length mismatch")
 
-    interface_start = LIVE_DB_LOAD_MEMORY_HEADER_LENGTH
-    mc7_start = interface_start + interface_length + code_hdr_length
+    mc7_start = LIVE_DB_LOAD_MEMORY_HEADER_LENGTH
     mc7_end = mc7_start + mc7_length
-    if mc7_start > raw_len or mc7_end > raw_len:
+    footer_start = raw_len - LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH
+    if footer_start < mc7_start or mc7_end > footer_start:
         raise LiveCodeLoadMemoryDecodeError("code section bounds impossible")
-    if raw_len - mc7_end != LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH:
+    if raw_len - footer_start != LIVE_DB_LOAD_MEMORY_TRAILER_LENGTH:
         raise LiveCodeLoadMemoryDecodeError(
             "code section footer length mismatch")
+    suffix_length = footer_start - mc7_end
+    if declared_interface_length <= suffix_length:
+        interface_start = footer_start - declared_interface_length
+    else:
+        interface_start = mc7_end
+    interface_bytes = raw[interface_start:footer_start]
+    interface_length = len(interface_bytes)
 
     return LiveCodeLoadMemory(
         block_type=observed_block_type,
@@ -246,7 +671,7 @@ def decode_live_code_load_memory(raw_bytes, expected_block_type,
         load_memory_length=observed_load_length,
         interface_length=interface_length,
         mc7_length=mc7_length,
-        interface_bytes=raw[interface_start:interface_start + interface_length],
+        interface_bytes=interface_bytes,
         mc7_bytes=raw[mc7_start:mc7_end])
 
 

@@ -8,6 +8,7 @@ import unittest
 
 from quacks7.s7comm.tpkt import (
     TPKT_HEADER_SIZE,
+    TPKT_MAX_LENGTH,
     TPKTError,
     decode,
     encode,
@@ -48,6 +49,17 @@ class TPKTEncodeTest(unittest.TestCase):
         with self.assertRaises(TPKTError):
             encode(b"\x00" * 0x10000)
 
+    def test_encode_accepts_maximum_legal_frame(self):
+        payload = b"\x00" * (TPKT_MAX_LENGTH - TPKT_HEADER_SIZE)
+        frame = encode(payload)
+        self.assertEqual(len(frame), TPKT_MAX_LENGTH)
+        self.assertEqual(frame[:4], b"\x03\x00\xff\xff")
+
+    def test_encode_rejects_one_byte_oversized_frame(self):
+        payload = b"\x00" * (TPKT_MAX_LENGTH - TPKT_HEADER_SIZE + 1)
+        with self.assertRaises(TPKTError):
+            encode(payload)
+
 
 class TPKTDecodeTest(unittest.TestCase):
 
@@ -65,14 +77,36 @@ class TPKTDecodeTest(unittest.TestCase):
             decode(b"\x04\x00\x00\x04")
         self.assertIn("version", str(cm.exception).lower())
 
+    def test_decode_reserved_byte_nonzero_is_malformed(self):
+        with self.assertRaises(TPKTError) as cm:
+            decode(b"\x03\x7f\x00\x04")
+        self.assertIn("reserved", str(cm.exception).lower())
+
     def test_decode_length_mismatch_raises(self):
         # Header says 10 bytes but buffer is 8.
         with self.assertRaises(TPKTError):
             decode(b"\x03\x00\x00\x0a" + b"\x00\x00\x00\x00")
 
+    def test_decode_declared_lengths_truncated_at_frame_boundaries(self):
+        for frame in (
+            b"\x03\x00\x00\x05",
+            b"\x03\x00\x00\x06\xaa",
+            b"\x03\x00\x00\x08\xaa\xbb\xcc",
+        ):
+            with self.subTest(frame=frame):
+                with self.assertRaises(TPKTError):
+                    decode(frame)
+
     def test_decode_length_less_than_header_raises(self):
         with self.assertRaises(TPKTError):
             decode(b"\x03\x00\x00\x02\xff\xff")
+
+    def test_decode_rejects_oversized_buffer(self):
+        frame = b"\x03\x00\xff\xff" + (
+            b"\x00" * (TPKT_MAX_LENGTH - TPKT_HEADER_SIZE + 1))
+        with self.assertRaises(TPKTError) as cm:
+            decode(frame)
+        self.assertIn("large", str(cm.exception).lower())
 
 
 class TPKTParseHeaderTest(unittest.TestCase):
@@ -83,6 +117,11 @@ class TPKTParseHeaderTest(unittest.TestCase):
     def test_parse_header_rejects_wrong_size(self):
         with self.assertRaises(TPKTError):
             parse_header(b"\x03\x00\x00")
+
+    def test_parse_header_rejects_nonzero_reserved_byte(self):
+        with self.assertRaises(TPKTError) as cm:
+            parse_header(b"\x03\x01\x00\x04")
+        self.assertIn("reserved", str(cm.exception).lower())
 
 
 class TPKTReadFrameTest(unittest.TestCase):

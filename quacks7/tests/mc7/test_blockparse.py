@@ -15,7 +15,9 @@ import unittest
 
 from quacks7.mc7.blockparse import (
     DBaseReader,
+    LiveCodeLoadMemoryDecodeError,
     LiveDbLoadMemoryDecodeError,
+    decode_live_code_load_memory,
     decode_live_db_load_memory,
     read_baustein_catalog,
     read_subblk_records,
@@ -142,6 +144,30 @@ def _live_db_payload(block_number=999, data=b"\xa5\x5a",
     data_start = 36 + len(interface)
     raw[36:data_start] = interface
     raw[data_start:data_start + len(data)] = data
+    return bytes(raw)
+
+
+def _live_code_payload(block_type=BlockType.FB, block_number=101,
+                       mc7=b"\x00\x00\x00\x35\x03\xa0\x79\x59",
+                       interface=b"\x04\x01\x00\x11\x04\x01",
+                       extra=b"", load_memory_length=None):
+    if load_memory_length is None:
+        load_memory_length = (
+            36 + len(mc7) + len(extra) + len(interface) + 36)
+    raw = bytearray(load_memory_length)
+    raw[0:2] = b"pp"
+    raw[2:5] = b"\x01\x01\x05"
+    raw[5] = int(block_type)
+    raw[6:8] = struct.pack(">H", block_number)
+    raw[8:12] = struct.pack(">I", load_memory_length)
+    raw[28:30] = struct.pack(">H", len(interface))
+    raw[30:32] = struct.pack(">H", len(extra))
+    raw[32:36] = struct.pack(">I", len(mc7))
+    suffix_start = 36 + len(mc7)
+    raw[36:suffix_start] = mc7
+    raw[suffix_start:suffix_start + len(extra)] = extra
+    raw[suffix_start + len(extra):
+        suffix_start + len(extra) + len(interface)] = interface
     return bytes(raw)
 
 
@@ -449,6 +475,51 @@ class TestLiveDbLoadMemoryDecode(unittest.TestCase):
             decode_live_db_load_memory(
                 bytes(raw), expected_block_number=999,
                 expected_load_memory_length=88, expected_data_length=2)
+
+
+class TestLiveCodeLoadMemoryDecode(unittest.TestCase):
+
+    def test_decode_live_code_load_memory_uses_front_mc7_boundary(self):
+        mc7 = b"\x00\x00\x00\x35\x03\xa0\x79\x59"
+        extra = b"META!!"
+        interface = b"\x04\x01" * 6
+        raw = _live_code_payload(mc7=mc7, interface=interface, extra=extra)
+
+        decoded = decode_live_code_load_memory(
+            raw, expected_block_type=BlockType.FB,
+            expected_block_number=101, expected_load_memory_length=len(raw),
+            expected_mc7_length=len(mc7))
+
+        self.assertEqual(decoded.mc7_length, len(mc7))
+        self.assertEqual(decoded.mc7_bytes, mc7)
+        self.assertNotEqual(decoded.mc7_bytes, raw[-36 - len(mc7):-36])
+        self.assertEqual(decoded.interface_bytes, interface)
+
+    def test_decode_live_code_load_memory_trims_suffix_before_interface(self):
+        interface = b"\x04\x01\x00\x11\x04\x01"
+        extra = b"\x00\x04\x00\x06\x00\x00"
+        mc7 = b"\x08\x2f\x41\x60\x10\x22"
+        raw = _live_code_payload(mc7=mc7, interface=interface, extra=extra)
+
+        decoded = decode_live_code_load_memory(
+            raw, expected_block_type=BlockType.FB,
+            expected_block_number=101, expected_load_memory_length=len(raw),
+            expected_mc7_length=len(mc7))
+
+        self.assertEqual(decoded.interface_length, len(interface))
+        self.assertEqual(decoded.interface_bytes, interface)
+        self.assertNotIn(extra, decoded.interface_bytes)
+        self.assertEqual(decoded.mc7_bytes, mc7)
+
+    def test_decode_live_code_load_memory_rejects_header_identity_mismatch(self):
+        raw = bytearray(_live_code_payload())
+        raw[5] = BlockType.FC
+
+        with self.assertRaises(LiveCodeLoadMemoryDecodeError):
+            decode_live_code_load_memory(
+                bytes(raw), expected_block_type=BlockType.FB,
+                expected_block_number=101,
+                expected_load_memory_length=len(raw), expected_mc7_length=8)
 
 
 if __name__ == "__main__":

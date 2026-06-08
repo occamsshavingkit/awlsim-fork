@@ -126,3 +126,12 @@ def split(data):
     h_end = header.header_size
     p_end = h_end + header.param_length
     return header, data[h_end:p_end], data[p_end:]
+
+
+def validate_pdu_length(pdu, negotiated_pdu_length):
+    """Validate that a full S7 PDU fits the negotiated session limit."""
+    pdu_length = len(pdu)
+    if pdu_length > negotiated_pdu_length:
+        raise S7HeaderError(
+            "S7 PDU length %d exceeds negotiated PDU length %d"
+            % (pdu_length, negotiated_pdu_length))

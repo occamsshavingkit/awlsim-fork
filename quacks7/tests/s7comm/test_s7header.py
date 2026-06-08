@@ -5,11 +5,13 @@
 
 import unittest
 
+from quacks7.s7comm import s7header
 from quacks7.s7comm.s7header import (
     ACK_DATA_HEADER_SIZE,
     JOB_HEADER_SIZE,
     S7HeaderError,
     S7_PROTOCOL_ID,
+    S7_TYPE_ACK,
     S7_TYPE_ACK_DATA,
     S7_TYPE_JOB,
     S7_TYPE_USERDATA,
@@ -28,6 +30,9 @@ REF_SETUP_JOB_HEADER = bytes.fromhex("32010000000000080000")
 # And the corresponding Ack-Data header (12 bytes):
 #   32 03 00 00 00 00 00 08 00 00 00 00
 REF_SETUP_ACK_HEADER = bytes.fromhex("320300000000000800000000")
+
+# A 10-byte ACK header without ACK_DATA payload.
+REF_ACK_HEADER = bytes.fromhex("32020000012300000000")
 
 
 class S7HeaderEncodeTest(unittest.TestCase):
@@ -65,6 +70,14 @@ class S7HeaderEncodeTest(unittest.TestCase):
         self.assertEqual(header[10], 0x81)
         self.assertEqual(header[11], 0x04)
 
+    def test_encode_ack_data_preserves_plc_error_fields(self):
+        header = encode_ack_data(
+            pdu_ref=0x1234, param_length=0, data_length=0,
+            error_class=0x85, error_code=0x0A)
+        decoded = decode(header)
+        self.assertEqual(decoded.error_class, 0x85)
+        self.assertEqual(decoded.error_code, 0x0A)
+
 
 class S7HeaderDecodeTest(unittest.TestCase):
 
@@ -82,6 +95,21 @@ class S7HeaderDecodeTest(unittest.TestCase):
         self.assertEqual(h.error_class, 0)
         self.assertEqual(h.error_code, 0)
         self.assertEqual(h.header_size, ACK_DATA_HEADER_SIZE)
+
+    def test_decode_ack_reports_zero_error_fields(self):
+        h = decode(REF_ACK_HEADER)
+        self.assertEqual(h.msg_type, S7_TYPE_ACK)
+        self.assertEqual(h.error_class, 0)
+        self.assertEqual(h.error_code, 0)
+        self.assertIn("err=00/00", repr(h))
+
+    def test_decode_ack_data_preserves_and_reports_error_fields(self):
+        h = decode(encode_ack_data(
+            pdu_ref=0x2222, param_length=0, data_length=0,
+            error_class=0x81, error_code=0x04))
+        self.assertEqual(h.error_class, 0x81)
+        self.assertEqual(h.error_code, 0x04)
+        self.assertIn("err=81/04", repr(h))
 
     def test_decode_rejects_short_buffer(self):
         with self.assertRaises(S7HeaderError):
@@ -131,6 +159,25 @@ class S7HeaderSplitTest(unittest.TestCase):
         self.assertEqual(header.pdu_ref, 42)
         self.assertEqual(p, b"\x00\x11\x22\x33")
         self.assertEqual(d, b"\xaa\xbb\xcc\xdd\xee\xff")
+
+
+class S7HeaderPduLengthValidationTest(unittest.TestCase):
+
+    def test_validate_pdu_length_accepts_boundary_length(self):
+        negotiated_pdu_length = JOB_HEADER_SIZE + 8
+        pdu = (
+            encode_job(pdu_ref=7, param_length=8, data_length=0) +
+            b"\x00" * 8)
+        s7header.validate_pdu_length(pdu, negotiated_pdu_length)
+
+    def test_validate_pdu_length_rejects_pdu_over_negotiated_length(self):
+        pdu = encode_job(pdu_ref=8, param_length=8, data_length=1)
+        pdu += b"\x00" * 9
+        with self.assertRaises(S7HeaderError) as cm:
+            s7header.validate_pdu_length(
+                pdu, negotiated_pdu_length=len(pdu) - 1)
+        self.assertIn("PDU", str(cm.exception))
+        self.assertIn("negotiated", str(cm.exception))
 
 
 if __name__ == "__main__":

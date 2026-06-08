@@ -19,15 +19,129 @@ import argparse
 import os
 import sys
 import time
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from quacks7.mc7.container import parse_s7_project
-from quacks7.mc7.model import BlockType, ParsedBlock, SymbolTable
+from quacks7.mc7.model import (
+    DECODE_STATUS_DECODED,
+    DECODE_STATUS_UNSUPPORTED_ENCODING,
+    MC7_LOAD_STATE_DECODED,
+    BlockType,
+    ParsedBlock,
+    SymbolTable,
+)
 from quacks7.mc7.awl_writer import (
     write_block_to_file,
     write_symbol_table,
     block_to_awl,
 )
-from quacks7.mc7.disasm import disassemble_mc7
+from quacks7.mc7.disasm import (
+    decode_mc7,
+    disassemble_mc7,
+    extract_mc7_from_mc5,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeReport:
+    """Redacted decode summary for raw MC7 bytes."""
+    __hash__ = None
+
+    block_id: object
+    instructions: tuple = ()
+    diagnostics: tuple = ()
+    unsupported_encodings: tuple = ()
+    coverage_summary: object = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, "instructions", tuple(self.instructions))
+        object.__setattr__(self, "diagnostics", list(self.diagnostics))
+        object.__setattr__(
+            self,
+            "unsupported_encodings",
+            list(self.unsupported_encodings),
+        )
+        object.__setattr__(
+            self,
+            "coverage_summary",
+            MappingProxyType(dict(self.coverage_summary)),
+        )
+
+
+def aggregate_decode_report(
+        mc7_bytes, block_id=None, block_type=None, block_number=None):
+    """Decode raw MC7 bytes and aggregate redacted diagnostics."""
+    report_block_id = _decode_report_block_id(
+        block_id, block_type, block_number)
+    instructions = tuple(decode_mc7(mc7_bytes, block_id=report_block_id))
+    diagnostics = []
+    unsupported_encodings = []
+    status_counts = {}
+
+    for instruction in instructions:
+        status = instruction.decode_status
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status == DECODE_STATUS_DECODED:
+            continue
+
+        diagnostic = _decode_instruction_diagnostic(instruction)
+        if status == DECODE_STATUS_UNSUPPORTED_ENCODING:
+            unsupported_encodings.append(diagnostic)
+        else:
+            diagnostics.append(diagnostic)
+
+    return DecodeReport(
+        block_id=report_block_id,
+        instructions=instructions,
+        diagnostics=tuple(diagnostics),
+        unsupported_encodings=tuple(unsupported_encodings),
+        coverage_summary={
+            "block_type": _decode_report_block_type_label(block_type),
+            "block_number": block_number,
+            "instruction_count": len(instructions),
+            "load_state": MC7_LOAD_STATE_DECODED,
+            "decode_status_counts": MappingProxyType(dict(status_counts)),
+        },
+    )
+
+
+def _decode_report_block_id(block_id, block_type, block_number):
+    if block_id is not None:
+        return block_id
+    if block_type is None and block_number is None:
+        return None
+    return (_decode_report_block_type_label(block_type), block_number)
+
+
+def _decode_report_block_type_label(block_type):
+    if block_type is None:
+        return None
+    if isinstance(block_type, BlockType):
+        return block_type.name
+    if isinstance(block_type, int):
+        return BlockType.label(block_type)
+    return str(block_type)
+
+
+def _decode_instruction_diagnostic(instruction):
+    status = _diagnostic_token(instruction.decode_status)
+    family = _diagnostic_token(instruction.instruction_family)
+    operand = _diagnostic_token(instruction.operand_class)
+    diagnostic = _diagnostic_token(
+        instruction.normalized_operands.get("diagnostic")
+    )
+    parts = [status, family, operand]
+    if diagnostic:
+        parts.append(diagnostic)
+    return ":".join(parts)
+
+
+def _diagnostic_token(value):
+    if value is None:
+        return ""
+    token = str(value).strip().lower()
+    return "_".join(token.split())
 
 
 def main():
@@ -69,6 +183,11 @@ def main():
         "errors": 0,
         "by_type": {},
         "source_match": {"total": 0, "matched_lines": 0, "total_lines": 0},
+        "decode": {
+            "diagnostics": 0,
+            "unsupported_encodings": 0,
+            "blocks_with_diagnostics": 0,
+        },
     }
 
     os.makedirs(output_dir, exist_ok=True)
@@ -91,6 +210,7 @@ def main():
                 )
                 if filepath:
                     stats["written"] += 1
+                    _record_block_decode_stats(block, stats, args.verbose)
                     if args.verbose:
                         print(f"  -> {filepath}")
                 else:
@@ -118,6 +238,9 @@ def main():
     print(f"  Skipped:        {stats['skipped']}")
     print(f"  Errors:         {stats['errors']}")
     print(f"  By type:        {stats['by_type']}")
+    print(f"  Decode diag:    {stats['decode']['diagnostics']}")
+    print(f"  Unsupported:    {stats['decode']['unsupported_encodings']}")
+    print(f"  Blocks w/ diag: {stats['decode']['blocks_with_diagnostics']}")
     if stats["source_match"]["total_lines"] > 0:
         rate = (stats["source_match"]["matched_lines"] /
                 stats["source_match"]["total_lines"] * 100)
@@ -129,6 +252,34 @@ def main():
     # Validation
     if args.validate:
         _validate_awl_files(output_dir, stats)
+
+
+def _record_block_decode_stats(block, stats, verbose=False):
+    if not block.body or not block.body.raw:
+        return
+
+    bt = block.header.block_type
+    if bt not in (BlockType.OB, BlockType.FC, BlockType.FB):
+        return
+
+    try:
+        report = aggregate_decode_report(
+            extract_mc7_from_mc5(block.body.raw),
+            block_type=bt,
+            block_number=block.header.block_number,
+        )
+    except Exception as exc:
+        if verbose:
+            bn = block.header.block_number
+            print(f"  decode stats unavailable: {BlockType.label(bt)}{bn}: {exc}")
+        return
+
+    diagnostic_count = len(report.diagnostics)
+    unsupported_count = len(report.unsupported_encodings)
+    stats["decode"]["diagnostics"] += diagnostic_count
+    stats["decode"]["unsupported_encodings"] += unsupported_count
+    if diagnostic_count or unsupported_count:
+        stats["decode"]["blocks_with_diagnostics"] += 1
 
 
 def _compare_source_texts(project, output_dir, stats):

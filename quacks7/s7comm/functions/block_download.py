@@ -12,6 +12,7 @@ import os
 import struct
 import time
 import logging
+import hashlib
 
 from quacks7.mc7.blockparse import (
     LiveDbLoadMemoryDecodeError,
@@ -27,7 +28,10 @@ from quacks7.mc7.pipeline import (
 )
 from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import block_list
-from quacks7.s7comm.session import PendingActivationState
+from quacks7.s7comm.session import (
+    PendingActivationState,
+    S7commBlockTransfer,
+)
 
 
 def _capture_mode_enabled():
@@ -42,6 +46,16 @@ def _capture_mode_enabled():
     production — it silently replaces failing real blocks with no-op stubs.
     """
     return os.environ.get("AWLSIM_DOWNLOAD_CAPTURE_MODE", "0") == "1"
+
+
+def _fast_capture_mode_enabled():
+    """Return True when AWLSIM_DOWNLOAD_FAST_CAPTURE=1 is set.
+
+    Lab-only fast capture validates only the load-memory envelope, writes the
+    raw load image to disk, and stages a NOP stub.  It intentionally bypasses
+    MC7 disassembly, AWL emission, and live semantic validation.
+    """
+    return os.environ.get("AWLSIM_DOWNLOAD_FAST_CAPTURE", "0") == "1"
 
 
 REQUEST_DOWNLOAD_FUNCTION = 0x1A
@@ -101,6 +115,18 @@ S7_ERROR_CODE_BLOCK_CONSISTENCY = 0x0A
 # pass a different ceiling explicitly.
 DEFAULT_DOWNLOAD_LOAD_MEMORY_CEILING = 65534
 LOG = logging.getLogger(__name__)
+_DEFERABLE_CALL_TARGET_MARKERS = (
+    "Code block 'FC ",
+    "Code block 'FB ",
+    "Code block 'SFC ",
+    "Code block 'SFB ",
+    "Code block FC ",
+    "Code block FB ",
+    "Code block SFC ",
+    "Code block SFB ",
+    "Data block 'DB ",
+    "Missing DB in function block call",
+)
 
 _CODE_BLOCK_TYPES = frozenset((
     BLOCK_TYPE_OB,
@@ -116,6 +142,15 @@ _CODE_BLOCK_MODEL_TYPES = {
     BLOCK_TYPE_UDT: BlockType.UDT,
 }
 
+_TRANSFER_DIAGNOSTIC_REASONS = frozenset((
+    "interrupted_transfer",
+    "duplicated_transfer",
+    "out_of_order_transfer",
+    "oversized_transfer",
+    "unsupported_transfer",
+    "incomplete_transfer",
+))
+
 
 class BlockDownloadError(Exception):
     """Malformed Request Download PDU."""
@@ -127,6 +162,34 @@ class DownloadBlockAckDataError(Exception):
 
 class DownloadEndedAckDataError(Exception):
     """Malformed or unexpected Download Ended Ack-Data PDU."""
+
+
+class DownloadIdentityMismatchError(DownloadEndedAckDataError):
+    """Classic filename identity and payload header identity differ."""
+
+
+class DownloadDestinationMismatchError(DownloadIdentityMismatchError):
+    """Classic filename destination and pending transfer destination differ."""
+
+
+class DownloadBlockLengthConsistencyError(DownloadBlockAckDataError):
+    """Download Block chunk length state is inconsistent."""
+
+    def __init__(self, message, diagnostic, observed_length,
+                 payload_sha256=None):
+        DownloadBlockAckDataError.__init__(self, message)
+        self.diagnostic = diagnostic
+        self.observed_length = observed_length
+        self.payload_sha256 = payload_sha256
+
+
+class DownloadEndedLengthConsistencyError(DownloadEndedAckDataError):
+    """Download Ended reached finish with an incomplete or oversized body."""
+
+    def __init__(self, message, diagnostic, observed_length):
+        DownloadEndedAckDataError.__init__(self, message)
+        self.diagnostic = diagnostic
+        self.observed_length = observed_length
 
 
 class RequestDownloadParam(object):
@@ -147,6 +210,291 @@ class RequestDownloadParam(object):
         self.filesystem = filesystem
         self.load_memory_length = load_memory_length
         self.mc7_length = mc7_length
+
+
+def _is_db_only_download(block_type):
+    return block_type in (BLOCK_TYPE_DB, BLOCK_TYPE_SDB)
+
+
+def _is_passive_destination(filesystem):
+    return filesystem == b"P"
+
+
+def _request_destination_supported(request):
+    if _is_db_only_download(request.block_type):
+        return request.filesystem in (b"P", b"A", b"B")
+    return _is_passive_destination(request.filesystem)
+
+
+def _request_reported_lengths_supported(request):
+    return (request.load_memory_length > 0
+            and request.mc7_length >= 0
+            and request.mc7_length <= request.load_memory_length)
+
+
+def _new_download_transfer(request):
+    db_only = _is_db_only_download(request.block_type)
+    return S7commBlockTransfer(
+        direction="download",
+        filename=request.filename,
+        block_type=request.block_type,
+        block_number=request.block_number,
+        destination=request.filesystem,
+        reported_length=request.load_memory_length,
+        status="accepted",
+        state="requested",
+        mc7_gate_status=("db_only" if db_only else None),
+        activation_gate=("not_applicable" if db_only else None),
+        db_download_path=("phase7_db_only" if db_only else None),
+    )
+
+
+def _record_download_request_boundary(session, request, pdu_reference):
+    return session.begin_block_transfer(
+        _new_download_transfer(request),
+        boundary="request",
+        pdu_reference=pdu_reference)
+
+
+def _record_download_chunk_boundary(session, payload, offset, pdu_reference):
+    transfer = session.active_block_transfer
+    if transfer is None:
+        return None
+    transfer.state = "receiving"
+    return session.append_block_transfer_chunk(
+        payload,
+        offset=offset,
+        boundary="chunk",
+        status="accepted",
+        pdu_reference=pdu_reference)
+
+
+def _record_download_finish_boundary(session, pending, pdu_reference):
+    transfer = session.active_block_transfer
+    if transfer is None:
+        return None
+    transfer.state = "completed"
+    gate_status, frame_ref = _completed_transfer_mc7_evidence(pending)
+    completion_status = "completed"
+    activation_gate = _completed_transfer_activation_gate(pending)
+    state = "completed"
+    if pending.block_type in _CODE_BLOCK_TYPES:
+        completion_status = "activation_rejected"
+        activation_gate = "blocked"
+        state = "guard_blocked"
+        transfer.state = state
+    return session.finish_block_transfer(
+        boundary="finish",
+        status="completed",
+        state=state,
+        completion_status=completion_status,
+        pdu_reference=pdu_reference,
+        observed_length=len(pending.arrived_bytes),
+        observed_load_memory_length=len(pending.arrived_bytes),
+        mc7_gate_status=gate_status,
+        activation_gate=activation_gate,
+        db_download_path=_completed_transfer_db_path(pending),
+        frame_ref=frame_ref)
+
+
+def _completed_transfer_mc7_evidence(pending):
+    if _is_db_only_download(pending.block_type):
+        return "db_only", None
+    if pending.block_type not in _CODE_BLOCK_TYPES:
+        return "not_evaluated", None
+    state = pending.pending_activation_state
+    if state is None:
+        return "not_evaluated", None
+    frame_ref = _download_frame_ref(pending, state)
+    if pending.block_type == BLOCK_TYPE_UDT:
+        return "not_applicable", frame_ref
+    if state.parsed_block is not None:
+        return "pass", frame_ref
+    return "fail", frame_ref
+
+
+def _completed_transfer_activation_gate(pending):
+    if _is_db_only_download(pending.block_type):
+        return "not_applicable"
+    return None
+
+
+def _completed_transfer_db_path(pending):
+    if _is_db_only_download(pending.block_type):
+        return "phase7_db_only"
+    return None
+
+
+def _download_frame_ref(pending, state):
+    block_type = _CODE_BLOCK_MODEL_TYPES.get(pending.block_type)
+    if block_type is None:
+        block_type = getattr(state, "parsed_block", None)
+        block_type = getattr(getattr(block_type, "header", None),
+                             "block_type", None)
+    if block_type is None:
+        type_label = "UDT" if pending.block_type == BLOCK_TYPE_UDT else "UNK"
+    else:
+        type_label = BlockType.label(int(block_type))
+    return (
+        "s7comm-download:%s:%d:load=%d:mc7=%d:sha256=%s"
+        % (
+            type_label,
+            pending.block_number,
+            state.observed_load_memory_length,
+            state.observed_mc7_length,
+            _pending_payload_sha256(pending),
+        ))
+
+
+def _record_download_request_reject(session, request, pdu_reference,
+                                    diagnostic):
+    if not hasattr(session, "record_block_transfer_evidence"):
+        return None
+    return session.record_block_transfer_evidence(
+        direction="download",
+        boundary="request",
+        status="rejected",
+        state="guard_blocked",
+        filename=request.filename,
+        block_type=request.block_type,
+        block_number=request.block_number,
+        destination=request.filesystem,
+        reported_length=request.load_memory_length,
+        observed_length=0,
+        completion_status="request_rejected",
+        mc7_gate_status="not_evaluated",
+        activation_gate="blocked",
+        diagnostic=diagnostic,
+        pdu_reference=pdu_reference)
+
+
+def record_default_code_request_reject(session, request_pdu,
+                                       diagnostic="live_download_disabled"):
+    try:
+        header, request = decode_request(request_pdu)
+    except (BlockDownloadError, s7header.S7HeaderError):
+        return None
+    if request.block_type not in _CODE_BLOCK_TYPES:
+        return None
+    return _record_download_request_reject(
+        session, request, header.pdu_ref, diagnostic)
+
+
+def _record_download_identity_reject(session, pending, pdu_reference):
+    transfer = session.active_block_transfer
+    if transfer is None:
+        return None
+    return session.finish_block_transfer(
+        boundary="finish",
+        status="rejected",
+        completion_status="identity_rejected",
+        pdu_reference=pdu_reference,
+        observed_length=len(pending.arrived_bytes),
+        observed_load_memory_length=len(pending.arrived_bytes),
+        mc7_gate_status="identity_mismatch",
+        activation_gate="blocked",
+        diagnostic="identity_mismatch")
+
+
+def _record_download_destination_reject(session, pending, pdu_reference):
+    return _record_download_transfer_reject(
+        session, pending, pdu_reference,
+        diagnostic="destination_mismatch",
+        completion_status="destination_rejected",
+        mc7_gate_status="destination_mismatch")
+
+
+def _record_download_length_reject(session, pending, pdu_reference,
+                                   diagnostic, observed_length=None,
+                                   payload_sha256=None):
+    if payload_sha256 is None:
+        payload_sha256 = _pending_payload_sha256(pending)
+    return _record_download_transfer_reject(
+        session, pending, pdu_reference,
+        diagnostic=diagnostic,
+        observed_length=observed_length,
+        payload_sha256=payload_sha256,
+        completion_status="length_rejected",
+        mc7_gate_status=diagnostic)
+
+
+def _record_download_transfer_reject(session, pending, pdu_reference,
+                                     diagnostic, observed_length=None,
+                                     payload_sha256=None,
+                                     completion_status="transfer_rejected",
+                                     mc7_gate_status="not_evaluated"):
+    if pending is None:
+        return None
+    if observed_length is None:
+        observed_length = len(pending.arrived_bytes)
+    if payload_sha256 is None:
+        payload_sha256 = _pending_payload_sha256(pending)
+    transfer = session.active_block_transfer
+    if transfer is not None:
+        return session.finish_block_transfer(
+            boundary="finish",
+            status="rejected",
+            completion_status=completion_status,
+            pdu_reference=pdu_reference,
+            observed_length=observed_length,
+            payload_sha256=payload_sha256,
+            transfer_sha256=payload_sha256,
+            mc7_gate_status=mc7_gate_status,
+            activation_gate="blocked",
+            diagnostic=diagnostic)
+    if not hasattr(session, "record_block_transfer_evidence"):
+        return None
+    return session.record_block_transfer_evidence(
+        direction="download",
+        boundary="finish",
+        status="rejected",
+        state="guard_blocked",
+        filename=pending.filename,
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        destination=pending.filesystem,
+        reported_length=pending.expected_load_memory_length,
+        observed_length=observed_length,
+        payload_sha256=payload_sha256,
+        transfer_sha256=payload_sha256,
+        completion_status=completion_status,
+        mc7_gate_status=mc7_gate_status,
+        activation_gate="blocked",
+        diagnostic=diagnostic,
+        pdu_reference=pdu_reference)
+
+
+def _pending_payload_sha256(pending):
+    if pending is None or not pending.arrived_bytes:
+        return None
+    return hashlib.sha256(bytes(pending.arrived_bytes)).hexdigest()
+
+
+def _last_accepted_chunk_pdu_ref(session):
+    transfer = session.active_block_transfer
+    if transfer is None or not transfer.chunk_sequence:
+        return None
+    return transfer.chunk_sequence[-1].pdu_reference
+
+
+def _diagnose_download_block_ref_failure(session, pdu_reference):
+    pending = session.pending_download
+    if pending is None:
+        return None
+    if pending.outstanding_download_pdu_ref == pdu_reference:
+        return None
+    if (pending.arrived_bytes
+            and _last_accepted_chunk_pdu_ref(session) == pdu_reference):
+        return "duplicated_transfer"
+    return "out_of_order_transfer"
+
+
+def _transfer_diagnostic_for_reason(reason):
+    if reason == "connection_closed":
+        return "interrupted_transfer"
+    if reason in _TRANSFER_DIAGNOSTIC_REASONS:
+        return reason
+    return None
 
 
 def encode_response(pdu_ref):
@@ -311,6 +659,51 @@ def _decode_filename(filename):
     return block_type, int(number_ascii), filesystem
 
 
+def _verify_pending_filename_identity(pending):
+    try:
+        block_type, block_number, filesystem = _decode_filename(
+            pending.filename)
+    except BlockDownloadError as exc:
+        raise DownloadIdentityMismatchError(str(exc))
+    if filesystem != pending.filesystem:
+        raise DownloadDestinationMismatchError(
+            "download filename destination mismatch")
+    if block_type != pending.block_type or block_number != pending.block_number:
+        raise DownloadIdentityMismatchError(
+            "download filename identity mismatch")
+
+
+def _verify_active_transfer_destination(pending, transfer):
+    if transfer is None:
+        return
+    if (transfer.destination != pending.filesystem
+            or transfer.filesystem != pending.filesystem):
+        raise DownloadDestinationMismatchError(
+            "download transfer destination mismatch")
+
+
+def _verify_payload_header_identity(pending):
+    raw = bytes(pending.arrived_bytes)
+    if len(raw) < 8:
+        raise DownloadIdentityMismatchError(
+            "download payload header too short")
+    observed_type = raw[5]
+    observed_number = struct.unpack_from(">H", raw, 6)[0]
+    expected_type = pending.block_type
+    if pending.block_type in _CODE_BLOCK_MODEL_TYPES:
+        expected_type = int(_CODE_BLOCK_MODEL_TYPES[pending.block_type])
+    elif pending.block_type == BLOCK_TYPE_DB:
+        expected_type = int(BlockType.DB)
+    elif pending.block_type == BLOCK_TYPE_SDB:
+        expected_type = 0x0B
+    else:
+        raise DownloadIdentityMismatchError(
+            "download pending block type unsupported")
+    if observed_type != expected_type or observed_number != pending.block_number:
+        raise DownloadIdentityMismatchError(
+            "download payload identity mismatch")
+
+
 def _decode_lengths(length_bytes):
     raw = bytes(length_bytes)
     if len(raw) == 13:
@@ -332,6 +725,30 @@ def _is_ascii_digits(data):
     return all(0x30 <= b <= 0x39 for b in data)
 
 
+def _combined_payload_sha256(pending, payload):
+    hasher = hashlib.sha256()
+    if pending.arrived_bytes:
+        hasher.update(bytes(pending.arrived_bytes))
+    hasher.update(bytes(payload))
+    return hasher.hexdigest()
+
+
+def _verify_completed_transfer_length(pending):
+    observed_length = len(pending.arrived_bytes)
+    expected_length = pending.expected_load_memory_length
+    if observed_length == expected_length:
+        return
+    if observed_length < expected_length:
+        raise DownloadEndedLengthConsistencyError(
+            "Download ended before reported load-memory length",
+            "incomplete_transfer",
+            observed_length)
+    raise DownloadEndedLengthConsistencyError(
+        "Download ended beyond reported load-memory length",
+        "oversized_transfer",
+        observed_length)
+
+
 def clear_download_exchange(session, pending_out=None, reason=None,
                             stage=None, exc=None):
     """Clear session download state and log the rejection.
@@ -340,6 +757,13 @@ def clear_download_exchange(session, pending_out=None, reason=None,
     WARNING line so the live-server log is immediately diagnostic.
     """
     pending = session.pending_download
+    diagnostic = _transfer_diagnostic_for_reason(reason)
+    if diagnostic == "interrupted_transfer":
+        _record_download_transfer_reject(
+            session, pending, None,
+            diagnostic=diagnostic,
+            completion_status="transfer_rejected",
+            mc7_gate_status=diagnostic)
     session.clear_pending_download()
     session.clear_pending_activations()
     if pending_out is not None:
@@ -382,10 +806,24 @@ def handle(session, request_pdu,
     if (request.block_type != BLOCK_TYPE_DB
             and request.block_type != BLOCK_TYPE_SDB
             and request.block_type not in _CODE_BLOCK_TYPES):
+        _record_download_request_reject(
+            session, request, header.pdu_ref, "unsupported_transfer")
         clear_download_exchange(session, pending_out, "unsupported_block_type")
+        return encode_error_response(header.pdu_ref)
+    if not _request_destination_supported(request):
+        _record_download_request_reject(
+            session, request, header.pdu_ref, "unsupported_destination")
+        clear_download_exchange(session, pending_out, "unsupported_destination")
+        return encode_error_response(header.pdu_ref)
+    if not _request_reported_lengths_supported(request):
+        _record_download_request_reject(
+            session, request, header.pdu_ref, "reported_length_rejected")
+        clear_download_exchange(session, pending_out, "reported_length")
         return encode_error_response(header.pdu_ref)
     if (request.load_memory_length > max_load_memory_bytes
             or request.mc7_length > max_mc7_bytes):
+        _record_download_request_reject(
+            session, request, header.pdu_ref, "reported_length_rejected")
         clear_download_exchange(session, pending_out, "resource_limit")
         return encode_error_response(header.pdu_ref)
     if session.pending_download is not None:
@@ -400,6 +838,7 @@ def handle(session, request_pdu,
         expected_load_memory_length=request.load_memory_length,
         expected_mc7_length=request.mc7_length,
         request_pdu_ref=header.pdu_ref)
+    _record_download_request_boundary(session, request, header.pdu_ref)
     return encode_response(header.pdu_ref)
 
 
@@ -411,22 +850,51 @@ def handle_download_block_ack_data(session, ack_data_pdu, pending_out=None):
         pending = _matching_pending_download(session, header.pdu_ref)
         accumulated_length = len(pending.arrived_bytes) + len(payload)
         if accumulated_length > pending.expected_load_memory_length:
-            raise DownloadBlockAckDataError("Download block payload too large")
+            raise DownloadBlockLengthConsistencyError(
+                "Download block payload too large",
+                "oversized_transfer",
+                accumulated_length,
+                _combined_payload_sha256(pending, payload))
         if accumulated_length == pending.expected_load_memory_length:
             if parameter_status != 0x00:
-                raise DownloadBlockAckDataError(
-                    "Download block final status malformed")
+                raise DownloadBlockLengthConsistencyError(
+                    "Download block final status malformed",
+                    "length_status_mismatch",
+                    accumulated_length,
+                    _combined_payload_sha256(pending, payload))
         elif parameter_status != 0x01:
-            raise DownloadBlockAckDataError(
-                "Download block nonterminal status malformed")
+            raise DownloadBlockLengthConsistencyError(
+                "Download block nonterminal status malformed",
+                "incomplete_transfer",
+                accumulated_length,
+                _combined_payload_sha256(pending, payload))
+    except DownloadBlockLengthConsistencyError as exc:
+        pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
+        _record_download_length_reject(
+            session, session.pending_download, pdu_ref,
+            exc.diagnostic, observed_length=exc.observed_length,
+            payload_sha256=exc.payload_sha256)
+        clear_download_exchange(session, pending_out, exc.diagnostic)
+        return encode_invalid_state_response(pdu_ref)
     except (DownloadBlockAckDataError, s7header.S7HeaderError):
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
-        clear_download_exchange(session, pending_out, "download_block_ack")
+        diagnostic = _diagnose_download_block_ref_failure(session, pdu_ref)
+        if diagnostic is not None:
+            _record_download_transfer_reject(
+                session, session.pending_download, pdu_ref,
+                diagnostic=diagnostic,
+                completion_status="transfer_rejected",
+                mc7_gate_status=diagnostic)
+        clear_download_exchange(
+            session, pending_out, diagnostic or "download_block_ack")
         return encode_invalid_state_response(pdu_ref)
 
+    chunk_offset = len(pending.arrived_bytes)
     pending.arrived_bytes.extend(payload)
     pending.requested_payload_offset += len(payload)
     pending.outstanding_download_pdu_ref = None
+    _record_download_chunk_boundary(
+        session, payload, chunk_offset, header.pdu_ref)
     session.touch()
     return None
 
@@ -437,9 +905,15 @@ def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None,
         header, param, data = s7header.split(ack_data_pdu)
         pending = _matching_pending_download_ended(session, header.pdu_ref)
         _decode_download_ended_ack_data(header, param, data)
+        _verify_pending_filename_identity(pending)
+        _verify_active_transfer_destination(
+            pending, session.active_block_transfer)
+        _verify_completed_transfer_length(pending)
+        _verify_payload_header_identity(pending)
         pending.pending_activation_state = _decode_activation_payload(
             pending, validation_cpu=validation_cpu)
-        session.stage_pending_activation(pending.pending_activation_state)
+        if pending.block_type not in _CODE_BLOCK_TYPES:
+            session.stage_pending_activation(pending.pending_activation_state)
     except (DownloadEndedAckDataError, s7header.S7HeaderError) as _exc:
         pdu_ref = _best_effort_pdu_ref(ack_data_pdu)
         # Surface stage + exception in the rejection log and warning line.
@@ -454,18 +928,49 @@ def handle_download_ended_ack_data(session, ack_data_pdu, pending_out=None,
         if _pending is not None:
             from quacks7.mc7.reject_log import classify_exception
             _stage = classify_exception(_exc)
-            _log_reject(_pending, _exc, stage_override=_stage)
+            if isinstance(_exc, DownloadEndedLengthConsistencyError):
+                _record_download_length_reject(
+                    session, _pending, pdu_ref,
+                    _exc.diagnostic,
+                    observed_length=_exc.observed_length)
+            elif isinstance(_exc, DownloadDestinationMismatchError):
+                _record_download_destination_reject(
+                    session, _pending, pdu_ref)
+            elif isinstance(_exc, DownloadIdentityMismatchError):
+                _record_download_identity_reject(
+                    session, _pending, pdu_ref)
+            else:
+                _record_download_transfer_reject(
+                    session, _pending, pdu_ref,
+                    diagnostic=_stage or "mc7_validation_failed",
+                    completion_status="activation_rejected",
+                    mc7_gate_status="fail")
+            _log_reject(
+                _pending, _exc, stage_override=_stage,
+                dump_bytes=not isinstance(
+                    _exc,
+                    (DownloadDestinationMismatchError,
+                     DownloadIdentityMismatchError,
+                     DownloadEndedLengthConsistencyError)))
         clear_download_exchange(
             session, pending_out, "download_ended_ack",
             stage=_stage, exc=_exc)
         return encode_block_consistency_response(pdu_ref)
 
     pending.outstanding_download_ended_pdu_ref = None
-    LOG.warning(
-        "live_block_download_staged peer=%r block_type=0x%02X "
-        "block_number=%d bytes=%d",
-        session.peer_address, pending.block_type, pending.block_number,
-        len(pending.arrived_bytes))
+    _record_download_finish_boundary(session, pending, header.pdu_ref)
+    if pending.block_type in _CODE_BLOCK_TYPES:
+        LOG.warning(
+            "live_code_block_download_activation_rejected peer=%r "
+            "block_type=0x%02X block_number=%d bytes=%d",
+            session.peer_address, pending.block_type, pending.block_number,
+            len(pending.arrived_bytes))
+    else:
+        LOG.warning(
+            "live_block_download_staged peer=%r block_type=0x%02X "
+            "block_number=%d bytes=%d",
+            session.peer_address, pending.block_type, pending.block_number,
+            len(pending.arrived_bytes))
     session.clear_pending_download()
     session.touch()
     return None
@@ -635,6 +1140,12 @@ def _decode_code_activation_payload(pending, validation_cpu=None):
         raise DownloadEndedAckDataError(
             "Unknown code block type 0x%02X" % pending.block_type)
 
+    if _fast_capture_mode_enabled():
+        return _decode_code_activation_fast_capture(
+            pending, raw, block_model_type,
+            expected_load_length, expected_mc7_length,
+            validation_cpu=validation_cpu)
+
     try:
         validation_cpu_for_load = (
             None if _capture_mode_enabled() else validation_cpu)
@@ -644,7 +1155,8 @@ def _decode_code_activation_payload(pending, validation_cpu=None):
             expected_block_number=pending.block_number,
             expected_load_memory_length=expected_load_length,
             expected_mc7_length=expected_mc7_length,
-            validation_cpu=validation_cpu_for_load)
+            validation_cpu=validation_cpu_for_load,
+            validate_semantics=True)
     except LiveCodeDisasmIngestError as exc:
         # Opcode coverage gap (2.9% disassembler gap): fall back to NOP stub
         # so the download handshake completes.  The stub replaces the real
@@ -678,23 +1190,58 @@ def _decode_code_activation_payload(pending, validation_cpu=None):
                 validation_cpu=validation_cpu)
         raise DownloadEndedAckDataError(str(exc))
     except LiveCodeIngestError as exc:
-        _log_reject(pending, exc)
-        if _capture_mode_enabled():
-            from quacks7.mc7.reject_log import classify_exception
-            stage = classify_exception(exc)
+        if _is_unresolved_call_target_error(exc):
             LOG.warning(
-                "live_block_download_capture_stub peer=%r "
-                "block_type=0x%02X block_number=%d "
-                "stage=%s exc=%s(%r) — "
-                "capture mode: stubbing instead of hard-reject",
+                "live_block_download_dependency_deferred peer=%r "
+                "block_type=0x%02X block_number=%d exc=%s(%r)",
                 pending.filesystem, pending.block_type,
-                pending.block_number, stage,
-                type(exc).__name__, str(exc))
-            return _capture_mode_stub_with_fallback(
-                pending, raw, block_model_type,
-                expected_load_length, expected_mc7_length,
-                validation_cpu=validation_cpu)
-        raise DownloadEndedAckDataError(str(exc))
+                pending.block_number, type(exc).__name__, str(exc))
+            try:
+                artifact = validate_live_code_load_memory(
+                    raw,
+                    expected_block_type=block_model_type,
+                    expected_block_number=pending.block_number,
+                    expected_load_memory_length=expected_load_length,
+                    expected_mc7_length=expected_mc7_length,
+                    validation_cpu=validation_cpu_for_load,
+                    validate_semantics=True,
+                    defer_unresolved_call_targets=True)
+            except LiveCodeIngestError as deferred_exc:
+                _log_reject(pending, deferred_exc)
+                if _capture_mode_enabled():
+                    from quacks7.mc7.reject_log import classify_exception
+                    stage = classify_exception(deferred_exc)
+                    LOG.warning(
+                        "live_block_download_capture_stub peer=%r "
+                        "block_type=0x%02X block_number=%d "
+                        "stage=%s exc=%s(%r) — "
+                        "capture mode: stubbing instead of hard-reject",
+                        pending.filesystem, pending.block_type,
+                        pending.block_number, stage,
+                        type(deferred_exc).__name__, str(deferred_exc))
+                    return _capture_mode_stub_with_fallback(
+                        pending, raw, block_model_type,
+                        expected_load_length, expected_mc7_length,
+                        validation_cpu=validation_cpu)
+                raise DownloadEndedAckDataError(str(deferred_exc))
+        else:
+            _log_reject(pending, exc)
+            if _capture_mode_enabled():
+                from quacks7.mc7.reject_log import classify_exception
+                stage = classify_exception(exc)
+                LOG.warning(
+                    "live_block_download_capture_stub peer=%r "
+                    "block_type=0x%02X block_number=%d "
+                    "stage=%s exc=%s(%r) — "
+                    "capture mode: stubbing instead of hard-reject",
+                    pending.filesystem, pending.block_type,
+                    pending.block_number, stage,
+                    type(exc).__name__, str(exc))
+                return _capture_mode_stub_with_fallback(
+                    pending, raw, block_model_type,
+                    expected_load_length, expected_mc7_length,
+                    validation_cpu=validation_cpu)
+            raise DownloadEndedAckDataError(str(exc))
     except Exception as exc:
         _log_reject(pending, exc)
         raise DownloadEndedAckDataError(str(exc))
@@ -715,6 +1262,91 @@ def _decode_code_activation_payload(pending, validation_cpu=None):
         awl_text=artifact.awl_text,
         parse_tree=artifact.parse_tree,
         block_info_header_raw=_snap_block_info_raw(pending))
+
+
+def _decode_code_activation_fast_capture(
+        pending, raw, block_model_type,
+        expected_load_length, expected_mc7_length,
+        validation_cpu=None):
+    try:
+        decoded = decode_live_code_load_memory(
+            raw,
+            expected_block_type=block_model_type,
+            expected_block_number=pending.block_number,
+            expected_load_memory_length=expected_load_length,
+            expected_mc7_length=expected_mc7_length)
+    except LiveCodeLoadMemoryDecodeError as exc:
+        _log_reject(pending, exc)
+        raise DownloadEndedAckDataError(str(exc))
+    except Exception as exc:
+        _log_reject(pending, exc)
+        raise DownloadEndedAckDataError(str(exc))
+
+    capture_path = _write_fast_capture_load_image(pending, raw)
+    stub_awl = _make_stub_awl(block_model_type, pending.block_number)
+    try:
+        parse_tree = _parse_stub_awl(
+            stub_awl,
+            block_model_type=block_model_type,
+            block_number=pending.block_number,
+            validation_cpu=validation_cpu,
+            validate_stub=False)
+    except Exception as exc:
+        raise DownloadEndedAckDataError(
+            "fast-capture stub load failed: " + str(exc))
+
+    LOG.warning(
+        "live_block_download_fast_capture_stub peer=%r "
+        "block_type=0x%02X block_number=%d bytes=%d path=%s "
+        "AWLSIM_DOWNLOAD_FAST_CAPTURE=1 lab mode: captured real MC7 "
+        "load image but staged NOP stub; real MC7 NOT executed",
+        pending.filesystem, pending.block_type, pending.block_number,
+        len(raw), capture_path)
+    return PendingActivationState(
+        block_type=pending.block_type,
+        block_number=pending.block_number,
+        filename=pending.filename,
+        filesystem=pending.filesystem,
+        decoded_data_bytes=decoded.mc7_bytes,
+        interface_bytes=decoded.interface_bytes,
+        expected_load_memory_length=expected_load_length,
+        observed_load_memory_length=decoded.load_memory_length,
+        expected_mc7_length=expected_mc7_length,
+        observed_mc7_length=decoded.mc7_length,
+        deadline=pending.deadline,
+        parsed_block=None,
+        awl_text=stub_awl,
+        parse_tree=parse_tree,
+        block_info_header_raw=_snap_block_info_raw(pending))
+
+
+def _write_fast_capture_load_image(pending, raw):
+    capture_dir = _fast_capture_dir()
+    digest = hashlib.sha256(raw).hexdigest()
+    name = "block-%02X-%05d-%s.loadmem" % (
+        pending.block_type, pending.block_number, digest)
+    path = os.path.join(capture_dir, name)
+    try:
+        if not os.path.isdir(capture_dir):
+            os.makedirs(capture_dir)
+        with open(path, "wb") as capture_file:
+            capture_file.write(raw)
+    except OSError as exc:
+        raise DownloadEndedAckDataError(
+            "fast-capture raw write failed: " + str(exc))
+    return path
+
+
+def _fast_capture_dir():
+    env_dir = os.environ.get("AWLSIM_DOWNLOAD_FAST_CAPTURE_DIR")
+    if env_dir:
+        return env_dir
+    log_dir = os.environ.get("QUACKS7_LOG_DIR")
+    if log_dir:
+        return os.path.join(log_dir, "fast-download-capture")
+    return os.path.join(
+        os.path.expanduser("~"), ".local", "share", "quacks7",
+        "fast-download-capture")
 
 
 def _capture_mode_stub_with_fallback(
@@ -853,6 +1485,14 @@ def _decode_code_activation_framing_fallback(
         block_info_header_raw=_snap_block_info_raw(pending))
 
 
+def _is_unresolved_call_target_error(exc):
+    message = str(exc)
+    return (("referenced in CALL does not exist" in message
+             or "Missing DB in function block call" in message)
+            and any(marker in message
+                    for marker in _DEFERABLE_CALL_TARGET_MARKERS))
+
+
 # AWL stub templates for each code block type.
 # OB stub includes a 20-byte TEMP array to satisfy awlsim's OB pre-set machinery.
 _AWL_STUB_TEMPLATES = {
@@ -896,13 +1536,15 @@ def _make_stub_awl(block_model_type, block_number):
 
 
 def _parse_stub_awl(awl_text, block_model_type, block_number,
-                    validation_cpu=None):
+                    validation_cpu=None, validate_stub=True):
     from awlsim.awlcompiler.tokenizer import AwlParser
     from awlsim.common.sources import AwlSource
-    from awlsim.core.main import AwlSim
     parser = AwlParser()
     parser.parseData(awl_text.encode(AwlSource.ENCODING))
     parse_tree = parser.getParseTree()
+    if not validate_stub:
+        return parse_tree
+    from awlsim.core.main import AwlSim
     sim = AwlSim()
     sim.reset()
     sim.load(parse_tree, rebuild=False)

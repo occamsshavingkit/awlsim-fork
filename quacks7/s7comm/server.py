@@ -29,6 +29,7 @@
 import logging
 import socket
 import select as select_mod
+import threading
 
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
 from quacks7.s7comm.functions import (
@@ -40,6 +41,7 @@ from quacks7.s7comm.functions import (
     setup_comm,
     write_var,
 )
+from quacks7.s7comm.errors import ProtocolResult
 from quacks7.s7comm.session import S7Session
 from quacks7.s7comm.szl.catalog import default_catalog
 
@@ -76,6 +78,39 @@ class _Connection(object):
         self.session = S7Session(peer_address=peer)
         self.buffer = bytearray()
         self.pending_out = bytearray()
+
+
+class S7commPollThread(threading.Thread):
+    """Background poll loop for standalone S7comm listeners.
+
+    ``run_scan=False`` serves S7comm sockets without executing PLC scans,
+    which keeps bulk STEP 7 block-download service time independent of the
+    loaded user program size.
+    """
+
+    def __init__(self, server, sim=None, poll_timeout=0.01, run_scan=True,
+                 stop_event=None):
+        super(S7commPollThread, self).__init__(daemon=True)
+        if run_scan and sim is None:
+            raise ValueError("sim is required when run_scan is true")
+        self.server = server
+        self.sim = sim
+        self.poll_timeout = poll_timeout
+        self.run_scan = run_scan
+        self._stop_event = (
+            stop_event if stop_event is not None else threading.Event())
+
+    def request_stop(self):
+        self._stop_event.set()
+
+    def stop(self):
+        self.request_stop()
+
+    def run(self):
+        while not self._stop_event.is_set():
+            if self.run_scan:
+                self.sim.runCycle()
+            self.server.poll(timeout=self.poll_timeout)
 
 
 class S7commServer(object):
@@ -315,7 +350,6 @@ class S7commServer(object):
             return tpkt.encode(cotp.encode_connect(cc))
 
         if cotp_type == cotp.COTP_PDU_DT:
-            s7_pdu, _last = cotp.decode_dt(cotp_bytes)
             # STEP 7 (and some other Siemens clients) occasionally send a
             # zero-length DT with EOT=0 immediately after Setup-Comm.  This
             # is a valid ISO 8073 Class 0 "null segment" / non-terminating
@@ -323,6 +357,9 @@ class S7commServer(object):
             # Dispatching it to _dispatch_s7 would call s7header.decode on
             # an empty buffer and raise S7HeaderError, which dropped the
             # connection.  Silently ignoring it keeps the connection alive.
+            if len(cotp_bytes) == 3:
+                return b""
+            s7_pdu, _last = cotp.decode_dt(cotp_bytes)
             if not s7_pdu:
                 return b""
             response_s7 = self._dispatch_s7(
@@ -348,27 +385,8 @@ class S7commServer(object):
                 return setup_comm.handle(session, s7_pdu)
             if not session.is_ready:
                 return None  # Reject until Setup-Comm completed.
-            if function == block_download.REQUEST_DOWNLOAD_FUNCTION:
-                if not self._allow_live_block_download():
-                    return block_download.encode_error_response(header.pdu_ref)
-                return block_download.handle(
-                    session, s7_pdu,
-                    max_load_memory_bytes=self._download_load_memory_ceiling(),
-                    pending_out=pending_out)
-            if function == read_var.READ_VAR_FUNCTION:
-                return read_var.handle(session, s7_pdu, self.cpu)
-            if function == write_var.WRITE_VAR_FUNCTION:
-                return write_var.handle(session, s7_pdu, self.cpu)
-            if function == plc_control.STOP_FUNCTION:
-                return plc_control.handle_stop(
-                    session, s7_pdu, self.run_controller)
-            if function == plc_control.CONTROL_FUNCTION:
-                return plc_control.handle_control(
-                    session, s7_pdu, self.run_controller,
-                    allow_live_block_download=(
-                        self._allow_live_block_download()),
-                    pending_out=pending_out)
-            return None
+            return self._dispatch_ready_job(
+                session, header, function, s7_pdu, pending_out)
 
         if header.msg_type == s7header.S7_TYPE_USERDATA:
             if not session.is_ready:
@@ -412,6 +430,70 @@ class S7commServer(object):
                 session, s7_pdu, pending_out=pending_out)
 
         return None
+
+    def _dispatch_ready_job(self, session, header, function, s7_pdu,
+                            pending_out):
+        if function == block_download.REQUEST_DOWNLOAD_FUNCTION:
+            operation = "request_download"
+
+            def handle_job():
+                if not self._allow_live_block_download():
+                    block_download.record_default_code_request_reject(
+                        session, s7_pdu)
+                    return block_download.encode_error_response(header.pdu_ref)
+                return block_download.handle(
+                    session, s7_pdu,
+                    max_load_memory_bytes=self._download_load_memory_ceiling(),
+                    pending_out=pending_out)
+        elif function == read_var.READ_VAR_FUNCTION:
+            operation = "read_var"
+
+            def handle_job():
+                return read_var.handle(session, s7_pdu, self.cpu)
+        elif function == write_var.WRITE_VAR_FUNCTION:
+            operation = "write_var"
+
+            def handle_job():
+                return write_var.handle(session, s7_pdu, self.cpu)
+        elif function == plc_control.STOP_FUNCTION:
+            operation = "plc_stop"
+
+            def handle_job():
+                return plc_control.handle_stop(
+                    session, s7_pdu, self.run_controller)
+        elif function == plc_control.CONTROL_FUNCTION:
+            operation = "plc_control"
+
+            def handle_job():
+                return plc_control.handle_control(
+                    session, s7_pdu, self.run_controller,
+                    allow_live_block_download=(
+                        self._allow_live_block_download()),
+                    pending_out=pending_out)
+        else:
+            return None
+
+        job = session.register_outstanding_job(
+            pdu_ref=header.pdu_ref,
+            operation=operation,
+            expected_msg_types=(s7header.S7_TYPE_ACK_DATA,),
+            direction="server_inbound")
+        if isinstance(job, ProtocolResult):
+            return None
+
+        try:
+            response = handle_job()
+            if response is None:
+                return None
+            completed = session.complete_outstanding_job(
+                s7header.decode(response))
+            if isinstance(completed, ProtocolResult):
+                session.outstanding_jobs.pop(header.pdu_ref, None)
+            return response
+        finally:
+            if header.pdu_ref in session.outstanding_jobs:
+                session.outstanding_jobs.pop(header.pdu_ref, None)
+                session.touch()
 
     def _queue_pending_download_jobs(self, conn):
         pending = conn.session.pending_download

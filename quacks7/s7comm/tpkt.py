@@ -37,9 +37,13 @@ def decode(frame):
     """
     if len(frame) < TPKT_HEADER_SIZE:
         raise TPKTError("TPKT frame too short: %d bytes" % len(frame))
+    if len(frame) > TPKT_MAX_LENGTH:
+        raise TPKTError("TPKT frame too large: %d bytes" % len(frame))
     version, reserved, total = struct.unpack(">BBH", frame[:TPKT_HEADER_SIZE])
     if version != TPKT_VERSION:
         raise TPKTError("TPKT bad version: 0x%02X" % version)
+    if reserved != 0:
+        raise TPKTError("TPKT reserved byte must be 0, got 0x%02X" % reserved)
     if total < TPKT_HEADER_SIZE:
         raise TPKTError("TPKT length < header size: %d" % total)
     if total != len(frame):
@@ -62,6 +66,8 @@ def parse_header(header_bytes):
     version, reserved, total = struct.unpack(">BBH", header_bytes)
     if version != TPKT_VERSION:
         raise TPKTError("TPKT bad version: 0x%02X" % version)
+    if reserved != 0:
+        raise TPKTError("TPKT reserved byte must be 0, got 0x%02X" % reserved)
     if total < TPKT_HEADER_SIZE:
         raise TPKTError("TPKT length < header size: %d" % total)
     return total

@@ -106,8 +106,8 @@ def _code_load_memory(block_type_int, block_number,
     raw[8:12] = struct.pack(">I", load_memory_length)
     raw[28:30] = struct.pack(">H", iface_len)
     raw[32:36] = struct.pack(">I", mc7_length)
-    mc7_start = 36 + iface_len
-    raw[mc7_start:mc7_start + mc7_length] = mc7_bytes[:mc7_length]
+    suffix_start = 36 + mc7_length
+    raw[36:suffix_start] = mc7_bytes[:mc7_length]
     return bytes(raw)
 
 

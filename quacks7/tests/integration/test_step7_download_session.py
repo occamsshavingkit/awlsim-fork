@@ -149,9 +149,9 @@ def _raw_code_payload(block_type, block_number, mc7, interface=b""):
     raw[8:12] = struct.pack(">I", load_memory_length)
     raw[28:30] = struct.pack(">H", len(interface))
     raw[32:36] = struct.pack(">I", len(mc7))
-    body_start = 36 + len(interface)
-    raw[36:body_start] = interface
-    raw[body_start:body_start + len(mc7)] = mc7
+    suffix_start = 36 + len(mc7)
+    raw[36:suffix_start] = mc7
+    raw[suffix_start:suffix_start + len(interface)] = interface
     return bytes(raw)
 
 
@@ -303,6 +303,60 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
             _download_ended_ack_data_pdu(ended_header.pdu_ref))))
         time.sleep(0.05)
 
+    def _download_block_until_ended_ack(
+            self, client, pdu_ref, type_code, block_number, raw, mc7_length):
+        request = _request_download_pdu(
+            pdu_ref, type_code, block_number, len(raw), mc7_length)
+        client.send_bytes(tpkt.encode(cotp.encode_dt(request)))
+        ack_frame, job_frame = client.recv_frames_from_stream(
+            2, max_chunk=5)
+        ack_s7, _last = cotp.decode_dt(tpkt.decode(ack_frame))
+        ack_header, ack_param, ack_data = s7header.split(ack_s7)
+        self.assertEqual(ack_header.pdu_ref, pdu_ref)
+        self.assertEqual(
+            ack_param, bytes((block_download.REQUEST_DOWNLOAD_FUNCTION,)))
+        self.assertEqual(ack_data, b"")
+
+        job_s7, _last = cotp.decode_dt(tpkt.decode(job_frame))
+        job_header, job_param, job_data = s7header.split(job_s7)
+        self.assertEqual(job_header.msg_type, s7header.S7_TYPE_JOB)
+        self.assertEqual(
+            job_param[0], block_download.DOWNLOAD_BLOCK_FUNCTION)
+        self.assertEqual(job_data, b"")
+
+        client.send_bytes(tpkt.encode(cotp.encode_dt(
+            _download_block_ack_data_pdu(job_header.pdu_ref, raw))))
+        ended_frame = client.recv_frames_from_stream(1)[0]
+        ended_s7, _last = cotp.decode_dt(tpkt.decode(ended_frame))
+        ended_header, ended_param, ended_data = s7header.split(ended_s7)
+        self.assertEqual(ended_header.msg_type, s7header.S7_TYPE_JOB)
+        self.assertEqual(
+            ended_param[0], block_download.DOWNLOAD_ENDED_FUNCTION)
+        self.assertEqual(ended_data, b"")
+
+        client.send_bytes(tpkt.encode(cotp.encode_dt(
+            _download_ended_ack_data_pdu(ended_header.pdu_ref))))
+        return ended_header.pdu_ref
+
+    def _download_block_rejection_after_ended_ack(
+            self, client, pdu_ref, type_code, block_number, raw, mc7_length):
+        ended_pdu_ref = self._download_block_until_ended_ack(
+            client, pdu_ref, type_code, block_number, raw, mc7_length)
+        old_timeout = client.sock.gettimeout()
+        client.sock.settimeout(0.2)
+        try:
+            error_frame = client.recv_frames_from_stream(1)[0]
+        except socket.timeout:
+            return None
+        finally:
+            client.sock.settimeout(old_timeout)
+        error_s7, _last = cotp.decode_dt(tpkt.decode(error_frame))
+        error_header, error_param, error_data = s7header.split(error_s7)
+        self.assertEqual(error_header.pdu_ref, ended_pdu_ref)
+        self.assertEqual(error_param, b"")
+        self.assertEqual(error_data, b"")
+        return error_header
+
     def _insert_all(self, client, pdu_ref):
         insert_ack = client.exchange(tpkt.encode(cotp.encode_dt(
             _insert_request(pdu_ref, [
@@ -344,23 +398,81 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
         self.assertEqual(data[0], address.RC_SUCCESS)
         return data[4:4 + length]
 
-    def _wait_for_pending_activation(self, session, block_type, block_number,
-                                     timeout_s=1.0):
-        activation_key = session.pending_activation_key(
-            block_type, block_number)
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            activation = session.pending_activations.get(activation_key)
-            if activation is not None and session.pending_download is None:
-                return activation_key, activation
-            time.sleep(0.01)
-        self.fail("server did not stage pending activation")
+    def _record_value(self, record, field):
+        if isinstance(record, dict):
+            return record[field]
+        return getattr(record, field)
 
-    def test_run_safe_boundary_downloads_activates_and_executes_code_set(self):
+    def _transfer_records(self, session):
+        accessors = (
+            "get_transfer_evidence_records",
+            "transfer_evidence_records",
+            "s7comm_transfer_evidence",
+            "block_transfer_evidence",
+            "block_transfer_records",
+        )
+        for accessor in accessors:
+            if not hasattr(session, accessor):
+                continue
+            records = getattr(session, accessor)
+            if callable(records):
+                records = records()
+            return list(records)
+        self.fail("S7Session must expose transfer evidence records")
+
+    def _finish_records(self, session):
+        return [
+            record for record in self._transfer_records(session)
+            if self._record_value(record, "boundary") == "finish"
+        ]
+
+    def _assert_no_pending_activations(self, session):
+        self.assertIsNone(session.pending_download)
+        self.assertEqual(session.pending_activations, {})
+
+    def _assert_code_transfer_gate_rejected(
+            self, session, block_type, block_number, mc7_gate_status="pass",
+            require_no_pending=True):
+        deadline = time.monotonic() + 1.0
+        record = None
+        while time.monotonic() < deadline:
+            matching = [
+                item for item in self._finish_records(session)
+                if self._record_value(item, "block_type") == block_type
+                and self._record_value(item, "block_number") == block_number
+            ]
+            if matching and session.pending_download is None:
+                record = matching[-1]
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(record)
+        if require_no_pending:
+            self.assertEqual(session.pending_activations, {})
+        self.assertEqual(self._record_value(record, "direction"), "download")
+        self.assertEqual(self._record_value(record, "state"), "guard_blocked")
+        self.assertEqual(
+            self._record_value(record, "completion_status"),
+            "activation_rejected")
+        self.assertEqual(
+            self._record_value(record, "mc7_gate_status"), mc7_gate_status)
+        self.assertEqual(self._record_value(record, "activation_gate"),
+                         "blocked")
+        self.assertEqual(self._record_value(record, "block_type"), block_type)
+        self.assertEqual(
+            self._record_value(record, "block_number"), block_number)
+        return record
+
+    def _db_bytes(self, cpu, block_number, length):
+        db = cpu.getDB(block_number)
+        self.assertIsNotNone(db)
+        return bytes(db.structInstance.memory.getDataBytes()[:length])
+
+    def test_run_downloads_record_code_gate_and_db_only_insert_succeeds(self):
         _sim, cpu, controller, server, thread, host, port = self._start_server()
         try:
             client = self._connect_ready_client(host, port)
             try:
+                session = self._single_session(server)
                 fc1 = _raw_code_payload(
                     BlockType.FC, 1,
                     b"\x28\x12\x0b\x14\x65\x00")
@@ -371,7 +483,9 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 ob1 = _raw_code_payload(
                     BlockType.OB, 1,
                     b"\x7f\xf8\x00\x01"
-                    b"\xff\xf8\x00\x01\x00\x02"
+                    # Source intent: CALL FB 1, DB 2. FF F8 is JC, not CALL;
+                    # open DI 2 and use the valid deprecated UC FB form instead.
+                    b"\x20\x01\x00\x02\x75\x01"
                     b"\x7f\x00\x00\x01"
                     b"\x41\x40\x00\x00"
                     b"\x0b\x1e"
@@ -386,35 +500,58 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
 
                 self._download_block(
                     client, 0x3100, b"0D", 1, fc1, len(fc1) - 72)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 1)
                 self._download_block(
                     client, 0x3101, b"0F", 1, fb1, 8)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FB, 1)
                 self._download_block(
                     client, 0x3102, b"11", 1, udt1, 0)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_UDT, 1,
+                    mc7_gate_status="not_applicable")
                 self._download_block(
                     client, 0x3103, b"0A", 1, db1, 1)
                 self._download_block(
                     client, 0x3104, b"0A", 2, db2, 1)
                 self._download_block(
                     client, 0x3105, b"08", 1, ob1, 22, chunks=2)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_OB, 1,
+                    require_no_pending=False)
 
                 time.sleep(0.05)
                 self.assertEqual(self._read_m_bytes(client, 0x3110, 20, 11),
                                  b"\x00" * 11)
 
-                insert_header = self._insert_all(client, 0x3120)
-                self.assertEqual(insert_header.error_class, 0)
-                self.assertEqual(insert_header.error_code, 0)
-                self.assertGreaterEqual(controller.boundary_calls, 1)
+                db_insert_header = self._insert_blocks(
+                    client, 0x3120, [
+                        _delete_id(b"0A", 1),
+                        _delete_id(b"0A", 2),
+                    ])
+                self.assertEqual(db_insert_header.error_class, 0)
+                self.assertEqual(db_insert_header.error_code, 0)
+                self.assertEqual(self._db_bytes(cpu, 1, 1), b"\x56")
+                self.assertEqual(self._db_bytes(cpu, 2, 1), b"\x34")
+                self.assertEqual(session.pending_activations, {})
+                db_boundary_calls = controller.boundary_calls
 
-                deadline = time.monotonic() + 1.0
-                observed = b""
-                while time.monotonic() < deadline:
-                    observed = self._read_m_bytes(client, 0x3130, 20, 11)
-                    if observed[0:2] == b"\x12\x34" and observed[10:11] == b"\x56":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(observed[0:2], b"\x12\x34")
-                self.assertEqual(observed[10:11], b"\x56")
+                code_insert_header = self._insert_blocks(
+                    client, 0x3121, [
+                        _delete_id(b"0D", 1),
+                        _delete_id(b"0F", 1),
+                        _delete_id(b"11", 1),
+                    ])
+                self.assertEqual(
+                    code_insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    code_insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertEqual(controller.boundary_calls, db_boundary_calls)
+                self.assertEqual(self._read_m_bytes(client, 0x3130, 20, 11),
+                                 b"\x00" * 11)
                 self.assertIsNotNone(cpu.getOB(1))
                 self.assertIsNotNone(cpu.getFC(1))
                 self.assertIsNotNone(cpu.getFB(1))
@@ -454,11 +591,18 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self._download_block(
                     client, 0x3210, b"0D", 1,
                     replacement_fc1, len(replacement_fc1) - 72)
+                session = self._single_session(server)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 1)
 
                 insert_header = self._insert_blocks(
                     client, 0x3220, [_delete_id(b"0D", 1)])
-                self.assertEqual(insert_header.error_class, 0x83)
-                self.assertEqual(insert_header.error_code, 0x04)
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
                 self.assertIs(cpu.getFC(1), old_fc)
 
                 deadline = time.monotonic() + 0.5
@@ -474,7 +618,7 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
         finally:
             self._stop_server(server, thread)
 
-    def test_malformed_insert_after_code_staging_rejects_and_leaves_old_code_active(self):
+    def test_malformed_insert_after_code_download_rejects_and_leaves_old_code_active(self):
         sim = _sim_with_live_fc_marker(0x12)
         cpu = sim.getCPU()
         old_fc = cpu.getFC(1)
@@ -503,7 +647,7 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self._download_block(
                     client, 0x3250, b"0D", 1,
                     replacement_fc1, len(replacement_fc1) - 72)
-                self._wait_for_pending_activation(
+                self._assert_code_transfer_gate_rejected(
                     session, block_download.BLOCK_TYPE_FC, 1)
                 self.assertIsNone(session.pending_download)
                 self.assertIs(cpu.getFC(1), old_fc)
@@ -548,7 +692,7 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
         finally:
             self._stop_server(server, thread)
 
-    def test_stale_insert_rejects_superseded_activation_and_leaves_old_code_active(self):
+    def test_insert_after_multiple_code_downloads_rejects_and_leaves_old_code_active(self):
         sim = _sim_with_live_fc_marker(0x12)
         cpu = sim.getCPU()
         old_fc = cpu.getFC(1)
@@ -577,41 +721,17 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self._download_block(
                     client, 0x32A0, b"0D", 1,
                     first_replacement_fc1, len(first_replacement_fc1) - 72)
-                activation_key, first_activation = (
-                    self._wait_for_pending_activation(
-                        session, block_download.BLOCK_TYPE_FC, 1))
-                self.assertIsNone(session.pending_download)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 1)
                 self.assertIs(cpu.getFC(1), old_fc)
 
                 second_replacement_fc1 = _raw_code_payload(
                     BlockType.FC, 1, b"\x28\xcd\x0b\x1e\x65\x00")
-                second_request = _request_download_pdu(
-                    0x32B0, b"0D", 1,
-                    len(second_replacement_fc1),
-                    len(second_replacement_fc1) - 72)
-                client.send_bytes(tpkt.encode(cotp.encode_dt(second_request)))
-                ack_frame, job_frame = client.recv_frames_from_stream(
-                    2, max_chunk=5)
-                ack_s7, _last = cotp.decode_dt(tpkt.decode(ack_frame))
-                ack_header, ack_param, ack_data = s7header.split(ack_s7)
-                self.assertEqual(ack_header.pdu_ref, 0x32B0)
-                self.assertEqual(
-                    ack_param,
-                    bytes((block_download.REQUEST_DOWNLOAD_FUNCTION,)))
-                self.assertEqual(ack_data, b"")
-
-                job_s7, _last = cotp.decode_dt(tpkt.decode(job_frame))
-                job_header, job_param, job_data = s7header.split(job_s7)
-                self.assertEqual(job_header.msg_type, s7header.S7_TYPE_JOB)
-                self.assertEqual(
-                    job_param[0], block_download.DOWNLOAD_BLOCK_FUNCTION)
-                self.assertEqual(job_data, b"")
-                self.assertIsNotNone(session.pending_download)
-                self.assertIsNone(
-                    session.pending_download.pending_activation_state)
-                self.assertIs(
-                    session.pending_activations[activation_key],
-                    first_activation)
+                self._download_block(
+                    client, 0x32B0, b"0D", 1,
+                    second_replacement_fc1, len(second_replacement_fc1) - 72)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 1)
 
                 insert_header = self._insert_blocks(
                     client, 0x32C0, [_delete_id(b"0D", 1)])
@@ -642,11 +762,10 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
         finally:
             self._stop_server(server, thread)
 
-    def test_disasm_failure_stubs_download_and_activates_via_inse(self):
+    def test_disasm_failure_records_failed_gate_and_leaves_old_code_active(self):
         # BUG #1 fix: unknown MC7 opcodes (0xFF 0xFF) no longer hard-reject
-        # Download Ended.  Instead a NOP stub is staged.  _INSE then activates
-        # the stub (replacing the old FC1 with a no-op block).  The old code
-        # stops running after activation.
+        # Download Ended, but the transfer is recorded as gate-rejected and no
+        # code activation is staged.
         sim = _sim_with_live_fc_marker(0x12)
         cpu = sim.getCPU()
         old_fc = cpu.getFC(1)
@@ -676,28 +795,28 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                     client, 0x3260, b"0D", 1,
                     invalid_fc1, len(invalid_fc1) - 72)
 
-                # After download a stub parse_tree is staged.
                 session = self._single_session(server)
-                activation_key, staged = self._wait_for_pending_activation(
+                self._assert_code_transfer_gate_rejected(
                     session, block_download.BLOCK_TYPE_FC, 1)
-                self.assertIsNotNone(staged.parse_tree)
-                self.assertIsNone(session.pending_download)
 
-                # _INSE activates the stub at scan boundary.
                 insert_header = self._insert_blocks(
                     client, 0x3270, [_delete_id(b"0D", 1)])
-                self.assertEqual(insert_header.error_class, 0)
-                self.assertEqual(insert_header.error_code, 0)
-                self.assertGreaterEqual(controller.boundary_calls, 1)
-                # FC1 slot now holds the stub (different object from old_fc).
-                self.assertIsNotNone(cpu.getFC(1))
-                self.assertIsNot(cpu.getFC(1), old_fc)
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertEqual(controller.boundary_calls, 0)
+                self.assertIs(cpu.getFC(1), old_fc)
+                self.assertEqual(
+                    self._read_m_bytes(client, 0x3280, 30, 1), b"\x12")
             finally:
                 client.close()
         finally:
             self._stop_server(server, thread)
 
-    def test_awl_build_failure_rejects_download_ended_and_leaves_old_code_active(self):
+    def test_missing_call_dependency_records_gate_reject_and_leaves_old_code_active(self):
         sim = _sim_with_live_fc_marker(0x12)
         cpu = sim.getCPU()
         old_fc = cpu.getFC(1)
@@ -758,18 +877,10 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
 
                 client.send_bytes(tpkt.encode(cotp.encode_dt(
                     _download_ended_ack_data_pdu(ended_header.pdu_ref))))
-                error_frame = client.recv_frames_from_stream(1)[0]
-                error_s7, _last = cotp.decode_dt(tpkt.decode(error_frame))
-                error_header, error_param, error_data = s7header.split(
-                    error_s7)
-                self.assertEqual(
-                    error_header.error_class,
-                    block_download.S7_ERROR_CLASS_SESSION)
-                self.assertEqual(
-                    error_header.error_code,
-                    block_download.S7_ERROR_CODE_BLOCK_CONSISTENCY)
-                self.assertEqual(error_param, b"")
-                self.assertEqual(error_data, b"")
+                time.sleep(0.05)
+                session = self._single_session(server)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 1)
 
                 self.assertIs(cpu.getFC(1), old_fc)
                 deadline = time.monotonic() + 0.5
@@ -790,6 +901,172 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self.assertIs(cpu.getFC(1), old_fc)
                 self.assertEqual(
                     self._read_m_bytes(client, 0x32E0, 30, 1), b"\x12")
+            finally:
+                client.close()
+        finally:
+            self._stop_server(server, thread)
+
+    def test_call_fb41_download_records_failed_gate_before_fb41_exists(self):
+        sim = _initial_sim()
+        cpu = sim.getCPU()
+        controller = _SafeBoundaryController(cpu)
+        config = SimpleNamespace(allow_live_block_download=True)
+        server = S7commServer(
+            cpu=cpu, config=config, run_controller=controller)
+        host, port = server.listen(host="127.0.0.1", port=0)
+        thread = _CyclePollThread(sim, server)
+        thread.start()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                self.assertIsNone(cpu.getFC(99))
+                self.assertIsNone(cpu.getFB(41))
+                caller = _raw_code_payload(
+                    BlockType.FC, 99,
+                    b"\xff\xb8\x00\x29"
+                    b"\x65\x00")
+
+                self._download_block(
+                    client, 0x32F0, b"0D", 99,
+                    caller, len(caller) - 72)
+                session = self._single_session(server)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 99)
+
+                insert_header = self._insert_blocks(
+                    client, 0x32F1, [_delete_id(b"0D", 99)])
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertIsNone(cpu.getFC(99))
+                self.assertIsNone(cpu.getFB(41))
+                self.assertEqual(session.pending_activations, {})
+            finally:
+                client.close()
+        finally:
+            self._stop_server(server, thread)
+
+    def test_missing_sfc_call_dependency_records_failed_gate(self):
+        sim = _initial_sim()
+        cpu = sim.getCPU()
+        controller = plc_control.PlcRunController(
+            state=plc_control.PlcRunController.STATE_STOP, cpu=cpu)
+        config = SimpleNamespace(allow_live_block_download=True)
+        server = S7commServer(
+            cpu=cpu, config=config, run_controller=controller)
+        host, port = server.listen(host="127.0.0.1", port=0)
+        thread = _CyclePollThread(sim, server)
+        thread.start()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                session = self._single_session(server)
+                caller = _raw_code_payload(
+                    BlockType.FC, 99,
+                    b"\x7f\xff\x00\x63"
+                    b"\x65\x00")
+                self._download_block(
+                    client, 0x32F2, b"0D", 99, caller, len(caller) - 72)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 99)
+
+                insert_header = self._insert_blocks(
+                    client, 0x32F3, [_delete_id(b"0D", 99)])
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertIsNone(session.pending_download)
+                self.assertEqual(session.pending_activations, {})
+                self.assertIsNone(cpu.getFC(99))
+            finally:
+                client.close()
+        finally:
+            self._stop_server(server, thread)
+
+    def test_missing_sfb_call_dependency_records_failed_gate(self):
+        sim = _initial_sim()
+        cpu = sim.getCPU()
+        controller = plc_control.PlcRunController(
+            state=plc_control.PlcRunController.STATE_STOP, cpu=cpu)
+        config = SimpleNamespace(allow_live_block_download=True)
+        server = S7commServer(
+            cpu=cpu, config=config, run_controller=controller)
+        host, port = server.listen(host="127.0.0.1", port=0)
+        thread = _CyclePollThread(sim, server)
+        thread.start()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                session = self._single_session(server)
+                caller = _raw_code_payload(
+                    BlockType.FC, 99,
+                    b"\xff\xbf\x00\x63"
+                    b"\x65\x00")
+
+                self._download_block(
+                    client, 0x32F4, b"0D", 99, caller, len(caller) - 72)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 99)
+
+                insert_header = self._insert_blocks(
+                    client, 0x32F5, [_delete_id(b"0D", 99)])
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertIsNone(session.pending_download)
+                self.assertEqual(session.pending_activations, {})
+                self.assertIsNone(cpu.getFC(99))
+            finally:
+                client.close()
+        finally:
+            self._stop_server(server, thread)
+
+    def test_mixed_deferred_fb_call_and_db_reference_records_failed_gate(self):
+        sim = _initial_sim()
+        cpu = sim.getCPU()
+        controller = plc_control.PlcRunController(
+            state=plc_control.PlcRunController.STATE_STOP, cpu=cpu)
+        config = SimpleNamespace(allow_live_block_download=True)
+        server = S7commServer(
+            cpu=cpu, config=config, run_controller=controller)
+        host, port = server.listen(host="127.0.0.1", port=0)
+        thread = _CyclePollThread(sim, server)
+        thread.start()
+        try:
+            client = self._connect_ready_client(host, port)
+            try:
+                session = self._single_session(server)
+                caller = _raw_code_payload(
+                    BlockType.FC, 99,
+                    b"\xff\xb8\x00\x29"
+                    b"\x7f\x00\x00\x63"
+                    b"\x41\x40\x00\x00"
+                    b"\x65\x00")
+
+                self._download_block(
+                    client, 0x32F5, b"0D", 99, caller, len(caller) - 72)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FC, 99)
+
+                insert_header = self._insert_blocks(
+                    client, 0x32F6, [_delete_id(b"0D", 99)])
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertIsNone(cpu.getFC(99))
+                self.assertEqual(session.pending_activations, {})
             finally:
                 client.close()
         finally:
@@ -942,6 +1219,9 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                 self._download_block(
                     client, 0x3310, b"0F", 1,
                     replacement_fb1, 6)
+                session = self._single_session(server)
+                self._assert_code_transfer_gate_rejected(
+                    session, block_download.BLOCK_TYPE_FB, 1)
                 self._download_block(
                     client, 0x3311, b"0A", 2,
                     replacement_db2, 2)
@@ -951,12 +1231,17 @@ class Step7CodeDownloadSessionTest(unittest.TestCase):
                         _delete_id(b"0F", 1),
                         _delete_id(b"0B", 2),
                     ])
-                self.assertEqual(insert_header.error_class, 0x83)
-                self.assertEqual(insert_header.error_code, 0x04)
-                self.assertGreaterEqual(controller.boundary_calls, 1)
+                self.assertEqual(
+                    insert_header.error_class,
+                    plc_control.S7_ERROR_CLASS_APP)
+                self.assertEqual(
+                    insert_header.error_code,
+                    plc_control.S7_ERROR_CODE_UNSUPPORTED)
+                self.assertEqual(controller.boundary_calls, 0)
                 self.assertIs(cpu.getFB(1), old_fb)
                 self.assertIs(cpu.getDB(2), old_db)
                 self.assertIs(cpu.getDB(2).codeBlock, old_fb)
+                self.assertEqual(session.pending_activations, {})
 
                 deadline = time.monotonic() + 0.5
                 while time.monotonic() < deadline:

@@ -20,12 +20,15 @@
 #
 
 import logging
+import re
 import struct
 import time
 import copy
 
+from awlsim.awlcompiler.tokenizer import AwlParser
 from awlsim.common.blockinfo import BlockInfo
 from awlsim.common.exceptions import AwlSimError
+from awlsim.common.sources import AwlSource
 from awlsim.core.datablocks import DB
 from awlsim.core.datatypes import AwlDataType
 from awlsim.core.main import AwlSim
@@ -36,6 +39,33 @@ from quacks7.s7comm.functions import block_download, block_list
 
 
 LOG = logging.getLogger(__name__)
+_DEFERABLE_CALL_TARGET_MARKERS = (
+    "Code block 'FC ",
+    "Code block 'FB ",
+    "Code block 'SFC ",
+    "Code block 'SFB ",
+    "Code block FC ",
+    "Code block FB ",
+    "Code block SFC ",
+    "Code block SFB ",
+    "Data block 'DB ",
+)
+_DEFERABLE_CALL_TARGET_RE = re.compile(
+    r"Code block '?(FC|FB|SFC|SFB) +([0-9]+)'? "
+    r"referenced in CALL does not exist")
+_DEFERABLE_CALL_INSTANCE_DB_RE = re.compile(
+    r"Data block 'DB +([0-9]+)' referenced in CALL does not exist")
+_MISSING_INSTANCE_DB_CALL_RE = re.compile(
+    r"^\s*CALL\s+FB\s+([0-9]+)\s*$", re.MULTILINE)
+_CALL_LINE_RE = re.compile(
+    r"^(\s*)CALL\s+(FC|FB|SFC|SFB)\s+([0-9]+)\b.*$")
+_CALL_INSTANCE_DB_LINE_RE = re.compile(
+    r"^\s*CALL\s+FB\s+[0-9]+\s*,\s*DB\s+([0-9]+)\b.*$")
+_CALL_FB_WITHOUT_INSTANCE_DB_LINE_RE = re.compile(
+    r"^\s*CALL\s+FB\s+([0-9]+)\s*$")
+_EXPLICIT_DB_REF_RE = re.compile(r"\b(?:AUF|OPN)\s+DB\s+([0-9]+)\b")
+_CALL_INSTANCE_DB_REF_RE = re.compile(
+    r"\bCALL\s+FB\s+[0-9]+\s*,\s*DB\s+([0-9]+)\b")
 STOP_FUNCTION = 0x29
 CONTROL_FUNCTION = 0x28
 
@@ -243,7 +273,15 @@ class PlcRunController(object):
             return
         build = getattr(self.cpu, "build", None)
         if build is not None:
-            build()
+            try:
+                build()
+            except Exception as exc:
+                if not _is_unresolved_call_target_error(exc):
+                    raise
+                LOG.warning(
+                    "live_block_download_pending_rebuild_deferred "
+                    "reason=%s",
+                    str(exc))
         self._pending_rebuild = False
 
 
@@ -1119,25 +1157,217 @@ def _targets_have_unavailable_replacement_snapshot(cpu, targets):
     return False
 
 
+def _targets_can_defer_unresolved_calls(targets):
+    code_block_types = frozenset((
+        BlockInfo.TYPE_OB,
+        BlockInfo.TYPE_FC,
+        BlockInfo.TYPE_FB,
+    ))
+    return any(
+        target.identifier.block_type in code_block_types
+        and getattr(target.staged, "awl_text", None)
+        for target in targets)
+
+
 def _build_activation_shadow(
-        cpu, targets, include_existing=True, allow_partial=False):
-    sim = AwlSim()
-    sim.reset()
-    shadow_cpu = sim.getCPU()
+        cpu, targets, include_existing=True, allow_partial=False,
+        allow_unresolved_calls=False):
     target_keys = set((target.identifier.block_type,
                        target.identifier.block_number)
                       for target in targets)
-    if include_existing:
-        _seed_shadow_live_blocks(shadow_cpu, cpu, target_keys)
-    for target in targets:
-        _add_staged_activation_to_shadow(shadow_cpu, target, cpu)
+    shadow_cpu = _make_activation_shadow(
+        cpu, targets, target_keys, include_existing,
+        deferred_targets=None)
     try:
         shadow_cpu.build()
-    except Exception:
-        if not allow_partial:
+        return shadow_cpu
+    except Exception as exc:
+        target = _deferable_call_target_from_error(exc)
+        instance_db = _deferable_call_instance_db_from_error(exc)
+        missing_instance_fb = _deferable_missing_instance_fb_from_error(exc)
+        if (not include_existing
+                and target is not None
+                and target not in target_keys
+                and _is_block_info_key(target)
+                and _get_live_block(cpu, target[0], target[1]) is not None):
+            include_existing = True
+            shadow_cpu = _make_activation_shadow(
+                cpu, targets, target_keys, include_existing,
+                deferred_targets=None)
+            try:
+                shadow_cpu.build()
+                return shadow_cpu
+            except Exception as seeded_exc:
+                exc = seeded_exc
+                target = _deferable_call_target_from_error(exc)
+                instance_db = _deferable_call_instance_db_from_error(exc)
+                missing_instance_fb = (
+                    _deferable_missing_instance_fb_from_error(exc))
+        if (not allow_unresolved_calls
+                or (target is None and instance_db is None
+                    and missing_instance_fb is None)):
+            raise exc
+
+    deferred_targets = set()
+    deferred_call_dbs = set()
+    deferred_missing_instance_fbs = set()
+    if target is not None:
+        deferred_targets.add(target)
+    if instance_db is not None:
+        deferred_call_dbs.add(instance_db)
+    if missing_instance_fb is not None:
+        deferred_missing_instance_fbs.add(missing_instance_fb)
+    while True:
+        validation_cpu = _make_activation_shadow(
+            cpu, targets, target_keys, include_existing,
+            deferred_targets=deferred_targets,
+            deferred_call_dbs=deferred_call_dbs,
+            deferred_missing_instance_fbs=deferred_missing_instance_fbs)
+        try:
+            validation_cpu.build()
+            _require_partial_shadow_targets(shadow_cpu, targets)
+            return shadow_cpu
+        except Exception as exc:
+            target = _deferable_call_target_from_error(exc)
+            instance_db = _deferable_call_instance_db_from_error(exc)
+            missing_instance_fb = (
+                _deferable_missing_instance_fb_from_error(exc))
+            if (target is None and instance_db is None
+                    and missing_instance_fb is None):
+                raise
+            if target is not None:
+                if target in deferred_targets:
+                    raise
+                deferred_targets.add(target)
+            if instance_db is not None:
+                if instance_db in deferred_call_dbs:
+                    raise
+                deferred_call_dbs.add(instance_db)
+            if missing_instance_fb is not None:
+                if missing_instance_fb in deferred_missing_instance_fbs:
+                    raise
+                deferred_missing_instance_fbs.add(missing_instance_fb)
+
+
+def _build_deferred_activation_commit_shadow(cpu, targets):
+    target_keys = set((target.identifier.block_type,
+                       target.identifier.block_number)
+                      for target in targets)
+    shadow_cpu = _make_activation_shadow(
+        cpu, targets, target_keys, include_existing=False)
+    try:
+        shadow_cpu.build()
+    except Exception as exc:
+        if not _is_unresolved_call_target_error(exc):
             raise
         _require_partial_shadow_targets(shadow_cpu, targets)
     return shadow_cpu
+
+
+def _make_activation_shadow(
+        cpu, targets, target_keys, include_existing, deferred_targets=None,
+        deferred_call_dbs=None, deferred_missing_instance_fbs=None):
+    sim = AwlSim()
+    sim.reset()
+    shadow_cpu = sim.getCPU()
+    if include_existing:
+        _seed_shadow_live_blocks(
+            shadow_cpu, cpu, target_keys,
+            deferred_targets=deferred_targets,
+            deferred_call_dbs=deferred_call_dbs,
+            deferred_missing_instance_fbs=deferred_missing_instance_fbs)
+    for target in targets:
+        _add_staged_activation_to_shadow(
+            shadow_cpu, target, cpu,
+            deferred_targets=deferred_targets,
+            deferred_call_dbs=deferred_call_dbs,
+            deferred_missing_instance_fbs=deferred_missing_instance_fbs)
+    return shadow_cpu
+
+
+def _is_unresolved_call_target_error(exc):
+    return (_deferable_call_target_from_error(exc) is not None
+            or _deferable_call_instance_db_from_error(exc) is not None
+            or _deferable_missing_instance_fb_from_error(exc) is not None)
+
+
+def _deferable_call_target_from_error(exc):
+    match = _DEFERABLE_CALL_TARGET_RE.search(str(exc))
+    if match is None:
+        return None
+    block_type_name, block_number_text = match.groups()
+    block_type = {
+        "FC": BlockInfo.TYPE_FC,
+        "FB": BlockInfo.TYPE_FB,
+        "SFC": "SFC",
+        "SFB": "SFB",
+    }[block_type_name]
+    return block_type, int(block_number_text)
+
+
+def _deferable_call_instance_db_from_error(exc):
+    match = _DEFERABLE_CALL_INSTANCE_DB_RE.search(str(exc))
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _deferable_missing_instance_fb_from_error(exc):
+    message = str(exc)
+    if "Missing DB in function block call" not in message:
+        return None
+    match = _MISSING_INSTANCE_DB_CALL_RE.search(message)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _is_block_info_key(key):
+    return isinstance(key[0], int)
+
+
+def _parse_awl_text(awl_text):
+    parser = AwlParser()
+    parser.parseData(awl_text.encode(AwlSource.ENCODING))
+    return parser.getParseTree()
+
+
+def _deferred_call_targets_elided_awl(
+        awl_text, targets, instance_db_numbers=None,
+        missing_instance_fb_numbers=None):
+    instance_db_numbers = instance_db_numbers or frozenset()
+    missing_instance_fb_numbers = (
+        missing_instance_fb_numbers or frozenset())
+    lines = []
+    for line in awl_text.splitlines(True):
+        content = line.rstrip("\r\n")
+        ending = line[len(content):]
+        match = _CALL_LINE_RE.match(content)
+        if match is not None:
+            indent, block_type_name, block_number_text = match.groups()
+            block_type = {
+                "FC": BlockInfo.TYPE_FC,
+                "FB": BlockInfo.TYPE_FB,
+                "SFC": "SFC",
+                "SFB": "SFB",
+            }[block_type_name]
+            if (block_type, int(block_number_text)) in targets:
+                line = indent + "NOP 0" + ending
+            else:
+                instance_match = _CALL_INSTANCE_DB_LINE_RE.match(content)
+                if (instance_match is not None
+                        and int(instance_match.group(1))
+                        in instance_db_numbers):
+                    line = indent + "NOP 0" + ending
+                else:
+                    missing_instance_match = (
+                        _CALL_FB_WITHOUT_INSTANCE_DB_LINE_RE.match(content))
+                    if (missing_instance_match is not None
+                            and int(missing_instance_match.group(1))
+                            in missing_instance_fb_numbers):
+                        line = indent + "NOP 0" + ending
+        lines.append(line)
+    return "".join(lines)
 
 
 def _require_partial_shadow_targets(shadow_cpu, targets):
@@ -1151,7 +1381,9 @@ def _require_partial_shadow_targets(shadow_cpu, targets):
             raise PlcControlError("Partial shadow target block missing")
 
 
-def _seed_shadow_live_blocks(shadow_cpu, source_cpu, target_keys):
+def _seed_shadow_live_blocks(
+        shadow_cpu, source_cpu, target_keys, deferred_targets=None,
+        deferred_call_dbs=None, deferred_missing_instance_fbs=None):
     if source_cpu is None:
         return
     for block_type, iter_name in _LIVE_ITERATORS.items():
@@ -1163,10 +1395,23 @@ def _seed_shadow_live_blocks(shadow_cpu, source_cpu, target_keys):
             key = (block_type, getattr(block, "index", None))
             if key in target_keys:
                 continue
+            if (deferred_targets or deferred_call_dbs
+                    or deferred_missing_instance_fbs):
+                awl_text = getattr(block, "_quacks7_awl_text", None)
+                if awl_text is not None:
+                    parse_tree = _parse_awl_text(
+                        _deferred_call_targets_elided_awl(
+                            awl_text, deferred_targets or frozenset(),
+                            deferred_call_dbs,
+                            deferred_missing_instance_fbs))
+                    shadow_cpu.load(parse_tree, rebuild=False)
+                    continue
             add_block(_clone_live_block(block_type, block, cpu=shadow_cpu))
 
 
-def _add_staged_activation_to_shadow(shadow_cpu, target, source_cpu=None):
+def _add_staged_activation_to_shadow(
+        shadow_cpu, target, source_cpu=None, deferred_targets=None,
+        deferred_call_dbs=None, deferred_missing_instance_fbs=None):
     identifier = target.identifier
     if identifier.block_type == BlockInfo.TYPE_DB:
         db_image = _db_image_from_staged_activation(target.staged)
@@ -1175,7 +1420,19 @@ def _add_staged_activation_to_shadow(shadow_cpu, target, source_cpu=None):
         shadow_cpu.addDB(_make_activation_db(
             shadow_cpu, source_cpu, identifier.block_number, db_image))
         return
-    shadow_cpu.load(target.staged.parse_tree, rebuild=False)
+    parse_tree = target.staged.parse_tree
+    if (deferred_targets or deferred_call_dbs
+            or deferred_missing_instance_fbs):
+        awl_text = getattr(target.staged, "awl_text", None)
+        if awl_text is None:
+            raise PlcControlError(
+                "Cannot validate deferred CALL without AWL text")
+        parse_tree = _parse_awl_text(
+            _deferred_call_targets_elided_awl(
+                awl_text, deferred_targets or frozenset(),
+                deferred_call_dbs,
+                deferred_missing_instance_fbs))
+    shadow_cpu.load(parse_tree, rebuild=False)
 
 
 def _make_activation_db(shadow_cpu, source_cpu, db_number, image):
@@ -1266,6 +1523,9 @@ def _stamp_download_metadata(block, staged):
     raw_hdr = getattr(staged, "block_info_header_raw", None)
     if raw_hdr is not None:
         block._quacks7_block_info_raw = raw_hdr
+    awl_text = getattr(staged, "awl_text", None)
+    if awl_text is not None:
+        block._quacks7_awl_text = awl_text
 
 
 def _activation_commit_order(targets):
@@ -1457,7 +1717,17 @@ def _rebind_activation_call_parameters(cpu, committed, snapshots):
             raise PlcControlError("CPU cannot enumerate CALL instructions")
         return
     for caller_key, block in code_blocks:
-        for insn, called_code_block, _called_data_block in all_call_insns(block):
+        try:
+            call_insns = tuple(all_call_insns(block))
+        except AwlSimError as exc:
+            if _is_unresolved_call_target_error(exc):
+                LOG.warning(
+                    "live_block_download_rebind_deferred "
+                    "block_type=%d block_number=%d reason=unresolved_call",
+                    caller_key[0], caller_key[1])
+                continue
+            raise
+        for insn, called_code_block, _called_data_block in call_insns:
             called_key = _live_code_block_key(cpu, called_code_block)
             if (caller_key not in committed_code_keys and
                     called_key not in committed_code_keys):
@@ -1853,10 +2123,15 @@ def handle_control(
                     error_code=S7_ERROR_CODE_CPU_STATE_CONFLICT)
         defer_rebuild = _targets_can_defer_rebuild(controller, targets)
         try:
-            shadow_cpu = _build_activation_shadow(
-                cpu, targets,
-                include_existing=not defer_rebuild,
-                allow_partial=defer_rebuild)
+            if defer_rebuild:
+                shadow_cpu = _build_deferred_activation_commit_shadow(
+                    cpu, targets)
+            else:
+                shadow_cpu = _build_activation_shadow(
+                    cpu, targets,
+                    include_existing=True,
+                    allow_partial=False,
+                    allow_unresolved_calls=True)
         except Exception:
             LOG.exception("live_block_download_activation_shadow_failed")
             block_download.clear_download_exchange(

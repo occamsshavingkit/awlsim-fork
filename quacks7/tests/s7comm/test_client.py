@@ -9,6 +9,7 @@ import time
 import unittest
 
 from quacks7.s7comm.client import S7Client, S7ClientError
+from quacks7.s7comm import s7header
 from quacks7.s7comm.functions import address
 from quacks7.s7comm.server import S7commServer
 
@@ -16,6 +17,19 @@ from quacks7.s7comm.server import S7commServer
 from quacks7.tests.s7comm.test_server_integration import (
     FakeCpu, FakeCpuConfig, _ServerThread,
 )
+
+
+class _NoIoSocket(object):
+    def __init__(self):
+        self.sent = []
+        self.closed = False
+
+    def sendall(self, data):
+        self.sent.append(data)
+        raise AssertionError("operation attempted network I/O")
+
+    def close(self):
+        self.closed = True
 
 
 class S7ClientIntegrationTest(unittest.TestCase):
@@ -165,6 +179,59 @@ class S7ClientIntegrationTest(unittest.TestCase):
             client.read_var([
                 (address.TS_BYTE, 1, 0, address.AREA_FLAGS, 0, 0),
             ])
+
+    def test_operations_require_setup_completion(self):
+        """S7 operations are rejected until Setup Communication completes."""
+        client = S7Client()
+        fake_sock = _NoIoSocket()
+        client._sock = fake_sock
+
+        operations = (
+            lambda: client.read_var([
+                (address.TS_BYTE, 1, 0, address.AREA_FLAGS, 0, 0),
+            ]),
+            lambda: client.write_var([
+                ((address.TS_BYTE, 1, 0, address.AREA_FLAGS, 0, 0), b"\x01"),
+            ]),
+            lambda: client.read_szl(0x0011),
+        )
+        for operation in operations:
+            with self.assertRaisesRegex(
+                    S7ClientError, "Setup Communication"):
+                operation()
+
+        self.assertEqual(fake_sock.sent, [])
+
+    def test_client_outbound_queue_overflow_rejects_before_send(self):
+        """Outbound JOB registration enforces negotiated max_amq_calling."""
+        client = S7Client()
+        fake_sock = _NoIoSocket()
+        client._sock = fake_sock
+        client._session.on_cotp_connected(
+            local_ref=0x0001,
+            remote_ref=0x0100,
+            local_tsap=S7Client.DEFAULT_SRC_TSAP,
+            remote_tsap=b"\x01\x02",
+        )
+        client._session.on_setup_comm(
+            pdu_size=480,
+            max_amq_calling=1,
+            max_amq_called=1,
+        )
+        client._session.register_outstanding_job(
+            pdu_ref=0x2201,
+            operation="existing_read",
+            expected_msg_types=(s7header.S7_TYPE_ACK_DATA,),
+            timeout_s=5.0,
+            direction="client_outbound",
+        )
+
+        with self.assertRaisesRegex(S7ClientError, "max_amq_calling"):
+            client.read_var([
+                (address.TS_BYTE, 1, 0, address.AREA_FLAGS, 0, 0),
+            ])
+
+        self.assertEqual(fake_sock.sent, [])
 
 
 if __name__ == "__main__":

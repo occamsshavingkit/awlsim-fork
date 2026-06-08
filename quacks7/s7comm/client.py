@@ -21,7 +21,9 @@ import threading
 from typing import List, Optional, Tuple
 
 from quacks7.s7comm import cotp, s7header, tpkt, userdata
+from quacks7.s7comm.errors import ProtocolResult
 from quacks7.s7comm.functions import address, read_szl, read_var, setup_comm, write_var
+from quacks7.s7comm.session import CONNECTION_ROLE_CLIENT, S7Session
 
 
 class S7ClientError(Exception):
@@ -43,6 +45,7 @@ class S7Client:
         self._pdu_ref = 0x0100
         self._max_pdu = 240
         self._lock = threading.Lock()
+        self._session = S7Session(connection_role=CONNECTION_ROLE_CLIENT)
 
     @property
     def connected(self) -> bool:
@@ -61,6 +64,10 @@ class S7Client:
             raise S7ClientError(f"TCP connect failed: {e}")
 
         self._sock = sock
+        self._session = S7Session(
+            peer_address=(host, port),
+            connection_role=CONNECTION_ROLE_CLIENT,
+        )
 
         try:
             # COTP CR → CC
@@ -77,6 +84,12 @@ class S7Client:
             if cc.pdu_type != cotp.COTP_PDU_CC:
                 raise S7ClientError(
                     f"Expected CC, got PDU type 0x{cc.pdu_type:02X}")
+            self._session.on_cotp_connected(
+                local_ref=cc.dst_ref,
+                remote_ref=cc.src_ref,
+                local_tsap=self.DEFAULT_SRC_TSAP,
+                remote_tsap=dst_tsap,
+            )
 
             # Setup Communication
             ref = self._next_ref()
@@ -96,6 +109,11 @@ class S7Client:
             _, param, _ = s7header.split(s7_ack)
             negotiated = setup_comm.decode_param(param)
             self._max_pdu = negotiated.pdu_length
+            self._session.on_setup_comm(
+                pdu_size=negotiated.pdu_length,
+                max_amq_calling=negotiated.max_amq_calling,
+                max_amq_called=negotiated.max_amq_called,
+            )
 
         except Exception:
             self._close_socket()
@@ -121,8 +139,8 @@ class S7Client:
 
         ref = self._next_ref()
         req = read_var.encode_request(pdu_ref=ref, items=items)
-        ack_frame = self._exchange(tpkt.encode(cotp.encode_dt(req)))
-        s7_ack, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+        s7_ack = self._exchange_s7_job(
+            tpkt.encode(cotp.encode_dt(req)), ref, "read_var")
 
         hdr = s7header.decode(s7_ack)
         if hdr.msg_type != s7header.S7_TYPE_ACK_DATA:
@@ -148,9 +166,10 @@ class S7Client:
             raise S7ClientError("Not connected")
 
         ref = self._next_ref()
-        req = write_var.encode_request(pdu_ref=ref, items_with_data=items_with_data)
-        ack_frame = self._exchange(tpkt.encode(cotp.encode_dt(req)))
-        s7_ack, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+        req = write_var.encode_request(
+            pdu_ref=ref, items_with_data=items_with_data)
+        s7_ack = self._exchange_s7_job(
+            tpkt.encode(cotp.encode_dt(req)), ref, "write_var")
 
         hdr = s7header.decode(s7_ack)
         if hdr.msg_type != s7header.S7_TYPE_ACK_DATA:
@@ -181,8 +200,8 @@ class S7Client:
         ref = self._next_ref()
         req = read_szl.encode_request(
             pdu_ref=ref, szl_id=szl_id, szl_index=szl_index)
-        ack_frame = self._exchange(tpkt.encode(cotp.encode_dt(req)))
-        s7_ack, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+        s7_ack = self._exchange_s7_job(
+            tpkt.encode(cotp.encode_dt(req)), ref, "read_szl")
 
         hdr = s7header.decode(s7_ack)
         if hdr.msg_type != s7header.S7_TYPE_ACK_DATA:
@@ -214,6 +233,39 @@ class S7Client:
             self._sock.sendall(frame)
             return self._recv_one_frame()
 
+    def _exchange_s7_job(self, frame: bytes, pdu_ref: int,
+                         operation: str) -> bytes:
+        """Send one ready-state S7 JOB and complete its ACK correlation."""
+        self._require_ready()
+        with self._lock:
+            job = self._session.register_outstanding_job(
+                pdu_ref=pdu_ref,
+                operation=operation,
+                expected_msg_types=(s7header.S7_TYPE_ACK_DATA,),
+                direction="client_outbound",
+            )
+            if isinstance(job, ProtocolResult):
+                raise S7ClientError(job.message)
+
+            try:
+                self._sock.sendall(frame)
+                ack_frame = self._recv_one_frame()
+                s7_ack, _ = cotp.decode_dt(tpkt.decode(ack_frame))
+                hdr = s7header.decode(s7_ack)
+                completed = self._session.complete_outstanding_job(hdr)
+                if isinstance(completed, ProtocolResult):
+                    raise S7ClientError(completed.message)
+                return s7_ack
+            except Exception:
+                self._session.outstanding_jobs.pop(pdu_ref, None)
+                raise
+
+    def _require_ready(self) -> None:
+        if not self._sock:
+            raise S7ClientError("Not connected")
+        if not self._session.is_ready:
+            raise S7ClientError("Setup Communication not complete")
+
     def _recv_one_frame(self) -> bytes:
         header = self._recv_exact(tpkt.TPKT_HEADER_SIZE)
         total = tpkt.parse_header(header)
@@ -236,6 +288,7 @@ class S7Client:
             except OSError:
                 pass
             self._sock = None
+        self._session = S7Session(connection_role=CONNECTION_ROLE_CLIENT)
 
 
 class SzlResult:

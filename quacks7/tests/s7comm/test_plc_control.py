@@ -1107,7 +1107,7 @@ class HandleControlTest(unittest.TestCase):
             _delete_id(b"11", 4),
         ])
 
-        with patch.object(plc_control, "_build_activation_shadow",
+        with patch.object(plc_control, "_build_deferred_activation_commit_shadow",
                           return_value=shadow):
             resp = _handle_control_live(self.session, pdu, controller)
 
@@ -1204,6 +1204,327 @@ class HandleControlTest(unittest.TestCase):
             "first=%0.6f last=%0.6f build_sizes=%r"
             % (first, last, build_sizes[:3] + build_sizes[-3:]))
         self.assertTrue(controller.has_pending_rebuild)
+
+    def test_insert_later_block_with_many_live_unresolved_blocks_skips_full_shadow_and_rebind(self):
+        class StubParseTree(object):
+
+            def __init__(self, block_type, block_number):
+                self.block_type = block_type
+                self.block_number = block_number
+
+        class CommitShadowCpu(FakeMultiActivationCpu):
+
+            def load(self, parse_tree, rebuild=False):
+                if rebuild:
+                    raise AssertionError("deferred insert must not rebuild")
+                block = FakeBlock(
+                    parse_tree.block_number,
+                    "staged-%d" % parse_tree.block_number)
+                if parse_tree.block_type == BlockInfo.TYPE_FC:
+                    self.addFC(block)
+                    return
+                if parse_tree.block_type == BlockInfo.TYPE_FB:
+                    self.addFB(block)
+                    return
+                if parse_tree.block_type == BlockInfo.TYPE_OB:
+                    self.addOB(block)
+                    return
+                raise AssertionError("unexpected staged block type")
+
+            def build(self):
+                pass
+
+        class CommitAwlSim(object):
+
+            def __init__(self):
+                self.cpu = CommitShadowCpu()
+
+            def reset(self):
+                pass
+
+            def getCPU(self):
+                return self.cpu
+
+        class LiveCpu(FakeMultiActivationCpu):
+
+            def allOBs(self):
+                raise AssertionError("deferred insert must not enumerate OBs")
+
+            def allFCs(self):
+                raise AssertionError("deferred insert must not enumerate FCs")
+
+            def allFBs(self):
+                raise AssertionError("deferred insert must not enumerate FBs")
+
+        cpu = LiveCpu()
+        for block_number in range(1, 129):
+            block = FakeBlock(block_number, "live-fb-%d" % block_number)
+            block._quacks7_awl_text = (
+                "FUNCTION_BLOCK FB %d\r\n"
+                "BEGIN\r\n"
+                "    CALL FB %d\r\n"
+                "END_FUNCTION_BLOCK\r\n"
+                % (block_number, 10000 + block_number))
+            cpu.addFB(block)
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        _stage_pending_code(
+            self.session,
+            block_download.BLOCK_TYPE_FC,
+            block_number=999,
+            parse_tree=StubParseTree(BlockInfo.TYPE_FC, 999),
+            awl_text=(
+                "FUNCTION FC 999 : VOID\r\n"
+                "BEGIN\r\n"
+                "    NOP 0\r\n"
+                "END_FUNCTION\r\n"))
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E42, [_delete_id(b"0D", 999)])
+
+        with patch.object(plc_control, "AwlSim", CommitAwlSim), \
+                patch.object(
+                    plc_control, "_build_activation_shadow",
+                    side_effect=AssertionError(
+                        "deferred insert must not build full shadow")), \
+                patch.object(
+                    plc_control, "_rebind_activation_call_parameters",
+                    side_effect=AssertionError(
+                        "deferred insert must not rebind calls")):
+            resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNotNone(cpu.getFC(999))
+        self.assertEqual(cpu.getFB(1).label, "live-fb-1")
+        self.assertEqual(cpu.getFB(128).label, "live-fb-128")
+        self.assertTrue(controller.has_pending_rebuild)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_insert_deferred_call_with_db_reference_commits_staged_code(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        awl_text = (
+            "FUNCTION FC 99 : VOID\r\n"
+            "BEGIN\r\n"
+            "    CALL FB 41\r\n"
+            "    AUF DB 99\r\n"
+            "    L DBB 0\r\n"
+            "END_FUNCTION\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=99,
+            parse_tree=_parse_awl(awl_text),
+            awl_text=awl_text)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E3A, [_delete_id(b"0D", 99)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNotNone(cpu.getFC(99))
+        self.assertTrue(controller.has_pending_rebuild)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_warm_start_after_deferred_missing_fb_call_does_not_reject_start(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        awl_text = (
+            "FUNCTION FC 99 : VOID\r\n"
+            "BEGIN\r\n"
+            "    CALL FB 41\r\n"
+            "END_FUNCTION\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=99,
+            parse_tree=_parse_awl(awl_text),
+            awl_text=awl_text)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E3D, [_delete_id(b"0D", 99)])
+        resp = _handle_control_live(self.session, pdu, controller)
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+        self.assertTrue(controller.has_pending_rebuild)
+        self.assertIsNone(cpu.getFB(41))
+
+        controller.warm_start()
+
+        self.assertEqual(controller.state, PlcRunController.STATE_RUN)
+        self.assertFalse(controller.has_pending_rebuild)
+        self.assertIsNotNone(cpu.getFC(99))
+
+    def test_insert_deferred_call_with_missing_instance_db_commits_staged_code(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        awl_text = (
+            "FUNCTION FC 99 : VOID\r\n"
+            "BEGIN\r\n"
+            "    CALL FB 41, DB 99\r\n"
+            "END_FUNCTION\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=99,
+            parse_tree=_parse_awl(awl_text),
+            awl_text=awl_text)
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E3B, [_delete_id(b"0D", 99)])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNotNone(cpu.getFC(99))
+        self.assertTrue(controller.has_pending_rebuild)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_insert_batch_defers_missing_fb_call_and_commits_other_staged_block(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        awl_text = (
+            "FUNCTION FC 99 : VOID\r\n"
+            "BEGIN\r\n"
+            "    CALL FB 41\r\n"
+            "END_FUNCTION\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=99,
+            parse_tree=_parse_awl(awl_text),
+            awl_text=awl_text)
+        _complete_staged_activation(self.session)
+        _stage_pending_db(
+            self.session, block_number=10, decoded_data=b"\x11\x22")
+        _complete_staged_activation(self.session)
+        pdu = _insert_request(0x0E3C, [
+            _delete_id(b"0D", 99),
+            _delete_id(b"0B", 10),
+        ])
+
+        resp = _handle_control_live(self.session, pdu, controller)
+
+        self.assertIsNotNone(cpu.getFC(99))
+        self.assertIsNotNone(cpu.getDB(10))
+        self.assertIsNone(cpu.getFB(41))
+        self.assertTrue(controller.has_pending_rebuild)
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_insert_later_block_when_existing_live_fb_has_unresolved_call(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        fb41_awl = (
+            "FUNCTION_BLOCK FB 41\r\n"
+            "BEGIN\r\n"
+            "    CALL FB 47\r\n"
+            "END_FUNCTION_BLOCK\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FB, block_number=41,
+            parse_tree=_parse_awl(fb41_awl), awl_text=fb41_awl)
+        _complete_staged_activation(self.session)
+        first_resp = _handle_control_live(
+            self.session,
+            _insert_request(0x0E3E, [_delete_id(b"0F", 41)]),
+            controller)
+        first_header, _param, _data = s7header.split(first_resp)
+        self.assertEqual(first_header.error_class, 0)
+        self.assertEqual(first_header.error_code, 0)
+        self.assertIsNotNone(cpu.getFB(41))
+        self.assertIsNone(cpu.getFB(47))
+
+        fc63_awl = (
+            "FUNCTION FC 63 : VOID\r\n"
+            "BEGIN\r\n"
+            "    NOP 0\r\n"
+            "END_FUNCTION\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FC, block_number=63,
+            parse_tree=_parse_awl(fc63_awl), awl_text=fc63_awl)
+        _complete_staged_activation(self.session)
+
+        resp = _handle_control_live(
+            self.session,
+            _insert_request(0x0E3F, [_delete_id(b"0D", 63)]),
+            controller)
+
+        self.assertIsNotNone(cpu.getFB(41))
+        self.assertIsNone(cpu.getFB(47))
+        self.assertIsNotNone(cpu.getFC(63))
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
+
+    def test_insert_db_only_when_existing_live_fb_has_unresolved_call(self):
+        sim = AwlSim()
+        sim.reset()
+        cpu = sim.getCPU()
+        controller = PlcRunController(
+            state=PlcRunController.STATE_STOP, cpu=cpu)
+        fb41_awl = (
+            "FUNCTION_BLOCK FB 41\r\n"
+            "BEGIN\r\n"
+            "    CALL FB 47\r\n"
+            "END_FUNCTION_BLOCK\r\n")
+        _stage_pending_code(
+            self.session, block_download.BLOCK_TYPE_FB, block_number=41,
+            parse_tree=_parse_awl(fb41_awl), awl_text=fb41_awl)
+        _complete_staged_activation(self.session)
+        first_resp = _handle_control_live(
+            self.session,
+            _insert_request(0x0E40, [_delete_id(b"0F", 41)]),
+            controller)
+        first_header, _param, _data = s7header.split(first_resp)
+        self.assertEqual(first_header.error_class, 0)
+        self.assertEqual(first_header.error_code, 0)
+        self.assertIsNotNone(cpu.getFB(41))
+        self.assertIsNone(cpu.getFB(47))
+        controller.state = PlcRunController.STATE_RUN
+        _stage_pending_db(
+            self.session, block_number=10, decoded_data=b"\x11\x22")
+        _complete_staged_activation(self.session)
+
+        resp = _handle_control_live(
+            self.session,
+            _insert_request(0x0E41, [_delete_id(b"0B", 10)]),
+            controller)
+
+        self.assertIsNotNone(cpu.getFB(41))
+        self.assertIsNone(cpu.getFB(47))
+        self.assertIsNotNone(cpu.getDB(10))
+        self.assertEqual(self.session.pending_activations, {})
+        header, param, data = s7header.split(resp)
+        self.assertEqual(header.error_class, 0)
+        self.assertEqual(header.error_code, 0)
+        self.assertEqual(param, bytes([0x28]))
+        self.assertEqual(data, b"")
 
     def test_insert_multi_pending_stop_smoke_builds_shadow_and_commits_real_code_blocks_with_live_cpu(self):
         sim = AwlSim()

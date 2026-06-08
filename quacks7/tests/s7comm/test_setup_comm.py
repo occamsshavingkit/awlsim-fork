@@ -103,6 +103,40 @@ class SetupCommNegotiateTest(unittest.TestCase):
         self.assertEqual(out.max_amq_called, 2)
         self.assertEqual(out.pdu_length, 240)
 
+    def test_negotiate_uses_independent_server_client_minimums(self):
+        limits = SetupCommParam(
+            max_amq_calling=3, max_amq_called=8, pdu_length=300)
+        client = SetupCommParam(
+            max_amq_calling=4, max_amq_called=2, pdu_length=480)
+        out = negotiate(limits, client)
+        self.assertEqual(out.max_amq_calling, 3)
+        self.assertEqual(out.max_amq_called, 2)
+        self.assertEqual(out.pdu_length, 300)
+
+    def test_negotiate_accepts_minimum_legal_limits(self):
+        limits = SetupCommParam(
+            max_amq_calling=8, max_amq_called=8, pdu_length=480)
+        client = SetupCommParam(
+            max_amq_calling=1, max_amq_called=1,
+            pdu_length=MIN_PDU_LENGTH)
+        out = negotiate(limits, client)
+        self.assertEqual(out.max_amq_calling, 1)
+        self.assertEqual(out.max_amq_called, 1)
+        self.assertEqual(out.pdu_length, MIN_PDU_LENGTH)
+
+    def test_negotiate_rejects_zero_amq_limits(self):
+        limits = default_server_limits()
+        for field in ("max_amq_calling", "max_amq_called"):
+            values = {
+                "max_amq_calling": 1,
+                "max_amq_called": 1,
+                "pdu_length": MIN_PDU_LENGTH,
+            }
+            values[field] = 0
+            with self.subTest(field=field):
+                with self.assertRaises(SetupCommError):
+                    negotiate(limits, SetupCommParam(**values))
+
     def test_negotiate_rejects_too_small_pdu(self):
         limits = default_server_limits()
         client = SetupCommParam(
@@ -140,6 +174,43 @@ class SetupCommHandleTest(unittest.TestCase):
         resp = handle(sess, req)
         header = s7header.decode(resp)
         self.assertEqual(header.pdu_ref, 0xBEEF)
+
+    def test_handle_preserves_reference_and_records_negotiated_limits(self):
+        sess = S7Session()
+        server_limits = SetupCommParam(
+            max_amq_calling=3, max_amq_called=8, pdu_length=300)
+        req = encode_request(
+            pdu_ref=0x1234, max_amq_calling=4, max_amq_called=2,
+            pdu_length=480)
+        resp = handle(sess, req, server_limits=server_limits)
+        header, param, _ = s7header.split(resp)
+        parsed = decode_param(param)
+        self.assertEqual(header.pdu_ref, 0x1234)
+        self.assertEqual(parsed.max_amq_calling, 3)
+        self.assertEqual(parsed.max_amq_called, 2)
+        self.assertEqual(parsed.pdu_length, 300)
+        self.assertEqual(sess.s7_state, "ready")
+        self.assertEqual(sess.max_amq_calling, 3)
+        self.assertEqual(sess.max_amq_called, 2)
+        self.assertEqual(sess.negotiated_pdu_size, 300)
+
+    def test_handle_rejects_zero_amq_and_leaves_session_unready(self):
+        for field in ("max_amq_calling", "max_amq_called"):
+            sess = S7Session()
+            values = {
+                "max_amq_calling": 1,
+                "max_amq_called": 1,
+                "pdu_length": MIN_PDU_LENGTH,
+            }
+            values[field] = 0
+            req = encode_request(pdu_ref=0x2000, **values)
+            with self.subTest(field=field):
+                with self.assertRaises(SetupCommError):
+                    handle(sess, req)
+                self.assertEqual(sess.s7_state, "unauthenticated")
+                self.assertIsNone(sess.negotiated_pdu_size)
+                self.assertIsNone(sess.max_amq_calling)
+                self.assertIsNone(sess.max_amq_called)
 
     def test_handle_downgrades_client_pdu(self):
         # Client proposes 960; server ceiling is 480; grants 480.

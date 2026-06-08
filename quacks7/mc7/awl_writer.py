@@ -64,10 +64,19 @@ _BLOCK_DIR = {
     BlockType.VAT: "VAT",
 }
 
+_AWLSIM_GERMAN_MNEMONIC_ALIASES = {
+    "CAD": "TAD",
+    "CAR": "TAR",
+    "CAW": "TAW",
+    "CDB": "TDB",
+    "OPN": "AUF",
+}
+
 
 def block_to_awl(block: ParsedBlock,
                  symbol_table: Optional[SymbolTable] = None,
-                 prefer_source: bool = True) -> str:
+                 prefer_source: bool = True,
+                 body_is_mc7: bool = False) -> str:
     """
     Convert a ParsedBlock to AWL source text.
 
@@ -79,6 +88,7 @@ def block_to_awl(block: ParsedBlock,
         block: the parsed block with MC7 body and SSB interface
         symbol_table: optional symbol table for symbolic addressing
         prefer_source: use original source text when available
+        body_is_mc7: treat block.body.raw as already-decoded MC7 bytes
 
     Returns:
         AWL source text string (CRLF line endings).
@@ -126,7 +136,7 @@ def block_to_awl(block: ParsedBlock,
     # Block title (from MC5 header)
     block_title = None
     network_titles = []
-    if block.body and block.body.raw:
+    if not body_is_mc7 and block.body and block.body.raw:
         block_title = extract_block_title(block.body.raw)
         network_titles = extract_network_titles(block.body.raw)
     if block_title:
@@ -168,8 +178,12 @@ def block_to_awl(block: ParsedBlock,
         # Build symbol lookup for address substitution
         sym_lookup = _build_sym_lookup(symbol_table) if symbol_table else {}
 
-        # Extract pure MC7 from MC5 body (strips network title header)
-        mc7_bytes = extract_mc7_from_mc5(block.body.raw)
+        # Offline bodies may include an MC5 title/header wrapper. Live
+        # decoded bodies are already pure MC7 and must not be stripped.
+        mc7_bytes = (
+            block.body.raw if body_is_mc7
+            else extract_mc7_from_mc5(block.body.raw)
+        )
 
         # Disassemble MC7
         insns = disassemble_mc7(mc7_bytes)
@@ -194,6 +208,10 @@ def block_to_awl(block: ParsedBlock,
 
             # Apply symbol substitution
             awl_line = insn.to_awl()
+            mnemonic = _AWLSIM_GERMAN_MNEMONIC_ALIASES.get(insn.mnemonic)
+            if mnemonic is not None:
+                awl_line = awl_line.replace(
+                    f"\t{insn.mnemonic}", f"\t{mnemonic}", 1)
             if sym_lookup:
                 awl_line = _apply_symbols(awl_line, sym_lookup)
 

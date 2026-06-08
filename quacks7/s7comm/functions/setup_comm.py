@@ -33,6 +33,7 @@ SETUP_COMM_PARAM_SIZE = 8
 # universally-compatible minimum, and acceptance criterion 11 requires
 # ≥ 240.
 MIN_PDU_LENGTH = 240
+MAX_SETUP_COMM_FIELD = 0xFFFF
 
 
 class SetupCommError(Exception):
@@ -61,6 +62,30 @@ def encode_param(max_amq_calling, max_amq_called, pdu_length):
         max_amq_calling, max_amq_called, pdu_length)
 
 
+def _validate_u16(name, value, source):
+    if not isinstance(value, int):
+        raise SetupCommError(
+            "%s %s must be an integer, got %r" % (source, name, value))
+    if value < 0 or value > MAX_SETUP_COMM_FIELD:
+        raise SetupCommError(
+            "%s %s %d outside unsigned-16-bit range"
+            % (source, name, value))
+
+
+def _validate_limits(param, source):
+    _validate_u16("max_amq_calling", param.max_amq_calling, source)
+    _validate_u16("max_amq_called", param.max_amq_called, source)
+    _validate_u16("pdu_length", param.pdu_length, source)
+    if param.max_amq_calling == 0:
+        raise SetupCommError("%s max_amq_calling must be >= 1" % source)
+    if param.max_amq_called == 0:
+        raise SetupCommError("%s max_amq_called must be >= 1" % source)
+    if param.pdu_length < MIN_PDU_LENGTH:
+        raise SetupCommError(
+            "%s PDU length %d < server minimum %d"
+            % (source, param.pdu_length, MIN_PDU_LENGTH))
+
+
 def decode_param(data):
     """Parse the 8-byte Setup-Communication parameter section."""
     if len(data) != SETUP_COMM_PARAM_SIZE:
@@ -72,10 +97,15 @@ def decode_param(data):
     if function != SETUP_COMM_FUNCTION:
         raise SetupCommError(
             "Setup-Comm param function must be 0xF0, got 0x%02X" % function)
-    return SetupCommParam(
+    if reserved != 0:
+        raise SetupCommError(
+            "Setup-Comm reserved byte must be 0, got 0x%02X" % reserved)
+    param = SetupCommParam(
         max_amq_calling=max_calling,
         max_amq_called=max_called,
         pdu_length=pdu_len)
+    _validate_limits(param, "Setup-Comm param")
+    return param
 
 
 def encode_request(pdu_ref, max_amq_calling, max_amq_called, pdu_length):
@@ -87,6 +117,9 @@ def encode_request(pdu_ref, max_amq_calling, max_amq_called, pdu_length):
 
 def encode_response(pdu_ref, max_amq_calling, max_amq_called, pdu_length):
     """Build a full Setup-Communication Ack-Data PDU (header + param)."""
+    _validate_limits(
+        SetupCommParam(max_amq_calling, max_amq_called, pdu_length),
+        "Setup-Comm response")
     param = encode_param(max_amq_calling, max_amq_called, pdu_length)
     header = s7header.encode_ack_data(pdu_ref, len(param), 0)
     return header + param
@@ -100,10 +133,8 @@ def negotiate(server_limits, client_param):
     `client_param` is what the client asked for. Returns a SetupCommParam
     with the negotiated (agreed) values.
     """
-    if client_param.pdu_length < MIN_PDU_LENGTH:
-        raise SetupCommError(
-            "Client proposed PDU length %d < server minimum %d"
-            % (client_param.pdu_length, MIN_PDU_LENGTH))
+    _validate_limits(server_limits, "Server Setup-Comm limit")
+    _validate_limits(client_param, "Client Setup-Comm request")
     return SetupCommParam(
         max_amq_calling=min(
             server_limits.max_amq_calling, client_param.max_amq_calling),

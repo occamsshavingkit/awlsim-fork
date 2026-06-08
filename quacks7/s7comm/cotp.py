@@ -34,10 +34,43 @@ DT_LAST_DATA_UNIT = 0x80
 # TPDU size code 0x0A = 1024 bytes. Per §Layer 3, real S7-400 accepts
 # 0x07..0x0D (128..4096). 0x0A is the Siemens default.
 DEFAULT_TPDU_SIZE_CODE = 0x0A
+MIN_TPDU_SIZE_CODE = 0x07
+MAX_TPDU_SIZE_CODE = 0x0D
 
 
 class COTPError(Exception):
     """Malformed COTP PDU."""
+
+
+def _validate_connect_type(pdu_type):
+    if pdu_type not in (COTP_PDU_CR, COTP_PDU_CC):
+        raise COTPError("Expected CR/CC, got 0x%02X" % pdu_type)
+
+
+def _validate_tpdu_size_code(tpdu_size_code):
+    if not MIN_TPDU_SIZE_CODE <= tpdu_size_code <= MAX_TPDU_SIZE_CODE:
+        raise COTPError(
+            "TPDU size code 0x%02X outside S7 range 0x%02X..0x%02X"
+            % (tpdu_size_code, MIN_TPDU_SIZE_CODE, MAX_TPDU_SIZE_CODE))
+
+
+def _validate_class_options(class_options):
+    if class_options != 0x00:
+        raise COTPError(
+            "Unsupported COTP class/options 0x%02X" % class_options)
+
+
+def _validate_connect_common(pdu_type, class_options, tpdu_size_code):
+    _validate_connect_type(pdu_type)
+    _validate_class_options(class_options)
+    _validate_tpdu_size_code(tpdu_size_code)
+
+
+def _validate_tsaps(src_tsap, dst_tsap):
+    if not src_tsap:
+        raise COTPError("COTP connect missing source TSAP")
+    if not dst_tsap:
+        raise COTPError("COTP connect missing destination TSAP")
 
 
 class CotpConnect(object):
@@ -72,6 +105,9 @@ class CotpConnect(object):
 
 def encode_connect(pdu):
     """Encode a CR or CC into wire bytes."""
+    _validate_connect_common(
+        pdu.pdu_type, pdu.class_options, pdu.tpdu_size_code)
+
     params = bytearray()
     params += bytes([COTP_PARAM_TPDU_SIZE, 0x01, pdu.tpdu_size_code])
     if pdu.src_tsap:
@@ -97,8 +133,7 @@ def decode_connect(data):
         raise COTPError(
             "COTP LI mismatch: LI=%d, buffer length=%d" % (li, len(data)))
     pdu_type = data[1]
-    if pdu_type not in (COTP_PDU_CR, COTP_PDU_CC):
-        raise COTPError("Expected CR/CC, got 0x%02X" % pdu_type)
+    _validate_connect_type(pdu_type)
     dst_ref, src_ref = struct.unpack(">HH", data[2:6])
     class_options = data[6]
 
@@ -127,6 +162,9 @@ def decode_connect(data):
             dst_tsap = bytes(value)
         # Unknown params: ignore (Siemens adds vendor-specific ones).
 
+    _validate_connect_common(pdu_type, class_options, tpdu_size_code)
+    _validate_tsaps(src_tsap, dst_tsap)
+
     return CotpConnect(
         pdu_type=pdu_type,
         dst_ref=dst_ref, src_ref=src_ref,
@@ -137,6 +175,8 @@ def decode_connect(data):
 
 def encode_dt(payload, last_data_unit=True):
     """Wrap an S7 PDU payload in a COTP DT header."""
+    if not payload:
+        raise COTPError("COTP DT payload is empty")
     tpdu_nr = DT_LAST_DATA_UNIT if last_data_unit else 0x00
     return bytes([0x02, COTP_PDU_DT, tpdu_nr]) + payload
 
@@ -151,6 +191,11 @@ def decode_dt(data):
     if data[1] != COTP_PDU_DT:
         raise COTPError("Expected DT, got 0x%02X" % data[1])
     tpdu_nr = data[2]
+    if tpdu_nr & ~DT_LAST_DATA_UNIT:
+        raise COTPError(
+            "COTP DT reserved TPDU-number bits set: 0x%02X" % tpdu_nr)
+    if len(data) == 3:
+        raise COTPError("COTP DT payload is empty")
     last = bool(tpdu_nr & DT_LAST_DATA_UNIT)
     return bytes(data[3:]), last
 
@@ -164,6 +209,9 @@ def make_cc_from_cr(cr, server_src_ref):
     """
     if cr.pdu_type != COTP_PDU_CR:
         raise COTPError("make_cc_from_cr: input is not a CR")
+    _validate_connect_common(
+        cr.pdu_type, cr.class_options, cr.tpdu_size_code)
+    _validate_tsaps(cr.src_tsap, cr.dst_tsap)
     return CotpConnect(
         pdu_type=COTP_PDU_CC,
         dst_ref=cr.src_ref,

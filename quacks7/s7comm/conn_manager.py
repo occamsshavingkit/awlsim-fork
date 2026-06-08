@@ -43,6 +43,13 @@ class S7Connection:
         self._client: Optional[S7Client] = None
         self._lock = threading.Lock()
 
+    @property
+    def session(self):
+        """Return the active client-owned S7Session, or None if disconnected."""
+        if self._client is None or not self._client.connected:
+            return None
+        return self._client._session
+
     def _ensure_connected(self, timeout: float = 2.0) -> S7Client:
         """Lazily connect on first use.  Thread-safe."""
         if self._client and self._client.connected:

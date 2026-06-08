@@ -195,6 +195,35 @@ class TestConversionCompat(unittest.TestCase):
         awl = block_to_awl(block, prefer_source=False)
         _parse_awl(awl)
 
+    def test_caw_alias_emits_german_taw_for_awlsim(self):
+        """CAW disassembly is emitted as awlsim-compatible German TAW."""
+        block = _make_block(BlockType.FC, 98, [
+            0x68, 0x3C,  # TAW/CAW
+            0x65, 0x00,  # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False, body_is_mc7=True)
+
+        self.assertIn("\tTAW", awl)
+        self.assertNotIn("\tCAW", awl)
+        _parse_and_build_awl(awl)
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestStatusWordCompat(unittest.TestCase):
+    """Status-word logic output parses and builds in awlsim."""
+
+    def test_ff_e0_br_status_bit_emits_bie_for_german_u(self):
+        """MC7 FF E0 is U BIE in awlsim-compatible German AWL."""
+        block = _make_block(BlockType.FC, 61, [
+            0xFF, 0xE0,  # U BIE (English STL spelling would be A BR)
+            0x65, 0x00,  # BE
+        ], local_data_len=0)
+        awl = block_to_awl(block, prefer_source=False, body_is_mc7=True)
+
+        self.assertIn("\tU\tBIE", awl)
+        self.assertNotIn("\tU\tBR", awl)
+        _parse_and_build_awl(awl)
+
 
 @unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
 class TestBlockCallCompat(unittest.TestCase):
@@ -217,6 +246,18 @@ class TestBlockCallCompat(unittest.TestCase):
         ], local_data_len=0)
         awl = block_to_awl(block, prefer_source=False)
         _parse_awl(awl)
+
+    def test_indirect_db_open_uses_german_mnemonic_for_awlsim(self):
+        """FC with memory-indirect DB open builds under awlsim."""
+        block = _make_block(BlockType.FC, 21, [
+            0xFB, 0x68, 0x00, 0x0A,  # AUF DB [LW 10]
+            0x65, 0x00,              # BE
+        ], local_data_len=20)
+        awl = block_to_awl(block, prefer_source=False, body_is_mc7=True)
+
+        self.assertIn("\tAUF\tDB [LW 10]", awl)
+        self.assertNotIn("\tOPN\t", awl)
+        _parse_and_build_awl(awl)
 
 @unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
 class TestBlockTitleCompat(unittest.TestCase):
@@ -293,6 +334,30 @@ class TestUDTStructCompat(unittest.TestCase):
             block = ParsedBlock(header=header, body=None)
             awl = block_to_awl(block, prefer_source=False)
             self.assertEqual(awl, "", f"{bt.name} should produce empty AWL")
+
+
+@unittest.skipUnless(HAS_PARSER, "awlsim parser not available")
+class TestDBStructCompat(unittest.TestCase):
+    """DB declarations use awlsim-compatible storage types."""
+
+    def test_db_any_storage_emits_byte_array(self):
+        """DB ANY fields are represented as their 10-byte storage layout."""
+        from quacks7.mc7.ssb_decode import SSBSection, SSBVariable, format_ssb_as_awl
+
+        struct_text = format_ssb_as_awl(
+            [SSBSection("VAR", [SSBVariable("field", "ANY", 0, 0)])],
+            block_type=10,
+        )
+        awl_text = (
+            "DATA_BLOCK DB 77\r\n"
+            f"{struct_text}\r\n"
+            "BEGIN\r\n"
+            "END_DATA_BLOCK"
+        )
+
+        self.assertIn("ARRAY[0..9] OF BYTE", awl_text)
+        self.assertNotIn(" : ANY;", awl_text)
+        _parse_and_build_awl(awl_text)
 
 
 if __name__ == "__main__":
