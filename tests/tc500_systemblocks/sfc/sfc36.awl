@@ -1,0 +1,88 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET		: INT;
+		PRG_MASKED	: DWORD;
+		ACC_MASKED	: DWORD;
+		PRG_CLR		: DWORD;
+		ACC_CLR		: DWORD;
+	END_VAR
+BEGIN
+	// --- SFC 36 MSK_FLT: mask two PRG bits + one ACC bit. ---
+	// First call: no bits previously masked -> RET_VAL = 0.
+	CALL	SFC 36 (
+		PRGFLT_SET_MASK	:= DW#16#00000003,
+		ACCFLT_SET_MASK	:= DW#16#00000010,
+		RET_VAL		:= #RET,
+		PRGFLT_MASKED	:= #PRG_MASKED,
+		ACCFLT_MASKED	:= #ACC_MASKED,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+	L	#PRG_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000003
+	L	#ACC_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000010
+
+	// Second call, overlap one bit -> RET_VAL = 1.
+	CALL	SFC 36 (
+		PRGFLT_SET_MASK	:= DW#16#00000004,
+		ACCFLT_SET_MASK	:= DW#16#00000010,
+		RET_VAL		:= #RET,
+		PRGFLT_MASKED	:= #PRG_MASKED,
+		ACCFLT_MASKED	:= #ACC_MASKED,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 1
+	L	#PRG_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000007
+	L	#ACC_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000010
+
+	// --- SFC 38 READ_ERR: empty register -> all-zero, RET_VAL=0. ---
+	// Nothing has raised an error yet, so the queries return 0.
+	CALL	SFC 38 (
+		PRGFLT_QUERY	:= DW#16#FFFFFFFF,
+		ACCFLT_QUERY	:= DW#16#FFFFFFFF,
+		RET_VAL		:= #RET,
+		PRGFLT_CLR	:= #PRG_CLR,
+		ACCFLT_CLR	:= #ACC_CLR,
+	)
+	// RET_VAL=1 because the masks don't cover all queried bits
+	// (we masked 0x7 and 0x10, queried 0xFFFFFFFF - mostly unmasked).
+	L	#RET
+	__ASSERT==	__ACCU 1, 1
+	L	#PRG_CLR
+	__ASSERT==	__ACCU 1, DW#16#00000000
+	L	#ACC_CLR
+	__ASSERT==	__ACCU 1, DW#16#00000000
+
+	// --- SFC 37 DMSK_FLT: unmask one PRG bit (0x1). ---
+	CALL	SFC 37 (
+		PRGFLT_RESET_MASK := DW#16#00000001,
+		ACCFLT_RESET_MASK := DW#16#00000000,
+		RET_VAL		:= #RET,
+		PRGFLT_MASKED	:= #PRG_MASKED,
+		ACCFLT_MASKED	:= #ACC_MASKED,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 0
+	L	#PRG_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000006
+	L	#ACC_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000010
+
+	// Unmask a bit that was not set -> RET_VAL=1.
+	CALL	SFC 37 (
+		PRGFLT_RESET_MASK := DW#16#00000100,
+		ACCFLT_RESET_MASK := DW#16#00000000,
+		RET_VAL		:= #RET,
+		PRGFLT_MASKED	:= #PRG_MASKED,
+		ACCFLT_MASKED	:= #ACC_MASKED,
+	)
+	L	#RET
+	__ASSERT==	__ACCU 1, 1
+	L	#PRG_MASKED
+	__ASSERT==	__ACCU 1, DW#16#00000006
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

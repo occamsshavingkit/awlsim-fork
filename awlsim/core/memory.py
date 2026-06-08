@@ -766,6 +766,16 @@ class AwlMemory(object): #+cdef
 			toDataBytes[byteOffset : end] = fromDataBytes #@nocy
 #@cy			memcpy(&toDataBytes[byteOffset], fromDataBytes, nrBytes)
 
+	def fetchPyBytes(self, byteOffset, bitOffset, widthBits):
+		memObj = self.fetch(make_AwlOffset(byteOffset, bitOffset), widthBits)
+		return bytes(AwlMemoryObject_asBytes(memObj))
+
+	def storePyBytes(self, byteOffset, bitOffset, data, widthBits):
+		memObj = make_AwlMemoryObject_fromBytes(
+			data if isinstance(data, bytearray) else bytearray(data),
+			widthBits)
+		self.store(make_AwlOffset(byteOffset, bitOffset), memObj)
+
 	def __len__(self):
 		return self.__dataBytesLen
 

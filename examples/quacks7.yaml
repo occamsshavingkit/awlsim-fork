@@ -1,0 +1,238 @@
+# ============================================================================
+# quacks7.yaml — QuackS7 SoftPLC configuration
+# ============================================================================
+#
+# This file replaces what STEP 7 normally downloads as System Data Blocks
+# (SDBs). It defines CPU identity, interrupt OB configuration, cyclic and
+# time-of-day interrupt schedules, hardware interrupt mapping, I/O address
+# map, hardware backends, S7comm server settings, and the diagnostic buffer.
+#
+# Copy this file to the same directory as your .awlpro project file and
+# edit. QuackS7 reads it at startup.
+#
+# Schema is validated by quacks7.config.schema; invalid files are rejected
+# with a clear error message pointing at the offending line.
+# ============================================================================
+
+quacks7_version: 1
+
+
+# ----------------------------------------------------------------------------
+# CPU identity and capacity
+# ----------------------------------------------------------------------------
+cpu:
+  # Which S7 CPU model to emulate. Determines ACCU count, memory sizes,
+  # SFC availability, and SZL identification bytes. Supported in v1:
+  #   CPU 315-2DP, CPU 317-2PN/DP,
+  #   CPU 412-2, CPU 414-3, CPU 416-3 PN/DP, CPU 417-4
+  model: "CPU 416-3 PN/DP"
+
+  # Siemens order number — advertised in SZL 0x0011 "Module identification".
+  # Use the exact string a real CPU of this type would return.
+  # ADR-0084: must byte-match the MLFB in the customer's STEP 7 HW-config.
+  order_number: "6ES7 416-3ES07-0AB0"
+
+  # Advertised firmware version (major.minor.patch). SZL 0x0011.
+  # Encodes as Ausbg1=(0x56<<8)|7, Ausbg2=0x0000 for V7.0.
+  firmware_version: "V7.0"
+
+  # Identity strings reported in SZL 0x001C "CPU identification".
+  # ADR-0084: plc_name/module_name/module_type match the project CPU short
+  # description so SIMATIC Manager module info view shows the correct name.
+  plc_name: "CPU 416-3 PN/DP"
+  module_name: "CPU 416-3 PN/DP"
+  module_type: "CPU 416-3 PN/DP"
+  plant_designation: ""
+  copyright: "Original Siemens Equipment"
+  serial_number: ""
+
+  # Memory sizes — must be <= the chosen model's actual limits.
+  # Defaults come from quacks7.config.defaults if omitted.
+  work_memory_bytes: 8388608         # 8 MB
+  load_memory_bytes: 8388608         # 8 MB
+
+  # 2 for S7-300, 4 for S7-400. Inferred from model, overridable.
+  accu_count: 4
+
+  # Clock memory byte — 8 bits that toggle at standard frequencies.
+  # Bit 0 @ 10 Hz, bit 1 @ 5 Hz, ..., bit 7 @ 0.5 Hz.
+  # Set to null to disable.
+  clock_memory_byte: 100             # M100.0..M100.7
+
+  # Cycle watchdog. OB80 is triggered if OB1 takes longer than this.
+  scan_cycle_monitoring_ms: 6000
+
+  # Minimum cycle time. OB1 is delayed if it would complete faster.
+  # 0 = no minimum (run as fast as possible).
+  min_scan_cycle_ms: 0
+
+  # Retentive memory. Values preserved across warm restart.
+  retentive:
+    m_bytes: 16                      # MB0..MB15 retentive
+    timer_count: 0
+    counter_count: 8
+
+
+# ----------------------------------------------------------------------------
+# Interrupt controller configuration
+# ----------------------------------------------------------------------------
+interrupts:
+
+  # Per-priority-class queue depths. If more events arrive while a queue
+  # is full, they are dropped and logged to the diagnostic buffer with
+  # event ID matching real CPU "interrupt lost" codes.
+  queue_depth:
+    cyclic: 8                        # OB30..OB38
+    time_of_day: 4                   # OB10..OB17
+    time_delay: 4                    # OB20..OB23
+    hardware: 16                     # OB40..OB47
+    async_error: 4                   # OB80..OB87
+
+  # Per-priority L-stack allocation, bytes. Sum must fit the CPU's L-stack
+  # budget (4096 bytes on S7-400 by default).
+  lstack_bytes:
+    ob1: 1024
+    cyclic: 512                      # shared across OB30..OB38
+    time_of_day: 256
+    time_delay: 256
+    hardware: 256
+    async_error: 256
+    sync_error: 512                  # OB121, OB122
+
+
+# ----------------------------------------------------------------------------
+# Cyclic interrupt OB schedule (OB30..OB38)
+# ----------------------------------------------------------------------------
+# Each entry installs one cyclic OB. period_ms is the interval between
+# invocations; phase_offset_ms is the delay after startup before the
+# first invocation (use non-zero offsets to spread load).
+cyclic_obs:
+  - ob: 35
+    period_ms: 100
+    phase_offset_ms: 0
+  - ob: 32
+    period_ms: 1000
+    phase_offset_ms: 0
+
+
+# ----------------------------------------------------------------------------
+# Time-of-day interrupt OBs (OB10..OB17)
+# ----------------------------------------------------------------------------
+time_of_day_obs:
+  - ob: 10
+    start: "2026-01-01 06:00:00"     # ISO 8601 in CPU local time
+    period: "daily"                  # daily, weekly, monthly, yearly, none
+    enabled: true
+
+
+# ----------------------------------------------------------------------------
+# Time-delay interrupt OBs (OB20..OB23)
+# ----------------------------------------------------------------------------
+# Usually empty — time-delay OBs are started at runtime by SFC 32 SRT_DINT.
+# Entries here pre-arm a delay at startup (rare).
+time_delay_obs: []
+
+
+# ----------------------------------------------------------------------------
+# Hardware interrupt mapping (OB40..OB47)
+# ----------------------------------------------------------------------------
+# Map a hardware interrupt source (provided by a backend like pyprofibus)
+# to the OB that should handle it.
+hardware_interrupts:
+  - source: "pyprofibus.slave.7.alarm"
+    ob: 40
+    priority: 16
+
+
+# ----------------------------------------------------------------------------
+# Async error OBs (OB80..OB87)
+# ----------------------------------------------------------------------------
+# Each entry enables or disables delivery of a specific async error class.
+# If an async error occurs and the corresponding OB is disabled or missing,
+# the CPU goes to STOP (matching real S7-400 behavior).
+async_error_obs:
+  ob80_time_error:       { enabled: true }   # cycle time exceeded
+  ob81_power_supply:     { enabled: true }   # power supply fault
+  ob82_diagnostic:       { enabled: true }   # I/O module diagnostic
+  ob83_remove_insert:    { enabled: true }   # module removed or inserted
+  ob84_cpu_fault:        { enabled: true }   # CPU hardware fault
+  ob85_priority_class:   { enabled: true }   # OB not loaded for event
+  ob86_rack_failure:     { enabled: true }   # DP slave or rack failure
+  ob87_communication:    { enabled: true }   # comm error
+
+
+# ----------------------------------------------------------------------------
+# I/O address map
+# ----------------------------------------------------------------------------
+# Maps logical S7 addresses (PIB/PIW/PID/PQB/PQW/PQD) to hardware backend
+# channels. Without this, PIW reads return 0.
+io_map:
+  inputs:
+    - addr: "PIB 0"
+      width: 1
+      backend: "pyprofibus"
+      backend_addr: "slave 7 input byte 0"
+    - addr: "PIW 256"
+      width: 2
+      backend: "rpigpio"
+      backend_addr: "MCP3008 channel 0 scaled"
+
+  outputs:
+    - addr: "PQB 0"
+      width: 1
+      backend: "pyprofibus"
+      backend_addr: "slave 7 output byte 0"
+
+
+# ----------------------------------------------------------------------------
+# Hardware backends
+# ----------------------------------------------------------------------------
+# Each backend listed here is loaded and started at QuackS7 startup.
+# Backend-specific options are passed to awlsimhw_<name>.
+hardware_backends:
+  - name: "pyprofibus"
+    config_file: "pyprofibus.conf"   # existing pyprofibus config format
+
+  - name: "rpigpio"
+    options:
+      input_pins: [17, 27, 22]
+      output_pins: [23, 24, 25]
+
+
+# ----------------------------------------------------------------------------
+# S7comm server
+# ----------------------------------------------------------------------------
+s7comm_server:
+  enabled: true
+  bind_address: "192.168.150.204"   # WG tunnel IP only — never 0.0.0.0 on this
+                                     # public-IP VPS (sweetums Hard Rule #7 sign-off,
+                                     # 2026-06-02): unauthenticated S7comm endpoint
+                                     # must stay tunnel-reachable only.
+  bind_port: 102                     # needs CAP_NET_BIND_SERVICE or root.
+                                     # Use 1102 for unprivileged dev runs.
+  max_connections: 16
+  max_pdu_size: 240                  # conservative; increase to 480 once
+                                     # interop is stable.
+
+  # Client TSAP allowlist. Empty list = allow any TSAP in known formats.
+  allowed_tsaps: []
+
+  # Whether PLC Control (stop/start/restart) commands are accepted from
+  # remote clients. Disable in production unless you really mean it.
+  allow_plc_control: true
+
+  # WARNING: enables unauthenticated live block download mutation.
+  # Lab/development only; unsuitable for exposed or production networks.
+  # ADR-0084: must be true for the SIMATIC Manager download gate to proceed
+  # (without it the server returns 0x81/0x04 and rejects the download).
+  allow_live_block_download: true
+
+
+# ----------------------------------------------------------------------------
+# Diagnostic buffer
+# ----------------------------------------------------------------------------
+# Backs SFC 51 RDSYSST (SZL 0x00A0), SFC 52 WR_USMSG, and the S7comm
+# server's "Module Information → Diagnostic Buffer" view.
+diag_buffer:
+  size: 100                          # real CPUs: 100..3200
+  persist_to_file: "diag_buffer.bin" # null = in-memory only

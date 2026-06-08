@@ -1,0 +1,111 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET_TMP		: INT;
+		DBNUM_TMP	: WORD;
+		LEN_TMP		: WORD;
+		WP_TMP		: BOOL;
+	END_VAR
+BEGIN
+	// Test SFC 22: CREAT_DB
+	// Per SFC_e ch 3.4: creates a DB with uninitialized bytes.
+	// LOW_LIMIT..UP_LIMIT defines the number range; lowest free wins.
+	// COUNT is byte length (must be even, 2..65534).
+	// RET_VAL = 0x0000 OK, 0x80A1 DB number error, 0x80A2 length error,
+	// 0x80B1 no free DB in range.
+
+
+	// Case 1: happy path - LOW=UP=100, COUNT=10.
+	// Expect DB 100 created, RET_VAL=0, BIE=1.
+	CALL		SFC 22 (
+		LOW_LIMIT	:= W#16#0064,
+		UP_LIMIT	:= W#16#0064,
+		COUNT		:= W#16#000A,
+		RET_VAL		:= #RET_TMP,
+		DB_NUMBER	:= #DBNUM_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	L		#DBNUM_TMP
+	__ASSERT==	__ACCU 1,	W#16#0064
+
+
+	// Verify DB 100 now exists with length 10 via SFC 24.
+	CALL		SFC 24 (
+		DB_NUMBER	:= W#16#0064,
+		RET_VAL		:= #RET_TMP,
+		DB_LENGTH	:= #LEN_TMP,
+		WRITE_PROT	:= #WP_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	L		#LEN_TMP
+	__ASSERT==	__ACCU 1,	W#16#000A
+
+
+	// Case 2: LOW_LIMIT=0 - expect 0x80A1, DB_NUMBER=0.
+	CALL		SFC 22 (
+		LOW_LIMIT	:= W#16#0000,
+		UP_LIMIT	:= W#16#000A,
+		COUNT		:= W#16#0002,
+		RET_VAL		:= #RET_TMP,
+		DB_NUMBER	:= #DBNUM_TMP,
+	)
+	__ASSERT==	__STW BIE,	0
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#80A1
+	L		#DBNUM_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	// Case 3: LOW > UP - expect 0x80A1.
+	CALL		SFC 22 (
+		LOW_LIMIT	:= W#16#000A,
+		UP_LIMIT	:= W#16#0005,
+		COUNT		:= W#16#0002,
+		RET_VAL		:= #RET_TMP,
+		DB_NUMBER	:= #DBNUM_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#80A1
+
+
+	// Case 4: COUNT = 0 - expect 0x80A2.
+	CALL		SFC 22 (
+		LOW_LIMIT	:= W#16#00C8,
+		UP_LIMIT	:= W#16#00C8,
+		COUNT		:= W#16#0000,
+		RET_VAL		:= #RET_TMP,
+		DB_NUMBER	:= #DBNUM_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#80A2
+
+
+	// Case 5: odd COUNT - expect 0x80A2.
+	CALL		SFC 22 (
+		LOW_LIMIT	:= W#16#00C8,
+		UP_LIMIT	:= W#16#00C8,
+		COUNT		:= W#16#0005,
+		RET_VAL		:= #RET_TMP,
+		DB_NUMBER	:= #DBNUM_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#80A2
+
+
+	// Case 6: range [100,100] occupied (DB 100 from case 1) -
+	// expect 0x80B1.
+	CALL		SFC 22 (
+		LOW_LIMIT	:= W#16#0064,
+		UP_LIMIT	:= W#16#0064,
+		COUNT		:= W#16#0002,
+		RET_VAL		:= #RET_TMP,
+		DB_NUMBER	:= #DBNUM_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#80B1
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

@@ -6,8 +6,16 @@ cdef class HardwareInterface_PyProfibus(AbstractHardwareInterface):
 	cdef public object master
 	cdef public object phy
 	cdef public object __conf
-	cdef public list cachedInputs
+	cdef public list _cachedInputs
 	cdef public object slaveList
+	cdef public dict _slave_responding
+	cdef public dict _slave_miss_count
+	cdef public dict _slave_hit_count
+	cdef public dict _cached_diag
+	cdef public object _dp_registry
+	cdef public list _registered_slaves
+	cdef public object _master_addr
+	cdef public object _last_error_message
 
 	cdef readInputs(self)
 	cdef writeOutputs(self)

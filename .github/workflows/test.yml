@@ -1,0 +1,154 @@
+# .github/workflows/test.yml
+# QuackS7 CI — runs on every push and PR.
+# Drop this file into .github/workflows/test.yml in the fork.
+
+name: tests
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+jobs:
+
+  # Fast smoke test — catches syntax errors before the heavy jobs run.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Redirect git.bues.ch submodule URLs to GitHub mirrors
+        run: |
+          git config --global url.https://github.com/mbuesch/pyprofibus.git.insteadOf https://git.bues.ch/git/pyprofibus.git
+          git config --global url.https://github.com/mbuesch/crcgen.git.insteadOf https://git.bues.ch/git/crcgen.git
+          git config --global url.https://github.com/mbuesch/fpgamakelib.git.insteadOf https://git.bues.ch/git/fpgamakelib.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax check all .py files
+        run: |
+          find awlsim quacks7 -name "*.py" -print0 \
+            | xargs -0 -n 50 python -m py_compile
+
+  # Pure-Python test matrix. This is the one that must always be green.
+  pure-python:
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Redirect git.bues.ch submodule URLs to GitHub mirrors
+        run: |
+          git config --global url.https://github.com/mbuesch/pyprofibus.git.insteadOf https://git.bues.ch/git/pyprofibus.git
+          git config --global url.https://github.com/mbuesch/crcgen.git.insteadOf https://git.bues.ch/git/crcgen.git
+          git config --global url.https://github.com/mbuesch/fpgamakelib.git.insteadOf https://git.bues.ch/git/fpgamakelib.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install cffi pyserial PyQt5
+
+      - name: Run test suite (pure Python)
+        env:
+          AWLSIM_CYTHON: "0"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          xvfb-run -a ./tests/run.sh
+
+  # Cython build + test. Allowed to fail on PRs (informational) but
+  # must pass on master before a release.
+  cython:
+    needs: lint
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Redirect git.bues.ch submodule URLs to GitHub mirrors
+        run: |
+          git config --global url.https://github.com/mbuesch/pyprofibus.git.insteadOf https://git.bues.ch/git/pyprofibus.git
+          git config --global url.https://github.com/mbuesch/crcgen.git.insteadOf https://git.bues.ch/git/crcgen.git
+          git config --global url.https://github.com/mbuesch/fpgamakelib.git.insteadOf https://git.bues.ch/git/fpgamakelib.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3-dev \
+            gcc \
+            xvfb
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install setuptools cython cffi pyserial PyQt5
+
+      - name: Build Cython modules
+        env:
+          AWLSIM_CYTHON_PARALLEL: "0"
+        run: |
+          ./maintenance/build.sh
+
+      - name: Run test suite (Cython)
+        env:
+          AWLSIM_CYTHON: "2"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          xvfb-run -a ./tests/run.sh
+
+  # QuackS7-specific unit tests. Runs the tests under quacks7/ and
+  # tests/quacks7/. Fast — pure Python only.
+  quacks7-unit:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Redirect git.bues.ch submodule URLs to GitHub mirrors
+        run: |
+          git config --global url.https://github.com/mbuesch/pyprofibus.git.insteadOf https://git.bues.ch/git/pyprofibus.git
+          git config --global url.https://github.com/mbuesch/crcgen.git.insteadOf https://git.bues.ch/git/crcgen.git
+          git config --global url.https://github.com/mbuesch/fpgamakelib.git.insteadOf https://git.bues.ch/git/fpgamakelib.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-cov pydantic pyyaml pymodbus pyserial
+      - name: Run QuackS7 unit tests with coverage
+        run: |
+          pytest quacks7/tests/ -v \
+            --cov=quacks7 --cov-branch \
+            --cov-report=term-missing \
+            --cov-fail-under=75 \
+            --cov-config=.coveragerc

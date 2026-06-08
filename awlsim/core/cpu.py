@@ -105,23 +105,31 @@ class S7Prog(object):
 		self.pendingLibSelections = []
 		self.symbolTable.clear()
 
+	# RawAwl* types live in awlsim.awlcompiler.tokenizer; importing them at
+	# module top-level creates a circular import (tokenizer → core.datatypes
+	# → core/__init__ → core.main → core.cpu). Lazy-import inside the asserts.
 	def addRawDB(self, rawDB):
+		from awlsim.awlcompiler.tokenizer import RawAwlDB
 		assert(isinstance(rawDB, RawAwlDB))
 		self.pendingRawDBs.append(rawDB)
 
 	def addRawFB(self, rawFB):
+		from awlsim.awlcompiler.tokenizer import RawAwlFB
 		assert(isinstance(rawFB, RawAwlFB))
 		self.pendingRawFBs.append(rawFB)
 
 	def addRawFC(self, rawFC):
+		from awlsim.awlcompiler.tokenizer import RawAwlFC
 		assert(isinstance(rawFC, RawAwlFC))
 		self.pendingRawFCs.append(rawFC)
 
 	def addRawOB(self, rawOB):
+		from awlsim.awlcompiler.tokenizer import RawAwlOB
 		assert(isinstance(rawOB, RawAwlOB))
 		self.pendingRawOBs.append(rawOB)
 
 	def addRawUDT(self, rawUDT):
+		from awlsim.awlcompiler.tokenizer import RawAwlUDT
 		assert(isinstance(rawUDT, RawAwlUDT))
 		self.pendingRawUDTs.append(rawUDT)
 
@@ -608,7 +616,7 @@ class S7CPU(object): #+cdef
 
 	def getUDT(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef UDT getUDT(self, uint16_t index):
+#@cy	cpdef UDT getUDT(self, uint16_t index):
 		"""Get a UDT block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -620,7 +628,7 @@ class S7CPU(object): #+cdef
 
 	def getDB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef DB getDB(self, uint16_t index):
+#@cy	cpdef DB getDB(self, uint16_t index):
 		"""Get a DB block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -632,7 +640,7 @@ class S7CPU(object): #+cdef
 
 	def getOB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getOB(self, uint16_t index):
+#@cy	cpdef CodeBlock getOB(self, uint16_t index):
 		"""Get an OB block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -644,7 +652,7 @@ class S7CPU(object): #+cdef
 
 	def getFC(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getFC(self, uint16_t index):
+#@cy	cpdef CodeBlock getFC(self, uint16_t index):
 		"""Get an FC block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -656,7 +664,7 @@ class S7CPU(object): #+cdef
 
 	def getFB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getFB(self, uint16_t index):
+#@cy	cpdef CodeBlock getFB(self, uint16_t index):
 		"""Get an FB block.
 		"""
 		# Note: Bounds checking of the indexing operator [] is disabled
@@ -668,7 +676,7 @@ class S7CPU(object): #+cdef
 
 	def getSFC(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getSFC(self, int32_t index):
+#@cy	cpdef CodeBlock getSFC(self, int32_t index):
 		"""Get an SFC block.
 		"""
 #@cy		cdef int32_t sfcsAlloc
@@ -687,7 +695,7 @@ class S7CPU(object): #+cdef
 
 	def getSFB(self, index): #@nocy
 #@cy	@cython.boundscheck(False)
-#@cy	cdef CodeBlock getSFB(self, int32_t index):
+#@cy	cpdef CodeBlock getSFB(self, int32_t index):
 		"""Get an SFC block.
 		"""
 #@cy		cdef int32_t sfbsAlloc
@@ -1072,6 +1080,16 @@ class S7CPU(object): #+cdef
 
 		self.relativeJump = 1
 
+		# QuackS7 interrupt controller (lazy — see _initInterruptController).
+		# intCtrl coordinates multi-OB dispatch (OB 10-17 TOD, OB 20-23 time
+		# delay, OB 30-38 cyclic, OB 40-47 hardware, OB 80-87 async error).
+		# lstackMulti is the per-priority L-stack slot wrapper.
+		# Both are None until _initInterruptController() runs; in a pure
+		# OB1 program they stay None and the dispatcher path is skipped.
+		self.intCtrl = None
+		self.lstackMulti = None
+		self.__preemptCheckMask = 0xFF  # check every 256 instructions
+
 		# Stats
 		self.__insnCount = 0
 		self.__cycleCount = 0
@@ -1138,6 +1156,129 @@ class S7CPU(object): #+cdef
 		if self.cbScreenUpdate is not None:
 			self.cbScreenUpdate(self.cbScreenUpdateData)
 
+	# --- QuackS7 interrupt dispatcher integration -----------------------
+
+	def snapshotRegisters(self):
+		"""Return (accu1, accu2, accu3, accu4, ar1, ar2, stw) as ints.
+		Python-callable bridge so quacks7.intctrl.context (pure Python)
+		can capture register state when running under a Cython-compiled
+		S7CPU — where Accu.get() and S7StatusWord.getWord() are cdef-only.
+		"""
+		return (self.accu1.get(), self.accu2.get(),
+			self.accu3.get(), self.accu4.get(),
+			self.ar1.get(), self.ar2.get(),
+			self.statusWord.getWord())
+
+	def restoreRegisters(self, snap):
+		"""Restore registers from a tuple produced by snapshotRegisters."""
+		self.accu1.set(snap[0])
+		self.accu2.set(snap[1])
+		self.accu3.set(snap[2])
+		self.accu4.set(snap[3])
+		self.ar1.set(snap[4])
+		self.ar2.set(snap[5])
+		self.statusWord.setWord(snap[6])
+
+	def setupInterruptController(self):
+		"""Create the QuackS7 InterruptController and wire every loaded
+		OB's lstack into the MultiSlotLStackAllocator.
+
+		Safe to call more than once — subsequent calls rebuild the
+		wiring to pick up newly loaded OBs. Must be called after blocks
+		are loaded (build()) but before runCycle() if interrupt OBs
+		are expected to dispatch.
+
+		Pure OB1 programs can skip this entirely; runCycle() detects
+		intCtrl is None and uses the legacy single-OB path.
+		"""
+		from quacks7.intctrl import (
+			InterruptController,
+			MultiSlotLStackAllocator,
+			DEFAULT_PRIORITIES,
+		)
+		if self.intCtrl is None:
+			self.intCtrl = InterruptController(cpu=self)
+		if self.lstackMulti is None:
+			self.lstackMulti = MultiSlotLStackAllocator()
+		# Register every loaded OB's lstack under its default priority.
+		# Same priority overwrites — OBs that share a class (OB10-17 at
+		# priority 2, OB40-47 spans 16-23) get the last-registered slot;
+		# fine for the correctness tests since only one of a class is
+		# running at a time.
+		for ob in self.allOBs():
+			prio = DEFAULT_PRIORITIES.get(ob.index)
+			if prio is not None and ob.lstack is not None:
+				self.lstackMulti.register(priority=prio,
+							  allocator=ob.lstack)
+
+	def _checkPreemption(self):
+		"""Cheap preemption check — called from __runOB's instruction
+		loop every ~256 instructions. Returns True if a
+		higher-priority OB was serviced (caller's world may have
+		changed — but snapshot/restore has already bracketed it).
+		"""
+		ic = self.intCtrl
+		if ic is None:
+			return False
+		if not ic.has_pending():
+			return False
+		if not ic.preempt_check():
+			return False
+		# Drain everything strictly higher than the current priority.
+		current = ic.current_priority
+		while True:
+			ev = ic.peek_highest()
+			if ev is None or ev.priority <= current:
+				break
+			ic.dequeue_highest()
+			ob = self.getOB(ev.ob_number)
+			if ob is None:
+				continue
+			self._runOBAtPriority(ob, ev.priority)
+		return True
+
+	def _runOBAtPriority(self, ob, priority):
+		"""Run one OB at the given priority class, snapshotting and
+		restoring CPU state if this is a preemption (priority strictly
+		higher than the currently-running priority).
+		"""
+		from quacks7.intctrl.context import snapshot_cpu, restore_cpu
+
+		ic = self.intCtrl
+		if ic is None:
+			# No dispatcher wired — fall back to the legacy path.
+			self.__runOB(ob)
+			return
+
+		preempting = priority > ic.current_priority
+		ctx = None
+		if preempting:
+			ctx = snapshot_cpu(self,
+				suspended_priority=ic.current_priority,
+				suspended_ob_number=ic.current_ob_number)
+			ic.push_context(ctx)
+
+		prev_priority = ic.current_priority
+		prev_ob_number = ic.current_ob_number
+		ic.current_priority = priority
+		ic.current_ob_number = ob.index
+
+		slot_pushed = False
+		if self.lstackMulti is not None and self.lstackMulti.has_slot(priority):
+			self.lstackMulti.push_slot(priority)
+			slot_pushed = True
+
+		try:
+			self.__runOB(ob)
+		finally:
+			if slot_pushed:
+				self.lstackMulti.pop_slot()
+			ic.current_priority = prev_priority
+			ic.current_ob_number = prev_ob_number
+			if ctx is not None:
+				ic.pop_context()
+				restore_cpu(self, ctx)
+
 	def __runOB(self, block): #@nocy
 #@cy	@cython.boundscheck(False)
 #@cy	cdef __runOB(self, OB block):
@@ -1185,6 +1326,9 @@ class S7CPU(object): #+cdef
 		insnMeasEnabled = self.__insnMeas is not None
 		postInsnCbEnabled = self.cbPostInsn is not None
 		blockExitCbEnabled = self.cbBlockExit is not None
+		intCtrl = self.intCtrl
+		preemptCheckEnabled = intCtrl is not None
+		preemptCheckMask = self.__preemptCheckMask
 
 		# Run the user program cycle
 		while cse is not None:
@@ -1218,6 +1362,17 @@ class S7CPU(object): #+cdef
 					# Check if the runtime limit is enabled and exceeded.
 					if self.__runtimeLimit >= 0.0:
 						self.__checkRunTimeLimit()
+
+				# Preemption safe point — poll for higher-priority OB
+				# every ~preemptCheckMask+1 instructions. Serviced OBs
+				# snapshot+restore CPU state around themselves, so the
+				# currently-running OB resumes transparently.
+				if preemptCheckEnabled and not (insnCount & preemptCheckMask): #+unlikely
+					if self._checkPreemption():
+						# Control stack may have been refreshed.
+						cse = self.callStackTop
+						if cse is None:
+							break
 
 			if blockExitCbEnabled: #+unlikely
 				self.cbBlockExit(self.cbBlockExitData)
@@ -1268,21 +1423,83 @@ class S7CPU(object): #+cdef
 
 		self.initClockMemState(force=True)
 
-		# Run startup OB
+		# Resolve which startup OB will dispatch. Cold-start OB102 is
+		# only used on 4xx-series CPUs; warm-start OB100 is the
+		# fallback. The chosen OB number is also used as the
+		# obNumber byte of the STOP->STARTUP mode-transition entry
+		# below, so it has to be computed before the OB runs.
 		ob102 = self.getOB(102)
 		ob100 = self.getOB(100)
 		if ob102 and self.is4accu:
-			# Cold start.
-			# This is only done on 4xx-series CPUs.
-			self.__runOB(ob102)
+			startupOb, startupObNumber = ob102, 102
 		elif ob100:
-			# Warm start.
-			# This really is a cold start, because remanent
-			# resources were reset. However we could not execute
-			# OB 102, so this is a fallback.
-			# This is not 100% compliant with real CPUs, but it probably
-			# is sane behavior.
-			self.__runOB(ob100)
+			startupOb, startupObNumber = ob100, 100
+		else:
+			startupOb, startupObNumber = None, 100
+
+		# UB-0029: STOP->STARTUP mode-transition entry. Real Siemens
+		# CPUs write 0x4301 ("Mode transition from STOP to STARTUP",
+		# SFC_e Vol 2/2 §35.5 p. 773) to the diagnostic buffer at the
+		# moment the CPU leaves STOP and enters STARTUP, BEFORE the
+		# startup OB dispatches. Priority class 27 is the warm/hot/
+		# cold restart class shared by OB100/OB101/OB102 (Vol 1 ToC
+		# §1). INFO1/INFO2 carry no defined semantic for mode
+		# transitions per §35.5; default to zero.
+		from awlsim.core.systemblocks.system_diag_buffer import (
+			appendDiagBufferEntry,
+		)
+		appendDiagBufferEntry(
+			eventId=0x4301,
+			priorityClass=27,
+			obNumber=startupObNumber,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
+
+		# Run startup OB
+		if startupOb is not None:
+			# Warm start (OB100) really behaves as a cold start here,
+			# because remanent resources were reset. This is not 100%
+			# compliant with real CPUs, but it probably is sane behavior.
+			self.__runOB(startupOb)
+
+		# UB-0029: STARTUP->RUN mode-transition entry. Real Siemens
+		# CPUs write 0x4302 ("Mode transition from STARTUP to RUN",
+		# SFC_e Vol 2/2 §35.5 p. 773) once OB100/OB102 completes and
+		# the CPU enters cyclic RUN. Priority class 1 / OB1 are the
+		# RUN context. Per customer ruling 2026-04-30 (gamma — UB-0028
+		# retraction), the 0x1381 STARTUP request-code write was
+		# removed; 0x4302 is the canonical completion-time mode-
+		# transition entry for STARTUP->RUN per §35.5.
+		appendDiagBufferEntry(
+			eventId=0x4302,
+			priorityClass=1,
+			obNumber=1,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
+
+	# UB-0029: RUN -> STOP mode-transition entry. Called from the
+	# operator-induced STOP path (SFC 46 "STP" and SFC -3 type 2).
+	# Real Siemens CPUs write 0x4304 ("STOP caused by PG STOP
+	# operation or by SFB 20 'STOP'", SFC_e Vol 2/2 §35.5 p. 773) at
+	# the entry into STOP. Fault-induced STOP variants (0x4540 ..
+	# 0x49A8 per §35.5, ~70 codes) are out of scope for this commit
+	# and remain unhooked; future work can wire them per simulated-
+	# fault path. obNumber=0 reflects that no OB is associated with
+	# the STOP transition itself; priority class 1 reflects we are
+	# transitioning out of the RUN context.
+	def writeStopModeTransitionEntry(self):
+		from awlsim.core.systemblocks.system_diag_buffer import (
+			appendDiagBufferEntry,
+		)
+		appendDiagBufferEntry(
+			eventId=0x4304,
+			priorityClass=1,
+			obNumber=0,
+			info1Word=0x0000,
+			info2DWord=0x00000000,
+		)
 
 	# Run one cycle of the user program
 #@cy	@cython.cdivision(True)
@@ -1298,8 +1515,27 @@ class S7CPU(object): #+cdef
 #@cy		cdef uint32_t insnCount
 #@cy		cdef double newTimestampUpdInter
 
+		# Drive the QuackS7 interrupt dispatcher.
+		# Pure OB1 programs leave intCtrl == None and fall through to the
+		# legacy single-OB path, preserving the upstream-awlsim behavior.
+		if self.intCtrl is not None:
+			self.updateTimestamp()
+			self.intCtrl.poll_event_sources(self.now)
+			# Drain every event at priority > OB 1 before starting OB 1,
+			# in strict highest-first order.
+			while self.intCtrl.has_pending():
+				ev = self.intCtrl.dequeue_highest()
+				if ev is None:
+					break
+				ob = self.getOB(ev.ob_number)
+				if ob is not None:
+					self._runOBAtPriority(ob, ev.priority)
+
 		# Run the actual OB1 code
-		self.__runOB(self.__ob1)
+		if self.intCtrl is not None:
+			self._runOBAtPriority(self.__ob1, 1)
+		else:
+			self.__runOB(self.__ob1)
 
 		# Update timekeeping and statistics
 		self.updateTimestamp()
@@ -1811,7 +2047,7 @@ class S7CPU(object): #+cdef
 		self.diRegister, self.dbRegister = self.dbRegister, self.diRegister
 
 	def getAccu(self, index): #@nocy
-#@cy	cdef Accu getAccu(self, uint32_t index):
+#@cy	cpdef Accu getAccu(self, uint32_t index):
 		if index == 1:
 			return self.accu1
 		elif index == 2:
@@ -1824,7 +2060,7 @@ class S7CPU(object): #+cdef
 		raise AwlSimError("Invalid ACCU offset") #@nocov
 
 	def getAR(self, index): #@nocy
-#@cy	cdef Addressregister getAR(self, uint32_t index):
+#@cy	cpdef Addressregister getAR(self, uint32_t index):
 		if index == 1:
 			return self.ar1
 		elif index == 2:
@@ -1832,13 +2068,13 @@ class S7CPU(object): #+cdef
 		raise AwlSimError("Invalid AR offset") #@nocov
 
 	def getTimer(self, index): #@nocy
-#@cy	cdef Timer getTimer(self, uint32_t index):
+#@cy	cpdef Timer getTimer(self, uint32_t index):
 		if index >= len_u32(self.timers):
 			raise AwlSimError("Fetched invalid timer %d" % index) #@nocov
 		return self.timers[index]
 
 	def getCounter(self, index): #@nocy
-#@cy	cdef Counter getCounter(self, uint32_t index):
+#@cy	cpdef Counter getCounter(self, uint32_t index):
 		if index >= len_u32(self.counters):
 			raise AwlSimError("Fetched invalid counter %d" % index) #@nocov
 		return self.counters[index]
@@ -1847,6 +2083,12 @@ class S7CPU(object): #+cdef
 		return self.specs
 
 	def getConf(self):
+		return self.conf
+
+	@property
+	def config(self):
+		# QuackS7 alias for `self.conf`. The S7comm SZL handlers and a
+		# few quacks7 callsites read `cpu.config` for clarity. CODER-0005.
 		return self.conf
 
 	def setMcrActive(self, active): #@nocy
@@ -2002,7 +2244,7 @@ class S7CPU(object): #+cdef
 				"is out of range "
 				"(imageSize=%d, storeOffset=%d)." % (
 				self.specs.nrInputs, byteOffset))
-		dataBytes = self.inputs.getRawDataBytes()[byteOffset] = data
+		self.inputs.getRawDataBytes()[byteOffset] = data
 
 	def fetch(self, operator, allowedWidths):					#@nocy
 		try:									#@nocy

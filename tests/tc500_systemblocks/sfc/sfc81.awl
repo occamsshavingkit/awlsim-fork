@@ -1,0 +1,310 @@
+DATA_BLOCK DB 1
+STRUCT
+	VAR0	: WORD;
+	VAR1	: WORD;
+	VAR2	: WORD;
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+DATA_BLOCK DB 2
+STRUCT
+	VAR0	: WORD;
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+DATA_BLOCK DB 3
+STRUCT
+	VAR0	: WORD;
+	VAR1	: WORD;
+	VAR2	: WORD;
+	VAR3	: WORD;
+	VAR4	: WORD;
+	VAR5	: WORD;
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+// Big-source DB to exercise the 512 byte cap of SFC 81. 600 BYTEs
+// so the full source is >512 B. Initialized to 0xAA.
+DATA_BLOCK DB 10
+STRUCT
+	BYTES	: ARRAY [0..599] OF BYTE := 600 (B#16#AA);
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+// Big-destination DB for the 512 byte cap test.
+// Bytes are initialized to 0xEE to serve as sentinels.
+DATA_BLOCK DB 11
+STRUCT
+	BYTES	: ARRAY [0..599] OF BYTE := 600 (B#16#EE);
+END_STRUCT
+BEGIN
+END_DATA_BLOCK
+
+
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		SRC_TMP		: ANY;
+		DST_TMP		: ANY;
+		RET_TMP		: INT;
+	END_VAR
+BEGIN
+	// Test SFC 81: UBLKMOV (uninterruptible copy memory area)
+	// Per SFC_e ch 3.2: same semantics as SFC 20 BLKMOV, but the
+	// maximum amount of data copied is 512 bytes.
+	//   RET_VAL = 0x0000 OK, 8091 src in unlinked DB (not reachable
+	//   in awlsim because we do not model load-memory unlinked DBs),
+	//   8xyy general error info.
+
+
+	// Invalid SRCBLK ANY magic -> E_RAREA on param 1 (0x8124).
+	LAR1		P##SRC_TMP
+	L		B#16#01		// Magic (bad)
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 50.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 81 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8124
+	__ASSERT==	__STW BIE,	0
+
+
+	// BOOL source with non-multiple-of-8 length -> E_RLEN (0x8122).
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#01		// Data type (BOOL)
+	T		B [AR1, P#1.0]
+	L		7		// Repetition (not div by 8)
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 50.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		1		// Repetition
+	T		W [AR1, P#2.0]
+	L		0		// DB
+	T		W [AR1, P#4.0]
+	L		P#M 100.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 81 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8122
+	__ASSERT==	__STW BIE,	0
+
+
+	// Happy path: DB -> DB copy (3 WORDs = 6 B).
+	L		W#16#ABCD
+	T		DB1.VAR0
+	L		W#16#1234
+	T		DB1.VAR1
+	L		W#16#9988
+	T		DB1.VAR2
+	L		0
+	T		DB3.VAR0
+	L		0
+	T		DB3.VAR1
+	L		0
+	T		DB3.VAR2
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		3		// Repetition
+	T		W [AR1, P#2.0]
+	L		1		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		3		// Repetition
+	T		W [AR1, P#2.0]
+	L		3		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 81 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	__ASSERT==	DBNO,		2
+	__ASSERT==	DINO,		2
+	L		DB3.VAR0
+	__ASSERT==	__ACCU 1,	W#16#ABCD
+	L		DB3.VAR1
+	__ASSERT==	__ACCU 1,	W#16#1234
+	L		DB3.VAR2
+	__ASSERT==	__ACCU 1,	W#16#9988
+
+
+	// Too-large destination: only copies source size.
+	L		W#16#A1A1
+	T		DB1.VAR0
+	L		W#16#B2B2
+	T		DB1.VAR1
+	L		W#16#C3C3
+	T		DB1.VAR2
+	L		W#16#DEAD
+	T		DB3.VAR3
+	L		W#16#BEEF
+	T		DB3.VAR4
+	L		W#16#CAFE
+	T		DB3.VAR5
+	L		0
+	T		DB3.VAR0
+	L		0
+	T		DB3.VAR1
+	L		0
+	T		DB3.VAR2
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		3		// Repetition
+	T		W [AR1, P#2.0]
+	L		1		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#04		// Data type (WORD)
+	T		B [AR1, P#1.0]
+	L		6		// Repetition
+	T		W [AR1, P#2.0]
+	L		3		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 81 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	L		DB3.VAR0
+	__ASSERT==	__ACCU 1,	W#16#A1A1
+	L		DB3.VAR1
+	__ASSERT==	__ACCU 1,	W#16#B2B2
+	L		DB3.VAR2
+	__ASSERT==	__ACCU 1,	W#16#C3C3
+	L		DB3.VAR3
+	__ASSERT==	__ACCU 1,	W#16#DEAD
+	L		DB3.VAR4
+	__ASSERT==	__ACCU 1,	W#16#BEEF
+	L		DB3.VAR5
+	__ASSERT==	__ACCU 1,	W#16#CAFE
+
+
+	// SFC 81 specific: 512-byte copy cap.
+	// Both source (DB 10) and dest (DB 11) ask for 600 bytes, but
+	// only the first 512 bytes of the destination should actually
+	// be written. DB 10 is pre-initialized with 0xAA in every byte,
+	// DB 11 is pre-initialized with 0xEE.
+	LAR1		P##SRC_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		600		// Repetition
+	T		W [AR1, P#2.0]
+	L		10		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	LAR1		P##DST_TMP
+	L		B#16#10		// Magic
+	T		B [AR1, P#0.0]
+	L		B#16#02		// Data type (BYTE)
+	T		B [AR1, P#1.0]
+	L		600		// Repetition
+	T		W [AR1, P#2.0]
+	L		11		// DB
+	T		W [AR1, P#4.0]
+	L		P#DBX 0.0	// Pointer
+	T		D [AR1, P#6.0]
+	AUF		DB 2
+	AUF		DI 2
+	CALL		SFC 81 (
+		SRCBLK	:= #SRC_TMP,
+		RET_VAL	:= #RET_TMP,
+		DSTBLK	:= #DST_TMP,
+	)
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+	__ASSERT==	__STW BIE,	1
+	// First byte of destination must be 0xAA (copied from source).
+	AUF		DB 11
+	L		DBB 0
+	__ASSERT==	__ACCU 1,	B#16#AA
+	// Last byte inside the 512-byte window (index 511) must be 0xAA.
+	L		DBB 511
+	__ASSERT==	__ACCU 1,	B#16#AA
+	// First byte past the cap (512) must still be 0xEE.
+	L		DBB 512
+	__ASSERT==	__ACCU 1,	B#16#EE
+	// And a byte well past the cap too.
+	L		DBB 599
+	__ASSERT==	__ACCU 1,	B#16#EE
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

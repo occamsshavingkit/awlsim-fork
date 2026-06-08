@@ -1,0 +1,22 @@
+// H-CPU redundancy OBs - stub-loadable per CONTRACT-0011 and Phase 2
+// criterion 14. Real redundancy is never in scope; these OBs exist so
+// programs written for an S7-400H load on QuackS7 without errors.
+// They are never triggered by the runtime.
+
+ORGANIZATION_BLOCK OB 70  // I/O redundancy error
+BEGIN
+END_ORGANIZATION_BLOCK
+
+ORGANIZATION_BLOCK OB 72  // CPU redundancy error
+BEGIN
+END_ORGANIZATION_BLOCK
+
+ORGANIZATION_BLOCK OB 73  // Communication redundancy error
+BEGIN
+END_ORGANIZATION_BLOCK
+
+ORGANIZATION_BLOCK OB 1
+BEGIN
+	// If the three H-CPU OBs load, we reach OB 1 and stop cleanly.
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

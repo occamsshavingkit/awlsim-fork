@@ -440,13 +440,52 @@ if cythonBuildPossible():
 			assert(not ext.name.endswith("__init__"))
 			_Cython_Distutils_build_ext.build_extension(self, ext)
 
+		def _copyAggregatorsToSource(self):
+			# Distutils' build_ext --inplace post-step copies compiled
+			# .so files back to the source tree (copy_extensions_to_source)
+			# but it has no awareness of the package __init__.py
+			# aggregators that patchCythonModules() writes into
+			# self.build_lib. Without those aggregators the in-place
+			# `*_cython` package directories are namespace packages with
+			# no symbols, so `from awlsim_cython.<sub> import *` returns
+			# an empty namespace and downstream loaders (e.g.
+			# awlsim_loader.common) silently lose AwlSource and other
+			# symbols. Mirror the .so-copy behaviour here for the
+			# patched __init__.py files: walk self.build_lib for
+			# *_cython packages, copy each __init__.py to the
+			# corresponding source-tree path. Idempotent via
+			# copyIfChanged. (CODER-0033, fork-local fix.)
+			if not getattr(self, "inplace", False):
+				return
+			buildLib = self.build_lib
+			if not os.path.isdir(buildLib):
+				return
+			for entry in os.listdir(buildLib):
+				if not entry.endswith("_cython"):
+					continue
+				pkgRoot = os.path.join(buildLib, entry)
+				if not os.path.isdir(pkgRoot):
+					continue
+				for dirpath, _dirnames, filenames in os.walk(pkgRoot):
+					if "__init__.py" not in filenames:
+						continue
+					relDir = os.path.relpath(dirpath, buildLib)
+					dstFile = os.path.join(relDir, "__init__.py")
+					srcFile = os.path.join(dirpath, "__init__.py")
+					copyIfChanged(srcFile, dstFile)
+
 		def build_extensions(self):
 			global parallelBuild
 
 			# First patch the files, the run the build
 			patchCythonModules(self.build_lib)
 
-			# FIXME: Parallel build currently does not work on Cython 3.x
+			# FIXME: Parallel build currently does not work on Cython 3.x.
+			# Empirical: Cython 3.0.8 + Python 3.12.3 raises
+			# `AttributeError: cython_sources` from cyBuildWrapper:431
+			# — self.cython_sources() is no longer exposed by Cython 3.x's
+			# build_ext. Fix would require adapting cyBuildWrapper to
+			# Cython 3.x's new API. Tested and verified by CODER-0037.
 			parallelBuild = False
 
 			if parallelBuild:
@@ -480,3 +519,8 @@ if cythonBuildPossible():
 			if not parallelBuild:
 				# Run the normal non-parallel build.
 				_Cython_Distutils_build_ext.build_extensions(self)
+
+			# After distutils copies .so files to source on --inplace,
+			# also copy the patched package __init__.py aggregators.
+			# See _copyAggregatorsToSource for rationale (CODER-0033).
+			self._copyAggregatorsToSource()

@@ -19,5 +19,35 @@ __pycache__/
 /dist/
 /MANIFEST
 
-/awlsim_cython
+# Cython build-artifact trees (regenerable; per walter audit 2026-04-25)
+/awlsim_cython/
+/awlsim_loader_cython/
+/awlsimhw_debug_cython/
+/awlsimhw_dummy_cython/
+/awlsimhw_linuxcnc_cython/
+/awlsimhw_pixtend_cython/
+/awlsimhw_pyprofibus_cython/
+/awlsimhw_rpigpio_cython/
+
+# Pytest coverage DB (per walter audit 2026-04-25)
+/.coverage
+/.coverage.*
+
 /pyprofibus
+
+# Siemens reference documentation — stored locally in docs/siemens/ for
+# research; never committed (copyrighted, not GPL-compatible).
+docs/siemens/
+/quacks7_cython/
+
+# MC7 disassembler coverage-gap log (local-only; risk R-0011).
+# Contains employer-proprietary MC7 bytecode from live downloads.
+# Must never be committed or pushed.  See quacks7/mc7/gap_log.py.
+quacks7/mc7/gaps/
+
+# Hard-reject / non-commit log (local-only; risk R-0011).
+# Contains employer-proprietary MC7 bytecode from failed live downloads.
+# Must never be committed or pushed.  See quacks7/mc7/reject_log.py.
+# Primary path: /var/lib/quacks7/reject-log/
+# Fallback path: ~/.local/share/quacks7/reject-log/
+/var/lib/quacks7/reject-log/

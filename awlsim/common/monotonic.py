@@ -166,7 +166,6 @@ def _monotonic_time_init():
 	_monotonicTimeHandler = time.time
 	return _monotonicTimeHandler()
 
-#cdef object _monotonicTimeHandler #@cy
 _monotonicTimeHandler = _monotonic_time_init
 
 #cdef double _prevMonotonicTime #@cy

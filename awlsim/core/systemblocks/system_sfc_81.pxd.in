@@ -1,0 +1,6 @@
+from awlsim.common.cython_support cimport *
+from awlsim.core.systemblocks.systemblocks cimport *
+from awlsim.core.systemblocks.system_sfc_20 cimport *
+
+cdef class SFC81(SFC20):
+	pass

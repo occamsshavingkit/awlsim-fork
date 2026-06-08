@@ -15,4 +15,8 @@ cdef class OBTempPresets_dummy(OBTempPresets):
 cdef class OB1TempPresets(OBTempPresets):
 	pass
 
+cdef class _InterruptOBTempPresets(OBTempPresets):
+	cdef public int32_t evClass
+	cdef public int32_t priorityDefault
+
 cdef dict OBTempPresets_table

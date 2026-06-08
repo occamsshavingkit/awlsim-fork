@@ -1,0 +1,9 @@
+Skip Cython compilation for quacks7/config/.
+
+These modules use pydantic BaseModel with `from __future__ import annotations`
+(Python 3.7+ postponed-annotation semantics), which Cython does not support.
+Config loading runs once at startup and is not on the hot path, so there is
+no benefit to compiling it with Cython.
+
+Mechanism: misc/setup_cython.py:290 skips any directory tree containing a
+file literally named `no_cython`.

@@ -1,291 +1,144 @@
-# Awlsim - S7 compatible Programmable Logic Controller (PLC/SPS)
+# QuackS7
 
-Awlsim is a free Step 7 compatible Programmable Logic Controller, that supports the automation languages AWL/STL and FUP/FBD. Awlsim itself is written in Python.
+**An open-source S7-300/400 compatible SoftPLC, built on awlsim and pyprofibus.**
 
-The latest version of Awlsim can be downloaded at the [official Awlsim site](https://bues.ch/a/awlsim).
+QuackS7 is a soft PLC that aims to be wire-compatible with Siemens S7-300/400
+hardware. It runs STL/AWL programs, speaks the S7comm protocol on TCP/102,
+drives PROFIBUS-DP I/O, and presents itself to STEP 7, WinCC, Snap7, and
+other clients as if it were a real CPU.
 
-[Main git repository](https://bues.ch/cgit/awlsim.git/)
+QuackS7 is **not** a simulator. It's a runtime that real industrial
+automation programs can target, built by combining and extending several
+mature open-source projects rather than starting from scratch.
 
-[Github / issue tracking / pull requests](https://github.com/mbuesch/awlsim)
+## Status
 
+Early development. See `docs/` for the project plan and architecture.
 
-## Awlsim - Programmable Logic Controller (PLC/SPS)
+## Relationship to awlsim
 
-Awlsim is a free Step 7 compatible Programmable Logic Controller, that supports the automation languages AWL/STL and FUP/FBD. Awlsim itself is written in Python. The speed of execution ranges from several ten thousand AWL/STL instructions per second on slow embedded machines to a couple of million instructions per second on faster computers.
+QuackS7 is a friendly fork of [mbuesch/awlsim](https://github.com/mbuesch/awlsim).
+The awlsim STL execution core is the foundation and represents years of
+careful, instruction-by-instruction correctness work that would take a year
+to recreate. QuackS7 adds:
 
-AWL/STL programs on PLCs are used for automation of industrial processes. However Awlsim is very flexible, so it can be used for other purposes beyond industrial applications, too. Awlsim aims to be compatible with the industry standard S7 software on the AWL/STL level.
+- **Interrupt OB dispatcher** — real cyclic, time-of-day, time-delay,
+  hardware, and async error OBs with full priority-class preemption
+- **S7comm protocol server** — TCP/102 compatibility so STEP 7, HMIs, and
+  Snap7 can connect directly without a translation layer
+- **Missing SFCs and SFBs** — BLKMOV, RDSYSST, RD_SINFO, GET, PUT, BSEND,
+  BRCV, DPRD_DAT, RALRM, and the rest of the standard library
+- **Hardware/interrupt configuration** via a human-readable YAML file that
+  replaces what STEP 7 normally downloads as System Data Blocks
+- **Diagnostic buffer** backing SFC 51 RDSYSST, SFC 52 WR_USMSG, and the
+  S7comm "Module Information" view
+- **Standard PID controllers** (FB 41/42/43) and the full IEC standard library
 
-Awlsim can emulate CPUs with two and four accumulator registers (S7-3xx and S7-4xx). Compatibility to S7 hardware is a task taken seriously by the Awlsim project. We want to be as close as possible to the real PLC hardware with our AWL/STL code execution. For this reason Awlsim ships an extensive selftest suite. Missing features and differences between Awlsim and Step 7 are documented in the [COMPATIBILITY documentation](COMPATIBILITY.md) and [TODO documentation](TODO.md) files.
+Generic improvements — new SFCs, new IEC functions, bug fixes — go upstream
+to mbuesch/awlsim as PRs. QuackS7-specific code lives in the `quacks7/`
+subdirectory and is not mergeable upstream.
 
+The original awlsim README is preserved as `README-awlsim.md`.
 
-## Quick start tutorial
+## What QuackS7 is for
 
-See the [quick start tutorial](QUICK-START.md) for a simple example on how to use Awlsim in simulator mode. In simulator mode Awlsim can be run on any desktop PC. No special hardware is required.
+- Automating tasks that do not have intensive timing requirements, such
+  as non-packaging operations in food and beverage plants — process
+  control, batch management, utility systems, CIP, fermentation, and
+  similar applications where 10–100 ms cycle times are the norm
+- Extending the life of legacy S7-400 based automation without new
+  Siemens hardware purchases
+- Open-source automation enthusiasts running S7 code on Raspberry Pi
+  or industrial PCs
+- HMI and SCADA developers who need an S7 target for testing without
+  keeping a real CPU around
+- Educators teaching STL programming who want a free, networkable target
+- Researchers studying industrial control protocols who need a controllable
+  PLC under test
 
+## What QuackS7 is NOT for
 
-## Example project
+- Safety-rated or certified applications. No F-runtime.
+- Redundant applications. No H-pairing.
+- PROFINET IO controller applications (v1). DP only for now.
+- Applications depending on encrypted/know-how-protected blocks.
+- A development environment. Use STEP 7, TIA Portal, or Beremiz for that.
 
-If you don't know where to start, you can find an example project in the `examples` directory as `EXAMPLE.awlpro`. You can easily run this example in simulation mode without the need for special hardware.
+## Loading an existing STEP 7 project
 
+QuackS7 does **not** execute MC7 binary code. STEP 7's block download
+format is not supported. The workflow for running an existing STEP 7
+project in QuackS7 is:
 
-## Git repository
+1. In STEP 7 Simatic Manager, open the project
+2. Right-click the program folder → "Generate Source..."
+3. Select the blocks to export, name the source file, click OK
+4. Copy the resulting `.awl` source file to the machine running QuackS7
+5. Load via `./awlsim-server myproject.awlpro` (config loading via
+   `quacks7.yaml` is work-in-progress; pass the project file positionally)
 
-The latest development version of Awlsim can be fetched with git:
+This limitation is unavoidable without a public MC7 decoder. The advantage
+is that the AWL source is human-readable and diffable, which is often an
+improvement over binary downloads.
 
-<pre>
-git clone https://git.bues.ch/git/awlsim.git
+## Requirements
+
+- Linux (Ubuntu 22.04+, Debian 12+, or equivalent)
+- Python 3.10+
+- `python3-pyqt5`, `python3-cffi`, `cython3`, `gcc`, `python3-dev` for
+  Cython builds
+
+Windows is supported for the awlsim core but the recommended QuackS7
+deployment is on Linux, with optional `PREEMPT_RT` for cycle times below 10 ms.
+
+## Installation (development)
+
+```bash
+git clone --recursive https://github.com/occamsshavingkit/awlsim.git
 cd awlsim
-</pre>
+sudo apt install python3-pyqt5 python3-cffi cython3 gcc python3-dev
+./maintenance/build.sh
+./tests/run.sh
+```
 
-After cloning the main repository the git submodules must also be fetched. The following helper script can be used:
+## Running a project
 
-<pre>
-./maintenance/update-submodules
-</pre>
+```bash
+# From the directory containing your .awlpro project file:
+./awlsim-server myproject.awlpro
+```
 
+The server listens on `localhost:4151` by default (awlsim's native protocol).
+The S7comm TCP/102 server and YAML config (`quacks7.yaml`) are
+work-in-progress; see `quacks7/` for the in-development layer.
 
-## Dependencies
+Then connect STEP 7 (or Snap7, or any other S7 client) to TCP port 102.
 
-Awlsim depends on
+## Documentation
 
-* [Python](https://python.org) 3.4 or later (or alternatively Python 2.7)
-* [PyQT 5](https://www.riverbankcomputing.com/software/pyqt/intro) or alternatively [PySide 2](https://wiki.qt.io/Qt_for_Python)
-* [CFFI](http://cffi.readthedocs.org/)
+Project-overview, gap-analysis, architecture, SFC/SFB backlog,
+interrupt-dispatcher, S7comm server, S7comm protocol, and config-schema
+documentation are forthcoming. Design discussion currently lives in the
+QuackS7 meta-repo alongside this fork.
 
-These packages can be installed with pip:
+See `UPSTREAMING.md` for the fork-to-upstream PR hygiene convention and
+the list of branches staged for offer-back to `mbuesch/awlsim`.
 
-<pre>
-pip3 install --upgrade PyQt5
-pip3 install --upgrade cffi
-</pre>
+## Contributing
 
-If building and using Awlsim with Cython acceleration is desired, Cython must also be installed:
+A `CONTRIBUTING.md` covering the upstream-vs-fork contribution policy,
+code style, and test-run procedure is forthcoming. In the meantime, see
+`UPSTREAMING.md` for how fork work is partitioned from would-be-upstream
+work.
 
-<pre>
-pip3 install --upgrade Cython
-</pre>
+## License
 
-On Windows all Awlsim dependencies can be installed by double clicking the shipped installer script: *maintenance\win-install-dependencies.cmd*
+GPLv2+, inherited from awlsim. See [`COPYING.txt`](COPYING.txt).
 
-For Debian Linux users the script *maintenance/deb-dependencies-install.sh* installs all required and optional runtime and build dependencies.
+## Trademark notice
 
-## Directory structure
-
-The Awlsim Git repository and source archive `awlsim-x.yz.tar.bz2` contain lots of files and directories. Here is an overview of the main files and directories and their purpose:
-
-### Main executables
-User interface executables. The main user executable is `awlsim-gui`.
-<pre>
-.  awlsim-client             : Command line client tool.
-.  awlsim-gui                : Graphical user interface. This is the main user frontend.
-.  awlsim-linuxcnc-hal       : LinuxCNC HAL module executable.
-.  awlsim-proupgrade         : Command line tool to update .awlpro file formats.
-.  awlsim-server             : Command line server tool.
-.  awlsim-symtab             : Command line tool to parse symbol tables (.ASC).
-.  awlsim-test               : Command line tool for unit testing.
-.                              See tests/run.sh for execution of unit tests.
-.  awlsim-win.cmd            : Windows wrapper for awlsim-gui.
-</pre>
-
-### Documentation
-These files and directories contain useful information about Awlsim.
-<pre>
-.  doc/                      : Main documentation.
-.  doc/fup/                  : Awlsim FUP language and editor documentation.
-.  examples/                 : Various example projects and feature demonstrations.
-.  COMPATIBILITY.md|html     : S7 compatibility documentation.
-.  COPYING.txt               : Main license.
-.  DEVELOPMENT.md|html       : How to enhance and develop Awlsim.
-.  QUICK-START.md|html       : Quick start tutorial.
-.  README.md|html            : Main README document.
-.  TODO.md|html              : TODO list.
-</pre>
-
-### Main modules
-The main modules implement most of Awlsim's functionality.
-<pre>
-.  awlsim/                   : Main Awlsim Python-module directory. This is where the magic happens.
-.  awlsim/awlcompiler        : AWL compiler.
-.  awlsim/awloptimizer       : AWL optimizer.
-.  awlsim/common             : Common libraries, modules and helper functions.
-.  awlsim/core               : AWL interpreter core. This is where the AWL program is executed.
-.  awlsim/core/instructions  : Implementation of AWL instructions.
-.  awlsim/core/systemblocks  : Implementation of SFCs and SFBs.
-.  awlsim/coreclient         : Client library to connect to coreserver.
-.  awlsim/coreserver         : Server library to provide AWL interpreter core access via networking.
-.  awlsim/fupcompiler        : FUP compiler.
-.  awlsim/gui                : Graphical user interface implementation (Qt).
-.  awlsim/library            : AWL block (FC and FB) libraries.
-.  awlsim/library/iec        : Implementation of IEC FCs and FBs.
-.  awlsim_loader/            : Import wrapper for the main Awlsim Python-module.
-.                              This is used to automatically load Cython optimized modules.
-.  libs/                     : External libraries used for running or testing Awlsim.
-.  progs/                    : External programs used in Awlsim.
-.  submodules/               : Git submodules used for running Awlsim.
-.                              See  man git-submodule  for general help about Git submodules.
-.  submodules/pyprofibus/    : PROFIBUS-DP implementation.
-.  tests/                    : Unit test cases.
-.  tests/run.sh              : Main interface to run unit tests. Please see --help
-</pre>
-
-### Hardware support modules
-The hardware modules are the glue between the Awlsim core and the real world. The hardware modules are invoked before and after running the user cycle (OB 1).
-<pre>
-.  awlsimhw_debug/           : Hardware module for unit tests. Do not use in production.
-.  awlsimhw_dummy/           : Dummy no-operation hardware module for testing, debugging or simulation.
-.  awlsimhw_linuxcnc/        : LinuxCNC hardware support module.
-.  awlsimhw_pixtend/         : PiXtend hardware support module.
-.  awlsimhw_pyprofibus/      : PROFIBUS-DP hardware support module.
-.  awlsimhw_pyprofibus.conf  : Configuration file for awlsimhw_pyprofibus.
-.  awlsimhw_rpigpio/         : Raspberry Pi GPIO hardware support module.
-</pre>
-
-### Misc
-<pre>
-.  awlsim-server.service     : Systemd unit for awlsim-server.
-.  debian/                   : Debian packaging support.
-.  maintenance/              : Maintainer scripts.
-.  misc/                     : Miscellaneous scripts and files.
-.  setup.py                  : Python package build script. This also builds the Cython modules.
-</pre>
-
-
-## FUP - Funktionsplan - Function block diagram
-
-Awlsim supports programming in an S7-FUP like language. See [the FUP documentation](doc/fup/FUP.md) for more information about Awlsim's implementation of FUP.
-
-
-## Environment variables
-
-The following environment variables control Awlsim's basic behavior:
-
-* `AWLSIM_GUI`<br />
-  `=auto`    Automatically select the best GUI framework (default)<br />
-  `=pyside`  Use PySide as GUI framework.<br />
-  `=pyqt`    Use PyQt as GUI framework.<br />
-
-* `AWLSIM_CYTHON`<br />
-  `=0`  Do not attempt to use Cython core (default)<br />
-  `=1`  Attempt to use Cython core, but fall back to Python<br />
-  `=2`  Enforce Cython core<br />
-
-* `AWLSIM_SCHED`<br />
-  `=default`   Do not change the scheduling policy. Keep the policy that was assigned to Awlsim by the operating system. (default)<br />
-  `=normal`    Use the normal non-realtime OS scheduling.<br />
-  `=fifo`      Use FIFO realtime scheduling (`SCHED_FIFO`).<br />
-  `=rr`        Use Round-robin realtime scheduling (`SCHED_RR`).<br />
-  `=deadline`  Use Deadline realtime scheduling (`SCHED_DEADLINE`).<br />
-  `=realtime`  Use a realtime scheduling algorithm that performs best in most situations. The actual algorithm selection might change between Awlsim releases.<br />
-
-  The suffix `-if-multicore` can be appended to the options `fifo`, `rr`, `deadline` and `realtime`. That will trigger a fall back to `normal`, if the system is single-core (has only one CPU).
-
-* `AWLSIM_PRIO`<br />
-  `=default`  Do not change the priority (default).<br />
-  `=1-99`     Set the scheduling priority. The meaning of the priority depends on the operating system and the selected scheduling algorithm. See `AWLSIM_SCHED`.<br />
-
-* `AWLSIM_AFFINITY`<br />
-  `=0,2,...`  Comma separated list of host CPU cores to run on. Default: all cores.<br />
-
-* `AWLSIM_MLOCK`<br />
-  `=0`  Do not try to mlockall. See man 2 mlockall. (default).<br />
-  `=1`  Try to mlockall all current and future memory. See man 2 mlockall.<br />
-  `=2`  mlockall all current and future memory. Abort on failure. See man 2 mlockall.<br />
-
-* `AWLSIM_PROFILE`<br />
-  `=0`  Disable profiling (default)<br />
-  `=1`  Enable core cycle profiling<br />
-  `=2`  Enable full core profiling (including startup)<br />
-
-* `AWLSIM_COVERAGE`<br />
-  `=DATAFILE`  Enable code coverage tracing.<br />
-
-* `AWLSIM_GCMODE`<br />
-  `=realtime`  Enable manual garbage collection, if realtime scheduling is enabled. (default)<br />
-  `=auto`      Always use automatic garbage collection.<br />
-  `=manual`    Always use manual garbage collection.<br />
-
-* `AWLSIM_GCTHRES`<br />
-  `=700,1,1` <br />
-  A comma separated string with up to 3 integers.<br />
-  Each integer corresponding to the Python garbage collector generation 0 to 2 thresholds for manual garbage collection.<br />
-  A threshold value of 0 disables garbage collection. (not recommended)<br />
-
-* `AWLSIM_GCCYCLE`<br />
-  `=64` <br />
-  The number of OB1 cycles it takes to trigger a manual garbage collection.<br />
-
-
-## Environment variables during build (setup.py)
-
-The following environment variables control Awlsim's build (setup.py) behavior:
-
-* `AWLSIM_FULL_BUILD`<br />
-  `=0`  Do not include scripts that are not necessary on this platform. (default)<br />
-  `=1`  Include all scripts; also those that aren't required on the platform.<br />
-
-* `AWLSIM_CYTHON_BUILD`<br />
-  `=0`  Do not build any Cython modules. (default on non-Posix)<br />
-  `=1`  Build Cython modules. (default on Posix)<br />
-
-* `AWLSIM_CYTHON_PARALLEL`<br />
-  `=0`  Do not use parallel compilation for Cython modules.<br />
-  `=1`  Invoke multiple compilers in parallel (faster on multicore). (default)<br />
-
-* `AWLSIM_PROFILE`<br />
-  `=0`  Do not enable profiling support in compiled Cython modules. (default)<br />
-  `=1`  Enable profiling support in compiled Cython modules.<br />
-
-* `AWLSIM_DEBUG_BUILD`<br />
-  `=0`  Do not enable debugging support in compiled Cython modules. (default)<br />
-  `=1`  Enable debugging support in compiled Cython modules.<br />
-
-
-## Building Awlsim
-
-Awlsim can be run from the source directory in interpreted Python mode without building it. Just `cd` into the Awlsim source directory and execute the desired main executable (e.g. `./awlsim-gui` or `./awlsim-server` etc...).
-
-The accelerated Cython libraries can be built with the standard Python `./setup.py build` command.
-
-For convenience there also is a helper script `./maintenance/build.sh`, which will do everything right to build Awlsim. That can be used instead of calling setup.py directly.
-
-There also is `./maintenance/build-noopt.sh`. That builds Cython modules without optimization. The build is much faster, but the resulting Cython libraries will be much slower. This is useful for development. Do not use this for production.
-
-
-## PiLC - The Raspberry Pi PLC
-
-If you want to use PiLC, please also see the [PiLC documentation](https://bues.ch/a/pilc).
-
-
-## Building Debian / Raspbian / PiLC .deb packages
-
-Installing or upgrading Awlsim on a Debian based system is easy.
-The `debuild` can be used to build the .deb packages. Just run the following commands to build all Awlsim .deb packages:
-
-<pre>
-cd path/to/awlsim                                 # Go to Awlsim source directory
-sudo ./maintenance/deb-dependencies-install.sh    # This installs all dependencies
-debuild -uc -us                                   # Build all Awlsim .deb packages
-sudo ./maintenance/deb-install.sh ..              # Install or upgrade all Awlsim .deb packages
-</pre>
-
-The .deb files will be put into the parent directory of the Awlsim source directory.
-
-If you get the following build failure during build:
-
-`/usr/include/features.h:xxx:xx: fatal error: sys/cdefs.h: No such file or directory`
-
-this can be fixed by re-installing the libc development package:
-
-`sudo apt install --reinstall libc-dev`
-
-
-## Development
-
-Information about Awlsim development can be found in [the Awlsim development documentation](DEVELOPMENT.md).
-
-
-## License / Copyright
-
-Copyright (C) Michael Büsch / et al.
-
-Awlsim is Open Source Free Software licensed under the GNU General Public License v2+. That means it's available in full source code and you are encouraged to improve it and contribute your changes back to the community. Awlsim is free of charge, too. 
+QuackS7 is not a Siemens product and is not endorsed by Siemens. "S7",
+"SIMATIC", "STEP 7", and "WinCC" are trademarks of Siemens AG.
+QuackS7 claims compatibility with the S7 STL execution model and S7comm
+wire protocol, both of which have been publicly reverse-engineered and
+documented for over 15 years.

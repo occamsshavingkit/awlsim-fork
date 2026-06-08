@@ -1,0 +1,69 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET_TMP		: INT;
+		INFO1_TMP	: WORD;
+		INFO2_TMP	: DWORD;
+	END_VAR
+BEGIN
+	// Test SFC 52: WR_USMSG (write user element in diagnostic buffer)
+	// MVP scope: diagnostic buffer entry is appended, RET_VAL always 0.
+	// SEND parameter is ignored (no logged-on stations, no send buffer).
+	// INFO1 / INFO2 ANY pointers are accepted; their values are recorded
+	// in the diag buffer entry but can't be read back until SFC 51 is
+	// wired up to the shared diag buffer.
+
+
+	// Case 1: user event 0xA000 with INFO1 = W#16#DEAD and
+	// INFO2 = DW#16#BEEFCAFE. RET_VAL = 0, BIE = 1.
+	L		W#16#DEAD
+	T		#INFO1_TMP
+	L		DW#16#BEEFCAFE
+	T		#INFO2_TMP
+	CALL		SFC 52 (
+		SEND	:= TRUE,
+		EVENTN	:= W#16#A000,
+		INFO1	:= #INFO1_TMP,
+		INFO2	:= #INFO2_TMP,
+		RET_VAL	:= #RET_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	// Case 2: SEND = FALSE is silently ignored, still succeeds.
+	L		W#16#1234
+	T		#INFO1_TMP
+	L		DW#16#56789ABC
+	T		#INFO2_TMP
+	CALL		SFC 52 (
+		SEND	:= FALSE,
+		EVENTN	:= W#16#B042,
+		INFO1	:= #INFO1_TMP,
+		INFO2	:= #INFO2_TMP,
+		RET_VAL	:= #RET_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	// Case 3: event ID in the 0x8xyz range (predefined event).
+	L		W#16#0000
+	T		#INFO1_TMP
+	L		DW#16#00000000
+	T		#INFO2_TMP
+	CALL		SFC 52 (
+		SEND	:= TRUE,
+		EVENTN	:= W#16#8001,
+		INFO1	:= #INFO1_TMP,
+		INFO2	:= #INFO2_TMP,
+		RET_VAL	:= #RET_TMP,
+	)
+	__ASSERT==	__STW BIE,	1
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#0000
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

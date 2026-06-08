@@ -287,6 +287,14 @@ class AwlSimServer(object): #+cdef
 		self.__clients = []
 		self.__sock2client = {}
 
+		# Embedded-protocol hooks (QuackS7 CODER-0007 / CONTRACT-0033):
+		# opt-in S7comm server (and future siblings like Modbus) that
+		# share the main select-loop. Each hook instance owns its own
+		# socket(s); rebuildSelectReadList merges hook.fds() into rlist
+		# and handleSocketComm dispatches ready FDs back to the hook.
+		self.__s7commServer = None
+		self.__embeddedHooks = []
+
 		self.__sim = AwlSim()
 		self.setCycleExitHook(None)
 
@@ -656,6 +664,12 @@ class AwlSimServer(object): #+cdef
 	def __rebuildSelectReadList(self):
 		rlist = [ self.__socket ]
 		rlist.extend(client.transceiver.sock for client in self.__clients)
+		# Merge sockets exposed by embedded protocol hooks (S7comm,
+		# Modbus, ...) into the select rlist. Each hook is responsible
+		# for reporting its listen socket and all live per-connection
+		# sockets via fds().
+		for hook in self.__embeddedHooks:
+			rlist.extend(hook.fds())
 		self.__selectRlist = rlist
 
 #		FD_ZERO(&self.__select_fdset)						#@cy-posix
@@ -1445,8 +1459,38 @@ class AwlSimServer(object): #+cdef
 		if self.__socket in sockList:
 			sockList.remove(self.__socket)
 			self.__accept()
+		# Split the remaining ready sockets into awlsim-protocol
+		# sockets (owned by __sock2client) and embedded-hook sockets
+		# (owned by the S7comm server etc.). Dispatch each subset to
+		# its owner without touching the other.
+		hook_touched = False
+		for hook in self.__embeddedHooks:
+			hook_fds = set(s.fileno() for s in hook.fds())
+			hook_ready = [s for s in sockList if s.fileno() in hook_fds]
+			if hook_ready:
+				hook.handle_readable(hook_ready)
+				hook_touched = True
+				# Remove hook-owned sockets so the awlsim-protocol
+				# loop below does not try to look them up in
+				# __sock2client (which would KeyError).
+				sockList = [s for s in sockList
+					    if s.fileno() not in hook_fds]
+		if hook_touched:
+			# A hook may have accepted a new connection or dropped an
+			# existing one; rebuild the rlist so the next select picks
+			# up the change.
+			self.__rebuildSelectReadList()
 		for sock in sockList:
-			self.__handleClientComm(self.__sock2client[sock.fileno()])
+			# A socket may have been closed (fd=-1) or removed from
+			# __sock2client between this select() and dispatch (for
+			# example, an embedded hook may share the select epoch
+			# with us). Skip strays — they will be cleaned up on the
+			# next rlist rebuild.
+			fd = sock.fileno()
+			client = self.__sock2client.get(fd)
+			if client is None:
+				continue
+			self.__handleClientComm(client)
 
 	def __selectException(self):
 		raise AwlSimError("AwlSimServer: Communication error. "
@@ -1696,6 +1740,41 @@ class AwlSimServer(object): #+cdef
 		self.__startupDone = True
 		self.setRunState(self.STATE_STOP)
 
+	def enableS7commServer(self, host, port=102, **kwargs):
+		"""Opt-in: serve S7comm (Siemens Industrial Ethernet) on
+		``host:port`` alongside the awlsim IDE protocol.
+
+		The S7comm server is wired into the existing select loop — no
+		threads, no asyncio — so it inherits the same timing guarantees
+		as the core AwlSim cycle. Per CONTRACT-0033 and criterion 15
+		(Phase 4 Track D).
+
+		``kwargs`` is forwarded to ``S7commServer(...)``: ``config``,
+		``run_controller``, ``catalog``, ``diag_buffer``. The live CPU
+		is plumbed from ``self.__sim.getCPU()`` automatically.
+
+		Safe to call after ``startup()`` but before ``run()``. Calling
+		twice raises.
+
+		Returns the ``(host, port)`` tuple actually bound (port may
+		differ from the requested value if ``port=0`` was passed for
+		OS-assigned bind).
+		"""
+		if self.__s7commServer is not None:
+			raise AwlSimError("enableS7commServer: Already enabled")
+		# Lazy-import to keep the awlsim core independent of quacks7
+		# at module-load time (feedback_upstream_fork_lazy_import).
+		from quacks7.s7comm.server import S7commServer
+		cpu = self.__sim.getCPU()
+		server = S7commServer(cpu=cpu, **kwargs)
+		bound = server.listen(host=host, port=port)
+		self.__s7commServer = server
+		self.__embeddedHooks.append(server)
+		# Rebuild rlist so the new listen socket participates in the
+		# next select() call.
+		self.__rebuildSelectReadList()
+		return bound
+
 	def run(self):
 		"""Run the main server event loop."""
 #@cy		cdef AwlSim sim
@@ -1890,6 +1969,14 @@ class AwlSimServer(object): #+cdef
 		"""Closes all client sockets and the main socket."""
 
 		self.__startupDone = False
+
+		# Close any embedded protocol hooks (S7comm etc.) first so
+		# their sockets drop out of any next rebuildSelectReadList.
+		for hook in self.__embeddedHooks:
+			with suppressAllExc:
+				hook.close()
+		self.__embeddedHooks = []
+		self.__s7commServer = None
 
 		for client in self.__clients:
 			client.transceiver.shutdown()

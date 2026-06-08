@@ -1,0 +1,20 @@
+ORGANIZATION_BLOCK OB 1
+	VAR_TEMP
+		RET_TMP		: INT;
+	END_VAR
+BEGIN
+	// Test SFC 44: REPL_VAL (Phase 2 MVP).
+	// SFC 44 is only valid inside OB 122. In every other OB it must
+	// report 0x8080 and clear BIE.
+
+	CALL		SFC 44 (
+		VAL		:= DW#16#DEADBEEF,
+		RET_VAL		:= #RET_TMP,
+	)
+	__ASSERT==	__STW BIE,	0
+	L		#RET_TMP
+	__ASSERT==	__ACCU 1,	W#16#8080
+
+
+	CALL SFC 46 // STOP CPU
+END_ORGANIZATION_BLOCK

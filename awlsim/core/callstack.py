@@ -399,7 +399,9 @@ class CallStackElem(object): #+cdef
 		cpu = self.cpu
 
 		# Destroy this call stack element.
-		cpu.activeLStack.exitStackFrame()
+		if not (self.isRawCall and self.block.isFC and
+			not self.block.isSystemBlock):
+			cpu.activeLStack.exitStackFrame()
 
 		if not self.isRawCall:
 			widthMaskAll = AwlOperatorWidths.WIDTH_MASK_ALL
@@ -483,8 +485,10 @@ def make_CallStackElem(cpu,						#@nocy
 #@cy	cdef AwlStructInstance structInstance
 #@cy	cdef uint32_t widthMaskAll
 #@cy	cdef AwlMemoryObject memObj
+#@cy	cdef _Bool rawFCNoFrame
 
 	cse = CallStackElem()
+	rawFCNoFrame = isRawCall and block.isFC and not block.isSystemBlock
 
 	cse.cpu = cpu
 	cse.parenStack = make_ParenStack(cpu)
@@ -574,8 +578,9 @@ def make_CallStackElem(cpu,						#@nocy
 		cse._interfRefs = None
 
 	# Prepare the localdata stack.
-	cpu.activeLStack.enterStackFrame()
-	if block.tempAllocation:
+	if not rawFCNoFrame:
+		cpu.activeLStack.enterStackFrame()
+	if block.tempAllocation and not rawFCNoFrame:
 		cpu.activeLStack.alloc(block.tempAllocation * 8)
 
 	# Set AR2 to the specified multi-instance base

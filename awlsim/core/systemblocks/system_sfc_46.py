@@ -35,5 +35,10 @@ class SFC46(SFC): #+cdef
 	name = (46, "STP", "STOP CPU")
 
 	def run(self): #+cpdef
+		# UB-0029: write the RUN->STOP mode-transition entry
+		# (0x4304) before raising the STOP request, so the entry
+		# is in the diag buffer by the time the operator dialog
+		# reads it back.
+		self.cpu.writeStopModeTransitionEntry()
 		raise MaintenanceRequest(MaintenanceRequest.TYPE_STOP,
 					 "CALL SFC 46")
