@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 #
-# QuackS7 — Activation tests: DB1 commit, OB1/FB1/FC1 commit (real or stub),
+# QuackS7 — Activation tests: DB/SDB commit, guarded OB/FB/FC transfer,
 # staging-key fix for STEP 7 0A=DB namespace, and full multi-block
-# "download all" completing without insert_rejected.
+# "download all" with live code activation blocked.
 #
 # Verifies the two root fixes:
 #
@@ -12,11 +12,9 @@
 #       lookup misses the staged DB.  _collect_insert_activation_targets now
 #       falls back to the DB key when the OB lookup misses.
 #
-#   FIX B (code-block Download-Ended acceptance):
-#       _decode_code_activation_payload now falls back to NOP stub on both
-#       LiveCodeDisasmIngestError (opcode gap) AND LiveCodeIngestError (AWL
-#       pipeline failure), so 0x1C always produces a staged parse_tree and
-#       _INSE can commit it.
+#   FIX B (code-block Download-Ended acceptance with activation gate):
+#       0x1C accepts and records valid code transfers, but live code activation
+#       remains blocked: no pending activation is staged and _INSE is rejected.
 #
 # Block type coverage: OB (0x08), FC (0x0C), FB (0x0E), DB (0x0A), SDB (0x0B).
 #
@@ -220,8 +218,8 @@ class _PollThread(threading.Thread):
 # ---------------------------------------------------------------------------
 
 class Step7ActivationTest(unittest.TestCase):
-    """DB1 commit via STEP 7 '0A' _INSE, and code-block commits for all
-    MC7 code block types (OB/FC/FB) — both real and stub paths."""
+    """DB1 commit via STEP 7 '0A' _INSE, and guarded code-block transfers
+    for all MC7 code block types (OB/FC/FB) - both real and stub paths."""
 
     def _make_server(self, controller_class):
         sim = _initial_sim()
@@ -292,6 +290,44 @@ class Step7ActivationTest(unittest.TestCase):
         insert_hdr, _, _ = s7header.split(insert_s7)
         return insert_hdr
 
+    def _session_from_server(self, server):
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if len(server._connections) == 1:
+                return next(iter(server._connections.values())).session
+            time.sleep(0.01)
+        self.fail("no active session")
+
+    def _assert_code_transfer_blocked(self, server, block_type, block_number):
+        session = self._session_from_server(server)
+        key = session.pending_activation_key(block_type, block_number)
+        deadline = time.monotonic() + 1.0
+        record = None
+        while time.monotonic() < deadline:
+            records = session.get_transfer_evidence_records()
+            finish_records = [
+                candidate for candidate in records
+                if (candidate.boundary == "finish"
+                    and candidate.block_type == block_type
+                    and candidate.block_number == block_number)
+            ]
+            if (session.pending_download is None
+                    and session.pending_activations.get(key) is None
+                    and finish_records):
+                record = finish_records[-1]
+                break
+            time.sleep(0.01)
+        self.assertIsNone(session.pending_download)
+        self.assertIsNone(session.pending_activations.get(key))
+        self.assertIsNotNone(record)
+        self.assertEqual(record.state, "guard_blocked")
+        self.assertEqual(record.completion_status, "activation_rejected")
+        self.assertEqual(record.activation_gate, "blocked")
+
+    def _assert_insert_blocked(self, hdr):
+        self.assertEqual(hdr.error_class, plc_control.S7_ERROR_CLASS_APP)
+        self.assertEqual(hdr.error_code, plc_control.S7_ERROR_CODE_UNSUPPORTED)
+
     # ------------------------------------------------------------------
     # FIX A: DB1 via STEP 7 "0A" _INSE (staging-key disambiguation)
     # ------------------------------------------------------------------
@@ -358,8 +394,7 @@ class Step7ActivationTest(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_ob1_commits_with_known_opcodes(self):
-        """OB1 with fully-recognised MC7 (NOP+BE): 0x1C accepts, _INSE commits
-        the real block (not a stub).  CPU in RUN with boundary."""
+        """OB1 with fully-recognised MC7: 0x1C accepts, _INSE is blocked."""
         sim, cpu, server, thread, host, port = self._make_server(_BoundaryController)
         try:
             client = self._connect(host, port)
@@ -367,10 +402,10 @@ class Step7ActivationTest(unittest.TestCase):
                 load = _code_load_memory(0x08, 1,
                                          load_memory_length=76, mc7_length=4)
                 self._full_download(client, 0x3001, b"08", 1, load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_OB, 1)
                 hdr = self._insert(client, 0x3002, b"08", 1)
-                self.assertEqual(hdr.error_class, 0,
-                                 "OB1 _INSE should succeed: FIX B")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
                 self.assertIsNotNone(cpu.getOB(1), "OB1 must be in CPU")
             finally:
                 client.close()
@@ -378,8 +413,7 @@ class Step7ActivationTest(unittest.TestCase):
             self._teardown_server(server, thread)
 
     def test_ob1_stub_commit_on_disasm_gap(self):
-        """OB1 with unknown opcode (0xAF): 0x1C falls back to NOP stub,
-        _INSE commits the stub block.  CPU in RUN with boundary."""
+        """OB1 with unknown opcode: 0x1C accepts, _INSE is blocked."""
         sim, cpu, server, thread, host, port = self._make_server(_BoundaryController)
         try:
             client = self._connect(host, port)
@@ -388,19 +422,19 @@ class Step7ActivationTest(unittest.TestCase):
                                                    load_memory_length=76,
                                                    mc7_length=4)
                 self._full_download(client, 0x3010, b"08", 1, load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_OB, 1)
                 hdr = self._insert(client, 0x3011, b"08", 1)
-                self.assertEqual(hdr.error_class, 0,
-                                 "OB1 stub _INSE should succeed: FIX B disasm gap")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
                 self.assertIsNotNone(cpu.getOB(1),
-                                     "OB1 (stub) must be in CPU after _INSE")
+                                     "OB1 must remain in CPU after blocked _INSE")
             finally:
                 client.close()
         finally:
             self._teardown_server(server, thread)
 
     def test_fc1_commits_with_step7_type_code_0c(self):
-        """FC1 with STEP 7 type code 0C: 0x1C accepts, _INSE commits."""
+        """FC1 with STEP 7 type code 0C: 0x1C accepts, _INSE is blocked."""
         sim, cpu, server, thread, host, port = self._make_server(_BoundaryController)
         try:
             client = self._connect(host, port)
@@ -408,9 +442,10 @@ class Step7ActivationTest(unittest.TestCase):
                 load = _code_load_memory(0x0C, 1,
                                          load_memory_length=76, mc7_length=4)
                 self._full_download(client, 0x4001, b"0C", 1, load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_FC, 1)
                 hdr = self._insert(client, 0x4002, b"0C", 1)
-                self.assertEqual(hdr.error_class, 0, "FC1 _INSE should succeed")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
                 self.assertIsNotNone(cpu.getFC(1), "FC1 must be in CPU")
             finally:
                 client.close()
@@ -418,7 +453,7 @@ class Step7ActivationTest(unittest.TestCase):
             self._teardown_server(server, thread)
 
     def test_fb1_commits_with_step7_type_code_0e(self):
-        """FB1 with STEP 7 type code 0E: 0x1C accepts, _INSE commits."""
+        """FB1 with STEP 7 type code 0E: 0x1C accepts, _INSE is blocked."""
         sim, cpu, server, thread, host, port = self._make_server(_BoundaryController)
         try:
             client = self._connect(host, port)
@@ -426,9 +461,10 @@ class Step7ActivationTest(unittest.TestCase):
                 load = _code_load_memory(0x0E, 1,
                                          load_memory_length=76, mc7_length=4)
                 self._full_download(client, 0x5001, b"0E", 1, load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_FB, 1)
                 hdr = self._insert(client, 0x5002, b"0E", 1)
-                self.assertEqual(hdr.error_class, 0, "FB1 _INSE should succeed")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
                 self.assertIsNotNone(cpu.getFB(1), "FB1 must be in CPU")
             finally:
                 client.close()
@@ -491,25 +527,28 @@ class Step7ActivationTest(unittest.TestCase):
                 ob1_load = _code_load_memory(0x08, 1, 76, 4)
                 self._full_download(client, base_ref + 0x02, b"08", 1,
                                     ob1_load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_OB, 1)
                 hdr = self._insert(client, base_ref + 0x12, b"08", 1)
-                self.assertEqual(hdr.error_class, 0, "OB1 _INSE FIX B")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
 
                 # FC1 — type code "0C". FIX B (was already covered by BUG#2).
                 fc1_load = _code_load_memory(0x0C, 1, 76, 4)
                 self._full_download(client, base_ref + 0x03, b"0C", 1,
                                     fc1_load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_FC, 1)
                 hdr = self._insert(client, base_ref + 0x13, b"0C", 1)
-                self.assertEqual(hdr.error_class, 0, "FC1 _INSE")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
 
                 # FB1 — type code "0E". FIX B (new type coverage).
                 fb1_load = _code_load_memory(0x0E, 1, 76, 4)
                 self._full_download(client, base_ref + 0x04, b"0E", 1,
                                     fb1_load, 4)
+                self._assert_code_transfer_blocked(
+                    server, block_download.BLOCK_TYPE_FB, 1)
                 hdr = self._insert(client, base_ref + 0x14, b"0E", 1)
-                self.assertEqual(hdr.error_class, 0, "FB1 _INSE FIX B")
-                self.assertEqual(hdr.error_code, 0)
+                self._assert_insert_blocked(hdr)
 
                 # SDB7 — type code "0B". Existing SDB path (no-op accept).
                 self._full_download(client, base_ref + 0x05, b"0B", 7,

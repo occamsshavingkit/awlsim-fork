@@ -9,8 +9,8 @@
 #           was rejected.  Now FC1 with filename "_0C00001P" is accepted.
 #
 #   BUG #1: When the MC7 disassembler encounters an unknown opcode the
-#           Download Ended (0x1C) handler now stages a stub AWL instead of
-#           hard-rejecting with D4/0A.  _INSE then activates the stub.
+#           Download Ended (0x1C) handler now records the transfer instead of
+#           hard-rejecting with D4/0A. Live code activation remains blocked.
 #
 #   BUG #2: STEP 7 _INSE/_DELE PI-service block identifiers use MC7 type
 #           codes ("08"=OB, "0C"=FC).  Previously "08" was not in the
@@ -25,7 +25,7 @@
 #   0x1C Download Ended    (PLC -> PG, Job)
 #   Ack                    (PG -> PLC, Ack-Data, param=0x1C)
 #   0x28 PI-service _INSE  (PG -> PLC, Job)
-#   Ack                    (PLC -> PG, Ack-Data, no error)
+#   Ack                    (PLC -> PG, Ack-Data; code _INSE is blocked)
 #
 
 import socket
@@ -260,6 +260,35 @@ class Step7RealDownloadFrameTest(unittest.TestCase):
             time.sleep(0.01)
         self.fail("no active session")
 
+    def _assert_code_transfer_blocked(self, session, block_type, block_number):
+        key = session.pending_activation_key(block_type, block_number)
+        deadline = time.monotonic() + 1.0
+        record = None
+        while time.monotonic() < deadline:
+            records = session.get_transfer_evidence_records()
+            finish_records = [
+                candidate for candidate in records
+                if (candidate.boundary == "finish"
+                    and candidate.block_type == block_type
+                    and candidate.block_number == block_number)
+            ]
+            if (session.pending_download is None
+                    and session.pending_activations.get(key) is None
+                    and finish_records):
+                record = finish_records[-1]
+                break
+            time.sleep(0.01)
+        self.assertIsNone(session.pending_download)
+        self.assertIsNone(session.pending_activations.get(key))
+        self.assertIsNotNone(record)
+        self.assertEqual(record.state, "guard_blocked")
+        self.assertEqual(record.completion_status, "activation_rejected")
+        self.assertEqual(record.activation_gate, "blocked")
+
+    def _assert_insert_blocked(self, header):
+        self.assertEqual(header.error_class, plc_control.S7_ERROR_CLASS_APP)
+        self.assertEqual(header.error_code, plc_control.S7_ERROR_CODE_UNSUPPORTED)
+
     def _full_download(self, client, pdu_ref, type_code_ascii, block_number,
                        load_image, mc7_length):
         """Drive 0x1A → 0x1B × N → 0x1C using STEP 7 real frame shapes."""
@@ -312,37 +341,22 @@ class Step7RealDownloadFrameTest(unittest.TestCase):
             self._full_download(client, 0x0800, b"08", 1, load, 106)
 
             session = self._session()
-            # After download, staged activation should be present
-            deadline = time.monotonic() + 1.0
-            staged = None
-            while time.monotonic() < deadline:
-                staged = session.pending_activations.get(
-                    session.pending_activation_key(
-                        block_download.BLOCK_TYPE_OB, 1))
-                if staged is not None and session.pending_download is None:
-                    break
-                time.sleep(0.01)
-            self.assertIsNotNone(staged, "OB1 not staged after download")
-            self.assertIsNone(session.pending_download)
-            self.assertIsNotNone(staged.parse_tree,
-                                 "OB1 staged without parse_tree")
+            self._assert_code_transfer_blocked(
+                session, block_download.BLOCK_TYPE_OB, 1)
 
             # _INSE with STEP 7's real type code '08' for OB
             insert = _step7_insert_request(0x0A00, b"08", 1)
             insert_ack = client.exchange(tpkt.encode(cotp.encode_dt(insert)))
             insert_s7, _ = cotp.decode_dt(tpkt.decode(insert_ack))
             insert_hdr, _, _ = s7header.split(insert_s7)
-            self.assertEqual(insert_hdr.error_class, 0,
-                             "OB1 _INSE error class")
-            self.assertEqual(insert_hdr.error_code, 0,
-                             "OB1 _INSE error code")
+            self._assert_insert_blocked(insert_hdr)
             self.assertIsNotNone(self._cpu.getOB(1))
         finally:
             client.close()
 
     def test_fc1_download_with_step7_type_code_0c(self):
         """BUG #3 + #2: FC1 with STEP 7 filename _0C00001P is accepted
-        and _INSE with type code '0C' activates the block."""
+        and _INSE with type code '0C' is blocked by the activation gate."""
         client = self._connect()
         try:
             # FC type in MC7 = 0x0C = int(BlockType.FC)
@@ -352,69 +366,40 @@ class Step7RealDownloadFrameTest(unittest.TestCase):
             self._full_download(client, 0x0700, b"0C", 1, load, 26)
 
             session = self._session()
-            deadline = time.monotonic() + 1.0
-            staged = None
-            while time.monotonic() < deadline:
-                staged = session.pending_activations.get(
-                    session.pending_activation_key(
-                        block_download.BLOCK_TYPE_FC, 1))
-                if staged is not None and session.pending_download is None:
-                    break
-                time.sleep(0.01)
-            self.assertIsNotNone(staged, "FC1 not staged after download")
-            self.assertIsNone(session.pending_download)
-            self.assertIsNotNone(staged.parse_tree,
-                                 "FC1 staged without parse_tree")
+            self._assert_code_transfer_blocked(
+                session, block_download.BLOCK_TYPE_FC, 1)
 
             # _INSE with STEP 7's real type code '0C' for FC (BUG #2 fix)
             insert = _step7_insert_request(0x0A01, b"0C", 1)
             insert_ack = client.exchange(tpkt.encode(cotp.encode_dt(insert)))
             insert_s7, _ = cotp.decode_dt(tpkt.decode(insert_ack))
             insert_hdr, _, _ = s7header.split(insert_s7)
-            self.assertEqual(insert_hdr.error_class, 0,
-                             "FC1 _INSE error class")
-            self.assertEqual(insert_hdr.error_code, 0,
-                             "FC1 _INSE error code")
+            self._assert_insert_blocked(insert_hdr)
             self.assertIsNotNone(self._cpu.getFC(1))
         finally:
             client.close()
 
     def test_ob1_and_fc1_are_listable_after_download_and_insert(self):
-        """OB1 and FC1 are loadable/listable after the full download sequence."""
+        """OB1 and FC1 transfer evidence is recorded; activation is blocked."""
         client = self._connect()
         try:
             ob1_load = _step7_code_load_memory(
                 block_type_int=0x08, block_number=1,
                 load_memory_length=212, mc7_length=106)
             self._full_download(client, 0x0800, b"08", 1, ob1_load, 106)
+            session = self._session()
+            self._assert_code_transfer_blocked(
+                session, block_download.BLOCK_TYPE_OB, 1)
 
             fc1_load = _step7_code_load_memory(
                 block_type_int=0x0C, block_number=1,
                 load_memory_length=112, mc7_length=26)
             self._full_download(client, 0x0700, b"0C", 1, fc1_load, 26)
 
-            session = self._session()
+            self._assert_code_transfer_blocked(
+                session, block_download.BLOCK_TYPE_FC, 1)
 
-            # Wait for both activations to be staged
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                ob_key = session.pending_activation_key(
-                    block_download.BLOCK_TYPE_OB, 1)
-                fc_key = session.pending_activation_key(
-                    block_download.BLOCK_TYPE_FC, 1)
-                if (session.pending_activations.get(ob_key) is not None
-                        and session.pending_activations.get(fc_key) is not None
-                        and session.pending_download is None):
-                    break
-                time.sleep(0.01)
-            self.assertIsNotNone(
-                session.pending_activations.get(ob_key), "OB1 not staged")
-            self.assertIsNotNone(
-                session.pending_activations.get(fc_key), "FC1 not staged")
-
-            # _INSE both with STEP 7 type codes
-            from quacks7.tests.s7comm.test_server_integration import (
-                _SocketClient as SC)
+            # _INSE both with STEP 7 type codes.
             parameter_block = (
                 bytes((2, 0x00))
                 + b"08" + b"00001" + b"P"   # OB1
@@ -425,12 +410,9 @@ class Step7RealDownloadFrameTest(unittest.TestCase):
                 tpkt.encode(cotp.encode_dt(insert_req)))
             insert_s7, _ = cotp.decode_dt(tpkt.decode(insert_ack))
             insert_hdr, _, _ = s7header.split(insert_s7)
-            self.assertEqual(insert_hdr.error_class, 0,
-                             "joint _INSE error class")
-            self.assertEqual(insert_hdr.error_code, 0,
-                             "joint _INSE error code")
+            self._assert_insert_blocked(insert_hdr)
 
-            # Both blocks must be present in the CPU
+            # Initial blocks remain present; new live code was not activated.
             self.assertIsNotNone(self._cpu.getOB(1), "OB1 missing from CPU")
             self.assertIsNotNone(self._cpu.getFC(1), "FC1 missing from CPU")
         finally:
@@ -448,23 +430,14 @@ class Step7RealDownloadFrameTest(unittest.TestCase):
             self._full_download(client, 0x0800, b"08", 1, load, 106)
 
             session = self._session()
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                if (session.pending_activations.get(
-                        session.pending_activation_key(
-                            block_download.BLOCK_TYPE_OB, 1)) is not None
-                        and session.pending_download is None):
-                    break
-                time.sleep(0.01)
+            self._assert_code_transfer_blocked(
+                session, block_download.BLOCK_TYPE_OB, 1)
 
             insert = _step7_insert_request(0x0A00, b"08", 1)
             insert_ack = client.exchange(tpkt.encode(cotp.encode_dt(insert)))
             insert_s7, _ = cotp.decode_dt(tpkt.decode(insert_ack))
             insert_hdr, _, _ = s7header.split(insert_s7)
-            # Must not be error 0x81/0x04 (insert_malformed / unsupported)
-            self.assertEqual(insert_hdr.error_class, 0,
-                             "_INSE '08' OB should succeed")
-            self.assertEqual(insert_hdr.error_code, 0)
+            self._assert_insert_blocked(insert_hdr)
         finally:
             client.close()
 

@@ -9,6 +9,7 @@ source = quacks7
 omit =
     quacks7/tests/*
     quacks7/*/tests/*
+    quacks7/bench/*
     quacks7/mc7/disasm.py
     quacks7/mc7/decompile.py
     quacks7/mc7/container.py

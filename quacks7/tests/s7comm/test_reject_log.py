@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from quacks7.mc7.model import BlockType
 from quacks7.s7comm import s7header
-from quacks7.s7comm.functions import block_download
+from quacks7.s7comm.functions import block_download, plc_control
 from quacks7.s7comm.session import S7Session
 
 
@@ -530,12 +530,12 @@ class CaptureModeLengthMismatchTest(unittest.TestCase):
                 # 0x1C must succeed (None = no error response)
                 ended_resp = _complete_download(session, req, raw)
 
-                # Check staged block
+                # Code-block transfer is captured and acknowledged, but live
+                # code activation remains blocked.
                 key = session.pending_activation_key(
                     block_download.BLOCK_TYPE_OB, 1)
                 staged = session.pending_activations.get(key)
 
-                # _INSE must succeed
                 inse_resp = self._do_inse(session, block_number=1,
                                           block_type_ascii=b"08", cpu=cpu)
 
@@ -547,20 +547,18 @@ class CaptureModeLengthMismatchTest(unittest.TestCase):
                           "0x1C must return None (success) in capture mode, "
                           "not D4/0A")
 
-        # Block was staged before _INSE
-        self.assertIsNotNone(staged,
-                             "staged activation must exist after capture stub")
-        self.assertIsNotNone(getattr(staged, "parse_tree", None),
-                             "staged activation must have a parse_tree for _INSE")
+        # No live code activation is staged.
+        self.assertIsNone(staged)
 
-        # _INSE returned success (no error header)
+        # _INSE is blocked because code activation was not staged.
         inse_header, _p, _d = s7header.split(inse_resp)
         self.assertEqual(
-            inse_header.error_class, 0,
-            "_INSE must succeed (error_class=0) after capture stub, "
+            inse_header.error_class, plc_control.S7_ERROR_CLASS_APP,
+            "_INSE must be blocked after capture stub, "
             "got error_class=0x%02X error_code=0x%02X"
             % (inse_header.error_class, inse_header.error_code))
-        self.assertEqual(inse_header.error_code, 0)
+        self.assertEqual(
+            inse_header.error_code, plc_control.S7_ERROR_CODE_UNSUPPORTED)
 
         # Reject record written
         self.assertGreaterEqual(len(records), 1,
@@ -618,8 +616,12 @@ class CaptureModeLengthMismatchTest(unittest.TestCase):
                                               block_type_ascii=b"08", cpu=cpu)
                     inse_h, _p, _d = s7header.split(inse_resp)
                     self.assertEqual(
-                        inse_h.error_class, 0,
-                        "OB %d: _INSE must succeed" % block_number)
+                        inse_h.error_class, plc_control.S7_ERROR_CLASS_APP,
+                        "OB %d: _INSE must be blocked" % block_number)
+                    self.assertEqual(
+                        inse_h.error_code,
+                        plc_control.S7_ERROR_CODE_UNSUPPORTED,
+                        "OB %d: _INSE error code" % block_number)
             records = _read_records(
                 str(pathlib.Path(tmpdir) / "rejects.jsonl"))
 
